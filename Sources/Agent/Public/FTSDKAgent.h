@@ -158,6 +158,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// automatically calling it for transient HTTP 401 or request failures.
 + (void)resetVisitorID;
 
+/// Call after RUM crash collection and the other crash reporter are enabled.
+/// Reinstalls displaced Objective-C exception and BSD signal handlers.
+/// Call again if another reporter replaces the SDK's handlers. Avoid concurrent handler changes.
+/// The SDK handles the crash first and forwards the original crash to the displaced handler.
+/// SIGTERM stops Crash monitoring and is forwarded without a report by default.
+/// Has no effect before SDK crash collection is active. Mach exceptions and C++ terminate are unaffected.
++ (void)reinstallCrashHandlers;
+
 /// Trigger request to get remote configuration environment variables
 /// The minimum update time interval defaults to FTSDKConfig.remoteConfigMiniUpdateInterval. If the time interval since the last request doesn't meet the setting, no request will be initiated
 + (void)updateRemoteConfig;

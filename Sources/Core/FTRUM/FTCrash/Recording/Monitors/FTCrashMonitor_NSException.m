@@ -45,13 +45,15 @@
 static struct {
     _Atomic(FTCrashCM_InstalledState) installedState;
     atomic_bool isEnabled;
+    atomic_flag reinstalling;
 
     /** The exception handler that was in place before we installed ours. */
     NSUncaughtExceptionHandler *previousUncaughtExceptionHandler;
+    _Atomic(NSUncaughtExceptionHandler *) replacedHandler;
 
     FTCrash_ExceptionHandlerCallbacks callbacks;
 
-} g_state;
+} g_state = { .reinstalling = ATOMIC_FLAG_INIT };
 
 static bool isEnabled(void) { return g_state.isEnabled && g_state.installedState == FTCrashCM_Installed; }
 
@@ -96,8 +98,18 @@ static FTCRASH_NOINLINE void initStackCursor(FTCrashStackCursor *cursor, NSExcep
  * @param exception The exception that was raised.
  */
 static FTCRASH_NOINLINE void handleException(NSException *exception, BOOL isUserReported,
-                                        BOOL logAllThreads) FTCRASH_KEEP_FUNCTION_IN_STACKTRACE
+                                        BOOL logAllThreads,
+                                        NSUncaughtExceptionHandler *nextHandler) FTCRASH_KEEP_FUNCTION_IN_STACKTRACE
 {
+    // A reporter may call the SDK handler it saved before reinstallation.
+    static _Thread_local bool handlingUncaughtException;
+    if (!isUserReported) {
+        if (handlingUncaughtException) {
+            return;
+        }
+        handlingUncaughtException = true;
+    }
+
     const uint64_t eventTime = ft_earlyCrashNow();
     if (isEnabled()) {
         FTLOG_DEBUG("Trapped exception start");
@@ -143,23 +155,46 @@ static FTCRASH_NOINLINE void handleException(NSException *exception, BOOL isUser
     exit_immediately:
         free(callstack);
     }
-    if (!isUserReported && g_state.previousUncaughtExceptionHandler != NULL) {
-//        FTLOG_DEBUG(@"Calling original exception handler.");
-        g_state.previousUncaughtExceptionHandler(exception);
+    if (!isUserReported) {
+        if (nextHandler != NULL) {
+            nextHandler(exception);
+        }
+        handlingUncaughtException = false;
     }
     FTCRASH_THWART_TAIL_CALL_OPTIMISATION
 }
 
 //static void customNSExceptionReporter(NSException *exception, BOOL logAllThreads) FTCRASH_KEEP_FUNCTION_IN_STACKTRACE
 //{
-//    handleException(exception, YES, logAllThreads);
+//    handleException(exception, YES, logAllThreads, NULL);
 //    FTCRASH_THWART_TAIL_CALL_OPTIMISATION
 //}
 
 static void handleUncaughtException(NSException *exception) FTCRASH_KEEP_FUNCTION_IN_STACKTRACE
 {
-    handleException(exception, NO, YES);
+    handleException(exception, NO, YES, g_state.previousUncaughtExceptionHandler);
     FTCRASH_THWART_TAIL_CALL_OPTIMISATION
+}
+
+static void handleReinstalledException(NSException *exception) FTCRASH_KEEP_FUNCTION_IN_STACKTRACE
+{
+    handleException(exception, NO, YES, atomic_load(&g_state.replacedHandler));
+    FTCRASH_THWART_TAIL_CALL_OPTIMISATION
+}
+
+void ftcrashcm_nsexception_reinstallHandler(void)
+{
+    if (!isEnabled() || atomic_flag_test_and_set(&g_state.reinstalling)) {
+        return;
+    }
+
+    NSUncaughtExceptionHandler *current = NSGetUncaughtExceptionHandler();
+    if (current != NULL && current != handleUncaughtException && current != handleReinstalledException) {
+        atomic_store(&g_state.replacedHandler, current);
+        NSSetUncaughtExceptionHandler(handleReinstalledException);
+    }
+
+    atomic_flag_clear(&g_state.reinstalling);
 }
 
 static void install(void)

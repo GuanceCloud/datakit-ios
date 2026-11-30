@@ -47,6 +47,7 @@
 #include "FTCrashDynamicLinker.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,7 +64,7 @@ typedef enum {
     FTCrashApplicationStateWillTerminate
 } FTCrashApplicationState;
 
-static volatile bool g_installed = 0;
+static atomic_bool g_installed;
 static bool g_shouldAddConsoleLogToReport = false;
 //static bool g_shouldPrintPreviousLog = false;
 static char g_consoleLogPath[FTCRASHFU_MAX_PATH_LENGTH];
@@ -198,6 +199,14 @@ void ftcrash_install(const char *appName, const char *const installPath,FTCrashC
     
     g_installed = true;
 }
+void ftcrash_reinstallHandlers(void)
+{
+    if (g_installed) {
+        ftcrashcm_nsexception_reinstallHandler();
+        ftcrashcm_signal_reinstallHandlers();
+    }
+}
+
 void ftcrash_setWillWriteCrashNotifyCallback(const FTCrashWillWriteReportCallback onCrashNotify){
     g_willWriteReportCallback = onCrashNotify;
 }

@@ -77,6 +77,7 @@ NS_ASSUME_NONNULL_BEGIN
          issueDataProvider:(nullable FTIssueDataProvider)issueDataProvider;
 
 + (void)clearIssueDataProvider;
++ (void)reinstallHandlers;
 
 @end
 
