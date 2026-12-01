@@ -17,6 +17,7 @@
 //
 
 #import "FTCrashLogger.h"
+#import "FTCrashJSONCodec.h"
 #import "FTInnerLog.h"
 #import <os/log.h>
 #include <assert.h>
@@ -42,7 +43,7 @@ os_log_t ft_testCreateCrashLog(const char *subsystem, const char *category)
 bool ft_testCrashLogTypeEnabled(os_log_t logger, os_log_type_t type)
 {
     assert(logger == OS_LOG_DEFAULT && "Crash logger must be explicitly enabled");
-    assert(type == OS_LOG_TYPE_ERROR || type == OS_LOG_TYPE_INFO);
+    assert(type == OS_LOG_TYPE_ERROR || type == OS_LOG_TYPE_INFO || type == OS_LOG_TYPE_DEBUG);
     return true;
 }
 
@@ -85,6 +86,11 @@ int ft_testFormatCrashHandlerLog(char *buffer, size_t size, const char *format, 
     int length = ft_testFormatCrashLog(buffer, size, format, args);
     va_end(args);
     return length;
+}
+
+static int discardEncodedJSON(__unused const char *data, __unused int length, __unused void *userData)
+{
+    return FTCRASHJSON_OK;
 }
 
 int main(void)
@@ -132,8 +138,18 @@ int main(void)
         FTLOG_REINSTALLED_HANDLER("SIGABRT", handlerImage, "handleReinstalledSignal");
         assert(handlerLookups == 3 && logWrites == 5);
         assert(strcmp(lastMessage, "Reinstalled SIGABRT: replaced handler image unavailable, installed handleReinstalledSignal") == 0);
+
+        FTCrashJSONEncodeContext encoder;
+        ftcrashjson_beginEncode(&encoder, false, discardEncodedJSON, NULL);
+        assert(ftcrashjson_beginObject(&encoder, NULL) == FTCRASHJSON_OK);
+        const char *reason = "synthetic-exception-payload\x01";
+        assert(ftcrashjson_addStringElement(&encoder, "reason", reason, FTCRASHJSON_SIZE_AUTOMATIC) ==
+               FTCRASHJSON_ERROR_INVALID_CHARACTER);
+        assert(logWrites == 6);
+        assert(strstr(lastMessage, "synthetic-exception-payload") == NULL);
+        assert(strcmp(lastMessage, "Invalid character 0x01 in JSON string") == 0);
         [FTLog enableCrashMonitorLog:NO];
     }
-    puts("Crash Monitor logging: opt-in, toggle, independence and handler identity checks passed");
+    puts("Crash Monitor logging: opt-in, toggle, independence, handler identity and JSON privacy checks passed");
     return 0;
 }

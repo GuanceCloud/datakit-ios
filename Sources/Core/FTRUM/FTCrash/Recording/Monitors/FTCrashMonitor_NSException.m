@@ -113,7 +113,7 @@ static FTCRASH_NOINLINE void handleException(NSException *exception, BOOL isUser
         NS_VALID_UNTIL_END_OF_SCOPE NSString *userInfoString =
             exception.userInfo != nil ? [NSString stringWithFormat:@"%@", exception.userInfo] : nil;
         const char *userInfo = userInfoString.UTF8String;
-//        FTLOG_DEBUG("Filling out context.");
+        FTLOG_DEBUG("Capturing Objective-C exception context.");
         thread_t thisThread = (thread_t)ftcrashthread_self();
         FTCrashMachineContext machineContext = { 0 };
         ftcrashmc_getContextForThread(thisThread, &machineContext, true);
@@ -207,10 +207,10 @@ static void install(void)
         return;
     }
 
-//    FTLOG_DEBUG(@"Backing up original handler.");
     g_state.previousUncaughtExceptionHandler = NSGetUncaughtExceptionHandler();
-//    FTLOG_DEBUG(@"Setting new handler.");
     NSSetUncaughtExceptionHandler(&handleUncaughtException);
+    FTLOG_DEBUG("Installed Objective-C exception handler (previous handler present: %d).",
+                g_state.previousUncaughtExceptionHandler != NULL);
 }
 
 // ============================================================================

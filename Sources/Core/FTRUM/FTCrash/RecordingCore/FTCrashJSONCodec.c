@@ -160,7 +160,7 @@ static int appendEscapedString(FTCrashJSONEncodeContext *const context, const ch
             default:
                 unlikely_if((unsigned char)*src < ' ')
                 {
-                    FTLOG_DEBUG("Invalid character 0x%02x in string: %s", *src, string);
+                    FTLOG_DEBUG("Invalid character 0x%02x in JSON string", (unsigned int)(unsigned char)*src);
                     return FTCRASHJSON_ERROR_INVALID_CHARACTER;
                 }
                 *dst++ = *src;

@@ -82,7 +82,6 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
-#include <stdio.h>
 
 // ============================================================================
 #pragma mark - Constants -
@@ -174,11 +173,7 @@ static bool isEnabled(void) { return g_state.isEnabled && g_state.installedState
 #pragma mark - Utility -
 // ============================================================================
 
-#define MACH_ERROR(KR, MSG)               \
-    do {                                  \
-        mach_error(MSG, KR);              \
-        FTLOG_ERROR(MSG ": kr = %d", KR); \
-    } while (0)
+#define MACH_ERROR(KR, MSG) FTLOG_ERROR(MSG ": kr = %d", (KR))
 
 #define EXC_UNIX_BAD_SYSCALL 0x10000 /* SIGSYS */
 #define EXC_UNIX_BAD_PIPE 0x10001    /* SIGPIPE */
@@ -527,8 +522,9 @@ static bool startNewExceptionHandler(int contextIndex, const char *threadName)
         goto onFailure;
     }
 
-    if (pthread_create(&ctx->posixThread, NULL, exceptionHandlerThreadMain, (void *)ctx) != 0) {
-        perror("pthread_create");
+    const int threadError = pthread_create(&ctx->posixThread, NULL, exceptionHandlerThreadMain, (void *)ctx);
+    if (threadError != 0) {
+        FTLOG_ERROR("pthread_create: error = %d", threadError);
         goto onFailure;
     }
     pthread_detach(ctx->posixThread);
