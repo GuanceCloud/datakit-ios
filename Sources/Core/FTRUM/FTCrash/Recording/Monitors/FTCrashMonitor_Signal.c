@@ -44,6 +44,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,24 +57,41 @@
 typedef void (*FTCrashSignalHandler)(int);
 typedef void (*FTCrashSignalInfoHandler)(int, siginfo_t *, void *);
 
+typedef enum {
+    FTCrashSignalNotInstalled,
+    FTCrashSignalInstalled,
+    FTCrashSignalUninstalling,
+    FTCrashSignalUninstalled,
+    FTCrashSignalFailedInstall,
+} FTCrashSignalInstallState;
+
+typedef enum {
+    FTCrashSignalNotReinstalled,
+    FTCrashSignalInstallingWrapper,
+    FTCrashSignalReinstalled,
+} FTCrashSignalReinstallState;
+
+// SDK flags do not add SA_NODEFER. Reinstall preserves it only when the displaced handler set it.
+#if defined(__LP64__)
+static const int signalContextFlags = SA_SIGINFO | SA_64REGSET;
+#else
+static const int signalContextFlags = SA_SIGINFO;
+#endif
+
 static struct {
-    _Atomic(FTCrashCM_InstalledState) installedState;
+    _Atomic(FTCrashSignalInstallState) installedState;
     atomic_bool isEnabled;
     atomic_bool sigtermMonitoringEnabled;
-    atomic_bool forwardedSignals[NSIG];
-    atomic_flag reinstalling;
-
-    // One synchronous hop from a displaced handler to the initial SDK entry.
-    struct {
-        _Atomic(pthread_t) thread;
-        _Atomic(void *) context;
-    } initialHandlerForwarding[NSIG];
+    atomic_bool handledSignals[NSIG];
+    atomic_bool reinstalling;
+    _Atomic(FTCrashSignalReinstallState) reinstallState[NSIG];
 
     // Each wrapper reads a callback with its own signature, even after a later installation changes it.
     struct {
         _Atomic(FTCrashSignalHandler) handler;
         _Atomic(FTCrashSignalInfoHandler) infoHandler;
         atomic_int flags;
+        siginfo_t forwardedInfo;
     } replacedHandlers[NSIG];
 
 #if FT_HAS_SIGNAL_STACK
@@ -85,17 +103,25 @@ static struct {
     struct sigaction previousSignalHandlers[NSIG];
 
     FTCrash_ExceptionHandlerCallbacks callbacks;
-} g_state = { .reinstalling = ATOMIC_FLAG_INIT };
+} g_state;
 
-static bool isEnabled(void) { return g_state.isEnabled && g_state.installedState == FTCrashCM_Installed; }
+static bool isEnabled(void) { return g_state.isEnabled && g_state.installedState == FTCrashSignalInstalled; }
 
 // ============================================================================
 #pragma mark - Private -
 // ============================================================================
 
 static bool uninstall(int redeliverSignal);
+static void handleSignal(int sigNum, siginfo_t *signalInfo, void *userContext);
 static void handleReinstalledSignal(int sigNum, siginfo_t *signalInfo, void *userContext);
 static void handleReinstalledSignalInfo(int sigNum, siginfo_t *signalInfo, void *userContext);
+static bool isSDKSignalHandler(const struct sigaction *action)
+{
+    return (action->sa_flags & SA_SIGINFO) &&
+           (action->sa_sigaction == handleSignal || action->sa_sigaction == handleReinstalledSignal ||
+            action->sa_sigaction == handleReinstalledSignalInfo);
+}
+
 static bool shouldWriteReport(int sigNum) { return !(sigNum == SIGTERM && !g_state.sigtermMonitoringEnabled); }
 
 // ============================================================================
@@ -154,6 +180,56 @@ static _Noreturn void terminateWithSignal(int sigNum)
     _exit(128 + sigNum);
 }
 
+static bool restoreReinstalledHandler(int sigNum, struct sigaction *action)
+{
+    if (action->sa_sigaction == handleReinstalledSignalInfo) {
+        action->sa_sigaction = atomic_load(&g_state.replacedHandlers[sigNum].infoHandler);
+    } else if (action->sa_sigaction == handleReinstalledSignal) {
+        action->sa_handler = atomic_load(&g_state.replacedHandlers[sigNum].handler);
+    } else {
+        return false;
+    }
+    // The wrapper kept the displaced handler's mask.
+    action->sa_flags = atomic_load(&g_state.replacedHandlers[sigNum].flags);
+    return sigaction(sigNum, action, NULL) == 0;
+}
+
+static bool beginSignalHandling(int sigNum, siginfo_t *signalInfo, bool reinstalled)
+{
+    // A displaced handler may restore our registration before calling its saved entry.
+    // Only that callback receives this address. A fresh kernel delivery has its own siginfo.
+    if (signalInfo == &g_state.replacedHandlers[sigNum].forwardedInfo) {
+        if (atomic_load(&g_state.handledSignals[sigNum])) {
+            terminateWithSignal(sigNum);
+        }
+        return false;
+    }
+    if (atomic_load(&g_state.installedState) != FTCrashSignalUninstalled) {
+        const bool alreadyHandled = atomic_exchange(&g_state.handledSignals[sigNum], true);
+        if (reinstalled && alreadyHandled) {
+            terminateWithSignal(sigNum);
+        }
+        return !alreadyHandled;
+    }
+
+    if (reinstalled && atomic_load(&g_state.handledSignals[sigNum])) {
+        terminateWithSignal(sigNum);
+    }
+
+    const bool unhandledWrapper = reinstalled && atomic_load(&g_state.reinstalling) &&
+                                  !atomic_load(&g_state.handledSignals[sigNum]);
+    struct sigaction current;
+    if (sigaction(sigNum, NULL, &current) == 0 && isSDKSignalHandler(&current)) {
+        // A late reinstall can become visible before its caller rolls it back.
+        // Disarm it before forwarding this first delivery to the displaced handler.
+        if (unhandledWrapper && restoreReinstalledHandler(sigNum, &current)) {
+            return !atomic_exchange(&g_state.handledSignals[sigNum], true);
+        }
+        terminateWithSignal(sigNum);
+    }
+    return false;
+}
+
 static void forwardToHandler(int sigNum, siginfo_t *signalInfo, void *userContext,
                              FTCrashSignalHandler handler, FTCrashSignalInfoHandler infoHandler)
 {
@@ -164,30 +240,9 @@ static void forwardToHandler(int sigNum, siginfo_t *signalInfo, void *userContex
     }
 }
 
-static void handleSignal(int sigNum, siginfo_t *signalInfo, void *userContext)
+static void forwardToPreviousHandler(int sigNum, siginfo_t *signalInfo, void *userContext)
 {
-    if (atomic_load(&g_state.forwardedSignals[sigNum])) {
-        // Only the original delivery on the forwarding thread can consume this hop.
-        // A fresh kernel delivery has a different context, even on the same thread.
-        void *expectedContext = userContext;
-        if (userContext == NULL || pthread_self() != atomic_load(&g_state.initialHandlerForwarding[sigNum].thread) ||
-            !atomic_compare_exchange_strong(&g_state.initialHandlerForwarding[sigNum].context, &expectedContext, NULL)) {
-            terminateWithSignal(sigNum);
-        }
-    } else {
-        recordSignal(sigNum, signalInfo, userContext);
-        if (atomic_exchange(&g_state.forwardedSignals[sigNum], true)) {
-            terminateWithSignal(sigNum);
-        }
-
-        if (uninstall(sigNum)) {
-            raise(sigNum);
-            return;
-        }
-    }
-
-    // A third party may call the original SDK handler through a saved pointer.
-    // Continue that chain without replacing the third party's current registration.
+    // Continue the chain without replacing the current registration.
     const struct sigaction *previous = &g_state.previousSignalHandlers[sigNum];
     if (previous->sa_handler == SIG_DFL) {
         terminateWithSignal(sigNum);
@@ -196,6 +251,8 @@ static void handleSignal(int sigNum, siginfo_t *signalInfo, void *userContext)
         return;
     }
 
+    // Keep the caller's mask and apply the saved handler's mask. SA_NODEFER only controls
+    // whether this helper adds sigNum; it does not remove a block already in the caller's mask.
     sigset_t callbackMask = previous->sa_mask;
     if (!(previous->sa_flags & SA_NODEFER)) {
         sigaddset(&callbackMask, sigNum);
@@ -212,23 +269,45 @@ static void handleSignal(int sigNum, siginfo_t *signalInfo, void *userContext)
     }
 }
 
+static void handleSignal(int sigNum, siginfo_t *signalInfo, void *userContext)
+{
+    if (atomic_load(&g_state.reinstallState[sigNum]) == FTCrashSignalNotReinstalled) {
+        // Keep the original path when no handler was reinstalled: restore the saved actions and redeliver.
+        recordSignal(sigNum, signalInfo, userContext);
+        uninstall(0);
+        raise(sigNum);
+        return;
+    }
+
+    if (!beginSignalHandling(sigNum, signalInfo, false)) {
+        return;
+    }
+
+    recordSignal(sigNum, signalInfo, userContext);
+    if (uninstall(sigNum)) {
+        raise(sigNum);
+    } else {
+        forwardToPreviousHandler(sigNum, signalInfo, userContext);
+    }
+}
+
 static void recordAndForwardSignal(int sigNum, siginfo_t *signalInfo, void *userContext,
                                    FTCrashSignalHandler handler, FTCrashSignalInfoHandler infoHandler)
 {
-    // The callback can restore an SDK handler and queue the same signal for delivery after we return.
-    if (atomic_exchange(&g_state.forwardedSignals[sigNum], true)) {
-        terminateWithSignal(sigNum);
+    if (!beginSignalHandling(sigNum, signalInfo, true)) {
+        return;
     }
 
     recordSignal(sigNum, signalInfo, userContext);
     uninstall(0);
     if (handler != NULL || infoHandler != NULL) {
         // The kernel already applied the displaced handler's signal mask and flags.
-        // Forward the original information and honor the displaced handler's return.
-        atomic_store(&g_state.initialHandlerForwarding[sigNum].thread, pthread_self());
-        atomic_store(&g_state.initialHandlerForwarding[sigNum].context, userContext);
+        // Only the first delivery per signal reaches here. Keep its machine context intact.
+        if (infoHandler != NULL) {
+            g_state.replacedHandlers[sigNum].forwardedInfo = *signalInfo;
+            signalInfo = &g_state.replacedHandlers[sigNum].forwardedInfo;
+        }
         forwardToHandler(sigNum, signalInfo, userContext, handler, infoHandler);
-        atomic_store(&g_state.initialHandlerForwarding[sigNum].context, NULL);
     }
 }
 
@@ -250,11 +329,10 @@ static void handleReinstalledSignalInfo(int sigNum, siginfo_t *signalInfo, void 
 
 static void install(void)
 {
-    FTCrashCM_InstalledState expectedState = FTCrashCM_NotInstalled;
-    if (!atomic_compare_exchange_strong(&g_state.installedState, &expectedState, FTCrashCM_Installed)) {
+    FTCrashSignalInstallState expectedState = FTCrashSignalNotInstalled;
+    if (!atomic_compare_exchange_strong(&g_state.installedState, &expectedState, FTCrashSignalInstalled)) {
         return;
     }
-
     FTLOG_DEBUG("Installing signal handler.");
 
 #if FT_HAS_SIGNAL_STACK
@@ -276,45 +354,54 @@ static void install(void)
     int fatalSignalsCount = ftcrashsignal_numFatalSignals();
 
     struct sigaction action = { { 0 } };
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-#if defined(__LP64__)
-    action.sa_flags |= SA_64REGSET;
-#endif
+    action.sa_flags = signalContextFlags | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     action.sa_sigaction = &handleSignal;
 
     for (int i = 0; i < fatalSignalsCount; i++) {
         const int sigNum = fatalSignals[i];
-        FTLOG_DEBUG("Assigning handler for signal %d", sigNum);
-        if (sigaction(sigNum, &action, &g_state.previousSignalHandlers[sigNum]) != 0) {
-            char sigNameBuff[30];
-            const char *sigName = ftcrashsignal_signalName(sigNum);
-            if (sigName == NULL) {
-                snprintf(sigNameBuff, sizeof(sigNameBuff), "%d", sigNum);
-                sigName = sigNameBuff;
+        struct sigaction *previous = &g_state.previousSignalHandlers[sigNum];
+        if (sigaction(sigNum, NULL, previous) == 0) {
+            // Installing a handler would turn an ignored signal into a reported crash.
+            if (previous->sa_handler == SIG_IGN) {
+                continue;
             }
-            FTLOG_ERROR("sigaction (%s): %s", sigName, strerror(errno));
-            // Try to reverse the damage
-            for (i--; i >= 0; i--) {
-                const int previousSignal = fatalSignals[i];
-                sigaction(previousSignal, &g_state.previousSignalHandlers[previousSignal], NULL);
+            FTLOG_DEBUG("Assigning handler for signal %d", sigNum);
+            if (sigaction(sigNum, &action, NULL) == 0) {
+                continue;
             }
-            goto failed;
         }
+
+        const int error = errno;
+        char sigNameBuff[30];
+        const char *sigName = ftcrashsignal_signalName(sigNum);
+        if (sigName == NULL) {
+            snprintf(sigNameBuff, sizeof(sigNameBuff), "%d", sigNum);
+            sigName = sigNameBuff;
+        }
+        FTLOG_ERROR("sigaction (%s): %s", sigName, strerror(error));
+        for (int j = i - 1; j >= 0; j--) {
+            const int installedSignal = fatalSignals[j];
+            const struct sigaction *original = &g_state.previousSignalHandlers[installedSignal];
+            if (original->sa_handler != SIG_IGN) {
+                sigaction(installedSignal, original, NULL);
+            }
+        }
+        goto failed;
     }
     FTLOG_DEBUG("Signal handlers installed.");
     return;
 
 failed:
     FTLOG_DEBUG("Failed to install signal handlers.");
-    g_state.installedState = FTCrashCM_FailedInstall;
+    g_state.installedState = FTCrashSignalFailedInstall;
 }
 
 // The original handler can redeliver through the kernel if we restored its predecessor.
 static bool uninstall(int redeliverSignal)
 {
-    FTCrashCM_InstalledState expectedState = FTCrashCM_Installed;
-    if (!atomic_compare_exchange_strong(&g_state.installedState, &expectedState, FTCrashCM_Uninstalled)) {
+    FTCrashSignalInstallState expectedState = FTCrashSignalInstalled;
+    if (!atomic_compare_exchange_strong(&g_state.installedState, &expectedState, FTCrashSignalUninstalling)) {
         return false;
     }
     FTLOG_DEBUG("Uninstalling signal handlers.");
@@ -324,67 +411,70 @@ static bool uninstall(int redeliverSignal)
     bool canRedeliver = false;
     for (int i = 0; i < fatalSignalsCount; i++) {
         const int sigNum = fatalSignals[i];
-        struct sigaction action;
-        if (sigaction(sigNum, NULL, &action) != 0 || !(action.sa_flags & SA_SIGINFO)) {
-            continue;
-        }
-
-        if (action.sa_sigaction == handleSignal) {
-            const bool restored = sigaction(sigNum, &g_state.previousSignalHandlers[sigNum], NULL) == 0;
-            if (sigNum == redeliverSignal) {
-                canRedeliver = restored;
+        const struct sigaction *original = &g_state.previousSignalHandlers[sigNum];
+        if (atomic_load(&g_state.reinstallState[sigNum]) == FTCrashSignalNotReinstalled) {
+            // Initial install skipped SIG_IGN, so a later registration belongs to the host.
+            if (original->sa_handler == SIG_IGN) {
+                continue;
             }
-            continue;
-        }
-        if (action.sa_sigaction == handleReinstalledSignalInfo) {
-            action.sa_sigaction = atomic_load(&g_state.replacedHandlers[sigNum].infoHandler);
-        } else if (action.sa_sigaction == handleReinstalledSignal) {
-            action.sa_handler = atomic_load(&g_state.replacedHandlers[sigNum].handler);
         } else {
-            continue;
+            // The kernel may already have installed a wrapper while sigaction is returning.
+            struct sigaction action;
+            if (sigaction(sigNum, NULL, &action) != 0 || !(action.sa_flags & SA_SIGINFO)) {
+                continue;
+            }
+            if (action.sa_sigaction != handleSignal) {
+                restoreReinstalledHandler(sigNum, &action);
+                continue;
+            }
         }
-        // The SDK wrapper kept the displaced handler's mask.
-        action.sa_flags = atomic_load(&g_state.replacedHandlers[sigNum].flags);
-        sigaction(sigNum, &action, NULL);
+        const bool restored = sigaction(sigNum, original, NULL) == 0;
+        if (sigNum == redeliverSignal) {
+            canRedeliver = restored;
+        }
     }
 
 #if FT_HAS_SIGNAL_STACK
     g_state.signalStack = (stack_t) { 0 };
 #endif
+    atomic_store(&g_state.installedState, FTCrashSignalUninstalled);
     FTLOG_DEBUG("Signal handlers uninstalled.");
     return canRedeliver;
 }
 
 void ftcrashcm_signal_reinstallHandlers(void)
 {
-    if (!isEnabled() || atomic_flag_test_and_set(&g_state.reinstalling)) {
+    if (!isEnabled() || atomic_exchange(&g_state.reinstalling, true)) {
         return;
     }
-
     const int *fatalSignals = ftcrashsignal_fatalSignals();
     const int fatalSignalsCount = ftcrashsignal_numFatalSignals();
-    for (int i = 0; i < fatalSignalsCount; i++) {
+    for (int i = 0; i < fatalSignalsCount && isEnabled(); i++) {
         const int sigNum = fatalSignals[i];
+        if (sigNum == SIGPIPE || sigNum == SIGTERM) {
+            continue;
+        }
         struct sigaction current;
         if (sigaction(sigNum, NULL, &current) != 0 || current.sa_handler == SIG_DFL ||
             current.sa_handler == SIG_IGN) {
             continue;
         }
 
-        const bool hasSignalInfo = (current.sa_flags & SA_SIGINFO) != 0;
-        if (hasSignalInfo && (current.sa_sigaction == handleSignal ||
-                              current.sa_sigaction == handleReinstalledSignal ||
-                              current.sa_sigaction == handleReinstalledSignalInfo)) {
+        if (isSDKSignalHandler(&current)) {
             continue;
         }
 
-        // Keep the other reporter's mask, stack and delivery flags.
+        const bool hasSignalInfo = (current.sa_flags & SA_SIGINFO) != 0;
+        // Keep the other reporter's mask, stack and delivery flags, including SA_NODEFER if it set it.
         struct sigaction action = current;
-        action.sa_flags |= SA_SIGINFO;
-#if defined(__LP64__)
-        action.sa_flags |= SA_64REGSET;
-#endif
+        action.sa_flags |= signalContextFlags;
         // Publish the displaced handler before installing the wrapper. Restore the slots on failure.
+        const FTCrashSignalReinstallState previousState =
+            atomic_exchange(&g_state.reinstallState[sigNum], FTCrashSignalInstallingWrapper);
+        if (!isEnabled()) {
+            atomic_store(&g_state.reinstallState[sigNum], previousState);
+            break;
+        }
         const int previousFlags = atomic_exchange(&g_state.replacedHandlers[sigNum].flags, current.sa_flags);
         bool installed;
         if (hasSignalInfo) {
@@ -406,10 +496,25 @@ void ftcrashcm_signal_reinstallHandlers(void)
         }
         if (!installed) {
             atomic_store(&g_state.replacedHandlers[sigNum].flags, previousFlags);
+            atomic_store(&g_state.reinstallState[sigNum], previousState);
+            continue;
+        }
+        atomic_store(&g_state.reinstallState[sigNum], FTCrashSignalReinstalled);
+        if (!isEnabled()) {
+            // Teardown may have passed this signal before our sigaction completed.
+            if (sigaction(sigNum, NULL, &current) == 0 && (current.sa_flags & SA_SIGINFO) &&
+                current.sa_sigaction == action.sa_sigaction) {
+                restoreReinstalledHandler(sigNum, &current);
+            }
+            break;
+        } else {
+            const void *displaced = hasSignalInfo ? (const void *)current.sa_sigaction : (const void *)current.sa_handler;
+            FTLOG_REINSTALLED_HANDLER(ftcrashsignal_signalName(sigNum), displaced,
+                                      hasSignalInfo ? "handleReinstalledSignalInfo" : "handleReinstalledSignal");
         }
     }
 
-    atomic_flag_clear(&g_state.reinstalling);
+    atomic_store(&g_state.reinstalling, false);
 }
 
 static const char *monitorId(void) { return "Signal"; }

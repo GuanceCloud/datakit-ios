@@ -30,7 +30,10 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,8 +43,30 @@
 #include <unistd.h>
 
 uint64_t ft_earlyCrashNow(void) { return 0; }
-void ft_asyncLogC(__unused int levelType, __unused const char *level, __unused const char *file,
-                  __unused const char *function, __unused int line, __unused const char *fmt, ...) {}
+
+static bool captureReinstallations;
+static struct {
+    const char *monitor;
+    const void *displaced;
+    const char *installed;
+} reinstallations[4];
+static size_t reinstallationCount;
+
+void ft_asyncLogC(int levelType, __unused const char *level, __unused const char *file,
+                  __unused const char *function, __unused int line, const char *fmt, ...)
+{
+    if (captureReinstallations && levelType == FT_LOG_LEVEL_INFO && fmt == NULL) {
+        assert(reinstallationCount < sizeof(reinstallations) / sizeof(reinstallations[0]));
+        va_list args;
+        va_start(args, fmt);
+        reinstallations[reinstallationCount].monitor = va_arg(args, const char *);
+        reinstallations[reinstallationCount].displaced = va_arg(args, const void *);
+        reinstallations[reinstallationCount].installed = va_arg(args, const char *);
+        va_end(args);
+        ++reinstallationCount;
+    }
+}
+
 FTCrashMonitorAPI *ftcrashcm_machexception_getAPI(void)
 {
     static FTCrashMonitorAPI api = { 0 };
@@ -79,6 +104,19 @@ static bool termHandlerReenters;
 static volatile sig_atomic_t unreportedTermCalls;
 
 static void emit(char value) { (void)write(outFD, &value, 1); }
+
+static volatile sig_atomic_t sendTermAfterIllRegistration;
+
+int ft_test_sigaction(int sig, const struct sigaction *action, struct sigaction *previous)
+{
+    int result = sigaction(sig, action, previous);
+    if (result == 0 && sendTermAfterIllRegistration && sig == SIGILL && action != NULL) {
+        sendTermAfterIllRegistration = 0;
+        // The kernel has installed the wrapper, but the reinstalling caller has not resumed.
+        assert(raise(SIGTERM) == 0);
+    }
+    return result;
+}
 
 static FTCrash_MonitorContext *notifyException(__unused thread_t thread, FTCrash_ExceptionHandlingRequirements requirements)
 {
@@ -120,10 +158,11 @@ static void forwardToSavedSignal(int sig, siginfo_t *info, void *context)
     savedSignal.sa_sigaction(sig, info, context);
 }
 
-static void forwardTwiceToSavedSignal(int sig, siginfo_t *info, void *context)
+static void forwardToSavedSignalAndMark(int sig, siginfo_t *info, void *context)
 {
-    forwardToSavedSignal(sig, info, context);
-    forwardToSavedSignal(sig, info, context);
+    emit('P');
+    savedSignal.sa_sigaction(sig, info, context);
+    emit('Q');
 }
 
 static void handleFirstSignal(int sig)
@@ -135,20 +174,26 @@ static void handleFirstSignal(int sig)
     raise(sig);
 }
 
+static void handleReturningFirstSignal(__unused int sig)
+{
+    emit('A');
+}
+
 static void handleFirstSignalInfo(int sig, __unused siginfo_t *info, __unused void *context)
 {
     handleFirstSignal(sig);
 }
 
-static void handleForeignSignal(int sig, siginfo_t *info, void *context)
-{
-    forwardToSavedSignal(sig, info, context);
-    // A callback can reinstall itself after invoking a saved SDK handler.
-    sigaction(sig, &foreignAction, NULL);
-    raise(sig);
-}
-
 static void handleFirstException(__unused NSException *exception) { emit('A'); }
+
+static void reenterOriginalExceptionHandlerOnce(NSException *exception)
+{
+    static unsigned calls;
+    emit(exception == originalException ? 'A' : 'X');
+    if (++calls == 1) {
+        savedException(exception);
+    }
+}
 
 static void handleForeignException(NSException *exception)
 {
@@ -159,24 +204,38 @@ static void handleForeignException(NSException *exception)
 }
 
 static void handleTerm(__unused int sig) { emit('H'); }
-static void handleOriginalPipe(__unused int sig)
+static void handleInitialTerm(__unused int sig) { emit('A'); }
+static void handleReturningTerm(__unused int sig) { emit('I'); }
+static void handleOriginalSignal(__unused int sig)
 {
     sigset_t mask;
     bool maskPreserved = pthread_sigmask(SIG_BLOCK, NULL, &mask) == 0 && sigismember(&mask, SIGUSR1) == 1;
     emit(maskPreserved ? 'I' : 'X');
 }
-static void handleOriginalPipeInfo(int sig, siginfo_t *info, void *context)
+static bool calledChainedPipeHandler;
+static bool callSavedPipeHandlerTwice;
+static bool jumpFromPipeHandler;
+static volatile sig_atomic_t recoveredFromPipe;
+static sigjmp_buf pipeRecovery;
+
+static void handleChainedPipe(int sig, siginfo_t *info, void *context)
 {
-    const bool forwardedOriginal = sig == SIGPIPE && info->si_signo == SIGPIPE &&
-        info->si_code == originalSignalCode && context != NULL && context == originalContext;
-    if (!forwardedOriginal) {
+    const bool firstCall = !calledChainedPipeHandler;
+    calledChainedPipeHandler = true;
+    forwardToSavedSignal(sig, info, context);
+    if (firstCall && (sig != SIGPIPE || info->si_signo != SIGPIPE || info->si_code != originalSignalCode ||
+                      context == NULL || context != originalContext)) {
         emit('X');
-        return;
     }
-    handleOriginalPipe(sig);
+    if (callSavedPipeHandlerTwice) {
+        forwardToSavedSignal(sig, info, context);
+    }
+    if (jumpFromPipeHandler && !recoveredFromPipe) {
+        recoveredFromPipe = 1;
+        siglongjmp(pipeRecovery, 1);
+    }
 }
 
-static void handleDisplacedIll(__unused int sig, __unused siginfo_t *info, __unused void *context) { emit('P'); }
 static void handleLateAbort(int sig) { emit(sig == SIGABRT ? 'O' : 'X'); }
 
 static void handleReturningIll(int sig, siginfo_t *info, void *context)
@@ -193,21 +252,14 @@ static void handleUnreportedTerm(int sig, siginfo_t *info, void *context)
         return;
     }
 
-    const bool forwardedOriginal = sig == SIGTERM && info->si_signo == SIGTERM &&
-        info->si_code == originalSignalCode && context != NULL && context == originalContext;
-    const bool monitorsDisabled = !signalAPI->isEnabled() && !exceptionAPI->isEnabled();
-    emit(forwardedOriginal && monitorsDisabled ? 'H' : 'X');
-
     if (termHandlerReenters) {
         savedSignal.sa_sigaction(sig, info, context);
     }
-}
-
-static void restoreAndRedeliverSignal(int sig)
-{
-    emit('H');
-    sigaction(sig, &savedSignal, NULL);
-    raise(sig);
+    const bool validSignal = sig == SIGTERM && info->si_signo == SIGTERM && context != NULL;
+    const bool validContext = !termHandlerReenters || (info->si_code == originalSignalCode && context == originalContext);
+    const bool validMonitoring = signalAPI->isEnabled() != termHandlerReenters &&
+        exceptionAPI->isEnabled() != termHandlerReenters;
+    emit(validSignal && validContext && validMonitoring ? 'H' : 'X');
 }
 
 static void abortFromTermHandler(__unused int sig)
@@ -227,25 +279,34 @@ typedef enum {
     FaultAfterSecondReinstall,
     DisabledTerm,
     DisabledTermReentry,
-    DeferredTermReentry,
+    TermWithDefaultPredecessor,
     AbortDuringTermForwarding,
     RestoreSignalsAfterTerm,
-    PreserveLateHandlerOnOriginalChain,
+    TermDuringIllReinstall,
+    RestorePipeAfterIll,
+    LegacyPipeRedelivery,
     EnabledTerm,
+    ReturningTerm,
+    ReportedReturningTerm,
+    IgnoredPipe,
+    IgnoredPipeWithLateHandler,
     PipeHandlerReturns,
-    PipeHandlerReentry,
-    ChainedPipeHandlerReturns,
-    ChainedPipeHandlerReentry,
-    DeferredPipeReentry,
-    NestedPipeReentry,
+    PipeWithDefaultPredecessor,
+    PipeCallbackWithDefaultPredecessor,
+    PipeCallback,
+    RepeatedPipeCallback,
+    PipeCallbackThenLongJump,
     InfoHandlerReturns,
     LegacyHandlerReturns,
-    SignalReentry,
-    SignalReentryAfterSecondReinstall,
+    SignalCallback,
+    SignalCallbackAfterSecondReinstall,
     SignalWithoutReinstall,
+    SignalWithoutReinstallReturningHandlers,
     ExceptionReentry,
     ExceptionAfterSecondReinstall,
     ExceptionWithoutReinstall,
+    NestedExceptionWithoutReinstall,
+    ReinstallDiagnostics,
 } Scenario;
 
 static void runChild(Scenario scenario)
@@ -256,10 +317,21 @@ static void runChild(Scenario scenario)
     signalAPI = ftcrashcm_signal_getAPI();
     exceptionAPI->init(&callbacks);
     signalAPI->init(&callbacks);
+    if (scenario == NestedExceptionWithoutReinstall) {
+        NSSetUncaughtExceptionHandler(reenterOriginalExceptionHandlerOnce);
+        exceptionAPI->setEnabled(true);
+        savedException = NSGetUncaughtExceptionHandler();
+        @autoreleasepool {
+            originalException = [NSException exceptionWithName:@"Test" reason:@"Nested original handler" userInfo:nil];
+            @throw originalException;
+        }
+    }
     reinstall(); // Crash collection has not started yet.
     exceptionAPI->setEnabled(true);
-    if (scenario == SignalWithoutReinstall) {
-        struct sigaction firstAction = { .sa_handler = handleFirstSignal };
+    if (scenario == SignalWithoutReinstall || scenario == SignalWithoutReinstallReturningHandlers) {
+        struct sigaction firstAction = { .sa_handler = scenario == SignalWithoutReinstall
+                                                           ? handleFirstSignal
+                                                           : handleReturningFirstSignal };
         sigemptyset(&firstAction.sa_mask);
         assert(sigaction(SIGSEGV, &firstAction, NULL) == 0);
     }
@@ -268,21 +340,135 @@ static void runChild(Scenario scenario)
         sigemptyset(&abortAction.sa_mask);
         assert(sigaction(SIGABRT, &abortAction, NULL) == 0);
     }
-    if (scenario == RestoreSignalsAfterTerm || scenario == PreserveLateHandlerOnOriginalChain) {
-        struct sigaction pipeAction = { .sa_handler = handleOriginalPipe };
+    if (scenario == DisabledTerm || scenario == DisabledTermReentry ||
+        scenario == TermWithDefaultPredecessor || scenario == AbortDuringTermForwarding ||
+        scenario == RestoreSignalsAfterTerm || scenario == EnabledTerm ||
+        scenario == IgnoredPipeWithLateHandler || scenario == TermDuringIllReinstall) {
+        struct sigaction termAction = { .sa_handler = SIG_DFL };
+        sigemptyset(&termAction.sa_mask);
+        if (scenario == DisabledTermReentry) {
+            termAction.sa_handler = handleInitialTerm;
+        } else if (scenario == AbortDuringTermForwarding) {
+            termAction.sa_handler = abortFromTermHandler;
+        } else if (scenario == RestoreSignalsAfterTerm || scenario == EnabledTerm ||
+                   scenario == IgnoredPipeWithLateHandler || scenario == TermDuringIllReinstall) {
+            termAction.sa_handler = handleTerm;
+        }
+        assert(sigaction(SIGTERM, &termAction, NULL) == 0);
+    }
+    const bool pipeCallback = scenario == PipeCallback || scenario == RepeatedPipeCallback ||
+        scenario == PipeCallbackThenLongJump;
+    const bool returningTerm = scenario == ReturningTerm || scenario == ReportedReturningTerm;
+    if (returningTerm) {
+        struct sigaction termAction = { .sa_handler = handleReturningTerm };
+        sigemptyset(&termAction.sa_mask);
+        assert(sigaction(SIGTERM, &termAction, &savedSignal) == 0);
+    }
+    if (pipeCallback || scenario == PipeHandlerReturns ||
+        scenario == RestoreSignalsAfterTerm || scenario == LegacyPipeRedelivery || scenario == RestorePipeAfterIll) {
+        struct sigaction pipeAction = { .sa_handler = handleOriginalSignal };
         sigemptyset(&pipeAction.sa_mask);
         sigaddset(&pipeAction.sa_mask, SIGUSR1);
         assert(sigaction(SIGPIPE, &pipeAction, NULL) == 0);
     }
-    const bool chainedPipe = scenario == ChainedPipeHandlerReturns || scenario == ChainedPipeHandlerReentry ||
-        scenario == DeferredPipeReentry || scenario == NestedPipeReentry;
-    if (chainedPipe) {
-        struct sigaction pipeAction = { .sa_sigaction = handleOriginalPipeInfo, .sa_flags = SA_SIGINFO };
-        sigemptyset(&pipeAction.sa_mask);
-        sigaddset(&pipeAction.sa_mask, SIGUSR1);
-        assert(sigaction(SIGPIPE, &pipeAction, NULL) == 0);
+    const bool ignoresPipeAtInstall = scenario == IgnoredPipe || scenario == IgnoredPipeWithLateHandler;
+    const bool defaultPipeAtInstall = scenario == PipeWithDefaultPredecessor || scenario == PipeCallbackWithDefaultPredecessor;
+    if (ignoresPipeAtInstall || defaultPipeAtInstall) {
+        struct sigaction action = { .sa_handler = ignoresPipeAtInstall ? SIG_IGN : SIG_DFL };
+        sigemptyset(&action.sa_mask);
+        assert(sigaction(SIGPIPE, &action, NULL) == 0);
+    }
+    if (scenario == ReportedReturningTerm) {
+        ftcrashcm_signal_sigterm_setMonitoringEnabled(true);
     }
     signalAPI->setEnabled(true);
+
+    if (returningTerm) {
+        reinstall();
+        struct sigaction installed;
+        struct sigaction current;
+        assert(sigaction(SIGTERM, NULL, &installed) == 0);
+        reinstall();
+        assert(sigaction(SIGTERM, NULL, &current) == 0);
+        assert(current.sa_sigaction == installed.sa_sigaction && current.sa_flags == installed.sa_flags);
+        assert(raise(SIGTERM) == 0);
+        emit('R');
+        assert(sigaction(SIGTERM, NULL, &current) == 0);
+        assert(current.sa_handler == handleReturningTerm);
+        _exit(0);
+    }
+
+    if (ignoresPipeAtInstall) {
+        assert(raise(SIGPIPE) == 0);
+        emit('R');
+
+        reinstall();
+        struct sigaction action;
+        assert(sigaction(SIGPIPE, NULL, &action) == 0);
+        assert(action.sa_handler == SIG_IGN);
+        int fds[2];
+        assert(pipe(fds) == 0);
+        close(fds[0]);
+        assert(write(fds[1], "x", 1) == -1 && errno == EPIPE);
+        close(fds[1]);
+        emit('R');
+
+        assert(signalAPI->isEnabled());
+        if (scenario == IgnoredPipeWithLateHandler) {
+            struct sigaction lateAction = { .sa_handler = handleOriginalSignal };
+            sigemptyset(&lateAction.sa_mask);
+            sigaddset(&lateAction.sa_mask, SIGUSR1);
+            assert(sigaction(SIGPIPE, &lateAction, NULL) == 0);
+            reinstall();
+            assert(raise(SIGPIPE) == 0);
+            assert(raise(SIGTERM) == 0);
+            assert(sigaction(SIGPIPE, NULL, &action) == 0);
+            assert(action.sa_handler == handleOriginalSignal && sigismember(&action.sa_mask, SIGUSR1) == 1);
+            assert(raise(SIGPIPE) == 0);
+        }
+        _exit(0);
+    }
+
+    if (scenario == PipeWithDefaultPredecessor || scenario == TermWithDefaultPredecessor) {
+        raise(scenario == PipeWithDefaultPredecessor ? SIGPIPE : SIGTERM);
+        _exit(23);
+    }
+
+    if (scenario == ReinstallDiagnostics) {
+        captureReinstallations = true;
+        reinstall();
+        assert(reinstallationCount == 0);
+
+        NSSetUncaughtExceptionHandler(handleFirstException);
+        struct sigaction action = { .sa_handler = handleTerm };
+        sigemptyset(&action.sa_mask);
+        assert(sigaction(SIGSEGV, &action, NULL) == 0);
+        reinstall();
+        assert(reinstallationCount == 2);
+        reinstall();
+        assert(reinstallationCount == 2);
+
+        NSSetUncaughtExceptionHandler(handleForeignException);
+        action.sa_sigaction = handleFirstSignalInfo;
+        action.sa_flags = SA_SIGINFO;
+        assert(sigaction(SIGSEGV, &action, NULL) == 0);
+        reinstall();
+        assert(reinstallationCount == 4);
+
+        assert(strcmp(reinstallations[0].monitor, "NSUncaughtException") == 0);
+        assert(reinstallations[0].displaced == (const void *)handleFirstException);
+        assert(strcmp(reinstallations[0].installed, "handleReinstalledException") == 0);
+        assert(strcmp(reinstallations[1].monitor, "SIGSEGV") == 0);
+        assert(reinstallations[1].displaced == (const void *)handleTerm);
+        assert(strcmp(reinstallations[1].installed, "handleReinstalledSignal") == 0);
+        assert(strcmp(reinstallations[2].monitor, "NSUncaughtException") == 0);
+        assert(reinstallations[2].displaced == (const void *)handleForeignException);
+        assert(strcmp(reinstallations[2].installed, "handleReinstalledException") == 0);
+        assert(strcmp(reinstallations[3].monitor, "SIGSEGV") == 0);
+        assert(reinstallations[3].displaced == (const void *)handleFirstSignalInfo);
+        assert(strcmp(reinstallations[3].installed, "handleReinstalledSignalInfo") == 0);
+        _exit(0);
+    }
 
     if (scenario == ExceptionReentry || scenario == ExceptionAfterSecondReinstall ||
         scenario == ExceptionWithoutReinstall) {
@@ -311,48 +497,41 @@ static void runChild(Scenario scenario)
         assert(sigaction(SIGTERM, NULL, &termAction) == 0);
         reinstall();
         reinstall();
-        raise(SIGTERM);
+        struct sigaction current;
+        assert(sigaction(SIGTERM, NULL, &current) == 0);
+        emit(current.sa_sigaction == termAction.sa_sigaction && current.sa_flags == termAction.sa_flags ? 'K' : 'X');
+        assert(raise(SIGTERM) == 0);
         emit('R');
-        // A new SIGTERM goes directly to the restored third-party handler.
-        struct sigaction restoredAction;
-        assert(sigaction(SIGTERM, NULL, &restoredAction) == 0);
-        assert(restoredAction.sa_flags == termAction.sa_flags);
-        assert(restoredAction.sa_sigaction == termAction.sa_sigaction);
-        assert(sigismember(&restoredAction.sa_mask, SIGUSR1) == 1);
-        raise(SIGTERM);
+
+        assert(sigaction(SIGTERM, NULL, &current) == 0);
+        if (termHandlerReenters) {
+            assert(!(current.sa_flags & SA_SIGINFO) && current.sa_handler == handleInitialTerm);
+        } else {
+            assert(current.sa_flags == termAction.sa_flags && current.sa_sigaction == termAction.sa_sigaction);
+            assert(sigismember(&current.sa_mask, SIGUSR1) == 1);
+        }
+        assert(raise(SIGTERM) == 0);
         emit('R');
-        // The process remains alive with Crash monitoring disabled.
-        raise(SIGSEGV);
-        _exit(10);
+        if (termHandlerReenters) {
+            // The process remains alive with Crash monitoring disabled.
+            raise(SIGSEGV);
+            _exit(10);
+        }
+        _exit(0);
     }
 
-    if (scenario == DeferredTermReentry || scenario == AbortDuringTermForwarding) {
-        if (scenario == DeferredTermReentry) {
-            struct sigaction firstAction = { .sa_handler = handleFirstSignal };
-            sigemptyset(&firstAction.sa_mask);
-            assert(sigaction(SIGTERM, &firstAction, NULL) == 0);
-            reinstall();
-        }
-        struct sigaction termAction = {
-            .sa_handler = scenario == DeferredTermReentry ? restoreAndRedeliverSignal : abortFromTermHandler
-        };
-        sigemptyset(&termAction.sa_mask);
-        assert(sigaction(SIGTERM, &termAction, &savedSignal) == 0);
-        reinstall();
+    if (scenario == AbortDuringTermForwarding) {
         raise(SIGTERM);
         _exit(15);
     }
 
     if (scenario == RestoreSignalsAfterTerm) {
-        struct sigaction illAction = { .sa_sigaction = handleDisplacedIll, .sa_flags = SA_SIGINFO | SA_RESTART };
+        struct sigaction illAction = { .sa_sigaction = forwardToSavedSignal, .sa_flags = SA_SIGINFO | SA_RESTART };
         sigemptyset(&illAction.sa_mask);
         sigaddset(&illAction.sa_mask, SIGUSR1);
-        assert(sigaction(SIGILL, &illAction, NULL) == 0);
+        assert(sigaction(SIGILL, &illAction, &savedSignal) == 0);
         assert(sigaction(SIGILL, NULL, &illAction) == 0);
 
-        struct sigaction termAction = { .sa_handler = handleTerm };
-        sigemptyset(&termAction.sa_mask);
-        assert(sigaction(SIGTERM, &termAction, NULL) == 0);
         struct sigaction abortAction = { .sa_handler = handleFirstSignal };
         sigemptyset(&abortAction.sa_mask);
         assert(sigaction(SIGABRT, &abortAction, NULL) == 0);
@@ -366,9 +545,9 @@ static void runChild(Scenario scenario)
         emit('R');
         struct sigaction currentAction;
         assert(sigaction(SIGPIPE, NULL, &currentAction) == 0);
-        assert(!(currentAction.sa_flags & SA_SIGINFO) && currentAction.sa_handler == handleOriginalPipe);
+        assert(!(currentAction.sa_flags & SA_SIGINFO) && currentAction.sa_handler == handleOriginalSignal);
         assert(sigaction(SIGILL, NULL, &currentAction) == 0);
-        assert(currentAction.sa_flags == illAction.sa_flags && currentAction.sa_sigaction == handleDisplacedIll);
+        assert(currentAction.sa_flags == illAction.sa_flags && currentAction.sa_sigaction == forwardToSavedSignal);
         assert(sigismember(&currentAction.sa_mask, SIGUSR1) == 1);
         assert(sigaction(SIGABRT, NULL, &currentAction) == 0);
         assert(!(currentAction.sa_flags & SA_SIGINFO) && currentAction.sa_handler == handleLateAbort);
@@ -378,53 +557,90 @@ static void runChild(Scenario scenario)
         _exit(0);
     }
 
-    if (scenario == PreserveLateHandlerOnOriginalChain) {
-        struct sigaction pipeAction = { .sa_sigaction = forwardToSavedSignal, .sa_flags = SA_SIGINFO };
+    if (scenario == TermDuringIllReinstall || scenario == RestorePipeAfterIll) {
+        struct sigaction ill = { .sa_handler = handleReturningFirstSignal };
+        sigemptyset(&ill.sa_mask);
+        assert(sigaction(SIGILL, &ill, NULL) == 0);
+        sendTermAfterIllRegistration = scenario == TermDuringIllReinstall;
+        reinstall();
+        struct sigaction current;
+        if (scenario == TermDuringIllReinstall) {
+            assert(!sendTermAfterIllRegistration);
+            assert(sigaction(SIGILL, NULL, &current) == 0);
+            assert(current.sa_handler == handleReturningFirstSignal);
+            assert(raise(SIGILL) == 0);
+        } else {
+            struct sigaction latePipe = { .sa_sigaction = forwardToSavedSignal, .sa_flags = SA_SIGINFO };
+            sigemptyset(&latePipe.sa_mask);
+            assert(sigaction(SIGPIPE, &latePipe, &savedSignal) == 0);
+            assert(raise(SIGILL) == 0);
+            assert(sigaction(SIGPIPE, NULL, &current) == 0);
+            assert(current.sa_handler == handleOriginalSignal);
+            assert(raise(SIGPIPE) == 0);
+        }
+        _exit(0);
+    }
+
+    if (scenario == LegacyPipeRedelivery) {
+        struct sigaction pipeAction = { .sa_sigaction = forwardToSavedSignalAndMark, .sa_flags = SA_SIGINFO };
         sigemptyset(&pipeAction.sa_mask);
         assert(sigaction(SIGPIPE, &pipeAction, &savedSignal) == 0);
         raise(SIGPIPE);
-        assert(sigaction(SIGPIPE, NULL, &pipeAction) == 0);
-        assert((pipeAction.sa_flags & SA_SIGINFO) && pipeAction.sa_sigaction == forwardToSavedSignal);
+        emit('R');
         _exit(0);
     }
 
     if (scenario == EnabledTerm) {
         ftcrashcm_signal_sigterm_setMonitoringEnabled(true);
-        struct sigaction termAction = { .sa_handler = handleTerm };
-        sigemptyset(&termAction.sa_mask);
-        assert(sigaction(SIGTERM, &termAction, NULL) == 0);
         reinstall();
         reinstall();
         raise(SIGTERM);
         _exit(0);
     }
 
-    if (chainedPipe || scenario == PipeHandlerReturns || scenario == PipeHandlerReentry) {
-        struct sigaction pipeAction = { 0 };
-        sigemptyset(&pipeAction.sa_mask);
-        if (scenario == DeferredPipeReentry || scenario == NestedPipeReentry) {
-            pipeAction.sa_handler = restoreAndRedeliverSignal;
-            pipeAction.sa_flags = scenario == NestedPipeReentry ? SA_NODEFER : 0;
-        } else if (chainedPipe || scenario == PipeHandlerReentry) {
-            pipeAction.sa_flags = SA_SIGINFO;
-            pipeAction.sa_sigaction = scenario == ChainedPipeHandlerReentry
-                ? forwardTwiceToSavedSignal : forwardToSavedSignal;
-        } else {
-            sigaddset(&pipeAction.sa_mask, SIGUSR1);
-            pipeAction.sa_handler = handleOriginalPipe;
+    const bool latePipeCallback = pipeCallback || scenario == PipeCallbackWithDefaultPredecessor;
+    if (latePipeCallback || scenario == PipeHandlerReturns) {
+        callSavedPipeHandlerTwice = scenario == RepeatedPipeCallback;
+        jumpFromPipeHandler = scenario == PipeCallbackThenLongJump;
+        struct sigaction lateAction = {
+            .sa_sigaction = handleChainedPipe,
+            .sa_flags = SA_SIGINFO
+        };
+        sigemptyset(&lateAction.sa_mask);
+        if (latePipeCallback) {
+            assert(sigaction(SIGPIPE, &lateAction, &savedSignal) == 0);
+            assert(sigaction(SIGPIPE, NULL, &lateAction) == 0);
         }
-        assert(sigaction(SIGPIPE, &pipeAction, &savedSignal) == 0);
         reinstall();
+        if (latePipeCallback) {
+            struct sigaction current;
+            assert(sigaction(SIGPIPE, NULL, &current) == 0);
+            emit(current.sa_sigaction == lateAction.sa_sigaction && current.sa_flags == lateAction.sa_flags ? 'K' : 'X');
+        }
 
         int fds[2];
         assert(pipe(fds) == 0);
         close(fds[0]);
-        const int writes = scenario == PipeHandlerReturns ? 2 : 1;
+        if (jumpFromPipeHandler) {
+            if (sigsetjmp(pipeRecovery, 1) != 0) {
+                emit('J');
+            }
+        }
+        const int writes = jumpFromPipeHandler ? 1 : 2;
         for (int i = 0; i < writes; i++) {
             assert(write(fds[1], "x", 1) == -1 && errno == EPIPE);
             emit('R');
         }
         close(fds[1]);
+        struct sigaction current;
+        assert(sigaction(SIGPIPE, NULL, &current) == 0);
+        if (latePipeCallback) {
+            assert(!(current.sa_flags & SA_SIGINFO) && current.sa_handler == handleOriginalSignal);
+            assert(sigismember(&current.sa_mask, SIGUSR1) == 1);
+        } else {
+            assert(!(current.sa_flags & SA_SIGINFO) && current.sa_handler == handleOriginalSignal);
+            assert(sigismember(&current.sa_mask, SIGUSR1) == 1);
+        }
         _exit(0);
     }
 
@@ -453,7 +669,7 @@ static void runChild(Scenario scenario)
         assert(sigaction(SIGBUS, &firstAction, NULL) == 0);
         assert(sigaction(SIGSEGV, &firstAction, NULL) == 0);
         reinstall();
-    } else if (scenario == SignalReentryAfterSecondReinstall) {
+    } else if (scenario == SignalCallbackAfterSecondReinstall) {
         struct sigaction firstAction = { .sa_sigaction = handleFirstSignalInfo, .sa_flags = SA_SIGINFO };
         sigemptyset(&firstAction.sa_mask);
         assert(sigaction(SIGSEGV, &firstAction, NULL) == 0);
@@ -462,16 +678,19 @@ static void runChild(Scenario scenario)
 
     foreignAction.sa_flags = SA_SIGINFO;
     sigemptyset(&foreignAction.sa_mask);
-    if (scenario == SignalReentry || scenario == SignalReentryAfterSecondReinstall ||
-        scenario == SignalWithoutReinstall) {
-        foreignAction.sa_sigaction = scenario == SignalWithoutReinstall ? forwardToSavedSignal : handleForeignSignal;
+    if (scenario == SignalCallback || scenario == SignalCallbackAfterSecondReinstall ||
+        scenario == SignalWithoutReinstall || scenario == SignalWithoutReinstallReturningHandlers) {
+        foreignAction.sa_sigaction = scenario == SignalWithoutReinstallReturningHandlers
+                                         ? forwardToSavedSignalAndMark
+                                         : forwardToSavedSignal;
         assert(sigaction(SIGSEGV, &foreignAction, &savedSignal) == 0);
-        if (scenario != SignalWithoutReinstall) {
+        if (scenario != SignalWithoutReinstall && scenario != SignalWithoutReinstallReturningHandlers) {
             reinstall();
             reinstall();
         }
         raise(SIGSEGV);
-        _exit(11);
+        emit('R');
+        _exit(0);
     }
 
     // Darwin can report a protection fault as either SIGBUS or SIGSEGV.
@@ -535,28 +754,52 @@ int main(void)
 {
     bool passed = expect("original signal context", Fault, "FP", SIGBUS);
     passed &= expect("original signal context after a second reinstallation", FaultAfterSecondReinstall, "FP", SIGBUS);
-    passed &= expect("unreported SIGTERM disables monitors and forwards the original signal", DisabledTerm, "THRHR", SIGSEGV);
-    passed &= expect("unreported SIGTERM reentry exits by the original signal", DisabledTermReentry, "TH", SIGTERM);
-    passed &= expect("deferred SIGTERM reentry after reinstallation ends by SIGTERM", DeferredTermReentry, "TH", SIGTERM);
+    passed &= expect("reinstallation leaves a non-forwarding SIGTERM handler in control",
+                     DisabledTerm, "KHRHR", 0);
+    passed &= expect("SIGTERM without its own reinstall restores and redelivers to the initial handler",
+                     DisabledTermReentry, "KTHARAR", SIGSEGV);
+    passed &= expect("an SDK-owned SIGTERM restores a saved default disposition without a report",
+                     TermWithDefaultPredecessor, "T", SIGTERM);
     passed &= expect("SIGABRT during SIGTERM forwarding reaches the original handler", AbortDuringTermForwarding, "THA", SIGABRT);
-    passed &= expect("SIGTERM shutdown restores original and reinstalled handlers", RestoreSignalsAfterTerm, "THRIPO", 0);
-    passed &= expect("shutdown preserves a later handler on the original chain", PreserveLateHandlerOnOriginalChain, "PFI", 0);
+    passed &= expect("SIGTERM shutdown restores handlers and later SIGILL callbacks bypass Guance",
+                     RestoreSignalsAfterTerm, "THRIPO", 0);
+    passed &= expect("without reinstallation, SIGPIPE restores the original handler and redelivers",
+                     LegacyPipeRedelivery, "PFQIR", 0);
+    passed &= expect("SIGPIPE ignored before installation produces no report", IgnoredPipe, "RR", 0);
+    passed &= expect("a later handler for a previously ignored SIGPIPE stays in control",
+                     IgnoredPipeWithLateHandler, "RRITHI", 0);
+    passed &= expect("SIGILL teardown restores the initial SIGPIPE handler", RestorePipeAfterIll, "FAI", 0);
+    passed &= expect("SIGTERM during SIGILL reinstall restores the displaced handler", TermDuringIllReinstall, "THA", 0);
+    passed &= expect("SIGTERM reinstall leaves the SDK handler in control", ReturningTerm, "TIR", 0);
+    passed &= expect("reported SIGTERM restores its returning original handler", ReportedReturningTerm, "FIR", 0);
     passed &= expect("monitored SIGTERM with a one-argument handler", EnabledTerm, "FH", 0);
-    passed &= expect("closed pipe writes return EPIPE after SIGPIPE forwarding", PipeHandlerReturns, "FIRIR", 0);
-    passed &= expect("SIGPIPE handler reentry exits by SIGPIPE", PipeHandlerReentry, "FP", SIGPIPE);
-    passed &= expect("SIGPIPE reaches the initial host handler with original context and returns EPIPE",
-                     ChainedPipeHandlerReturns, "FPIR", 0);
-    passed &= expect("a second call to the initial SDK handler exits by SIGPIPE", ChainedPipeHandlerReentry, "FPIP", SIGPIPE);
-    passed &= expect("deferred delivery to the initial SDK handler exits by SIGPIPE", DeferredPipeReentry, "FH", SIGPIPE);
-    passed &= expect("nested kernel delivery to the initial SDK handler exits by SIGPIPE", NestedPipeReentry, "FH", SIGPIPE);
+    passed &= expect("an SDK-owned SIGPIPE restores the original handler and returns EPIPE",
+                     PipeHandlerReturns, "FIRIR", 0);
+    passed &= expect("an SDK-owned SIGPIPE restores a saved default disposition",
+                     PipeWithDefaultPredecessor, "F", SIGPIPE);
+    passed &= expect("a later SIGPIPE handler forwards to the saved default disposition",
+                     PipeCallbackWithDefaultPredecessor, "KPF", SIGPIPE);
+    passed &= expect("two closed-pipe writes return EPIPE when the third party calls the saved SDK entry",
+                     PipeCallback, "KPFIRIR", 0);
+    passed &= expect("repeated saved SDK callbacks follow the original SIGPIPE redelivery path",
+                     RepeatedPipeCallback, "KPFPIRIR", 0);
+    passed &= expect("a closed-pipe write after siglongjmp returns EPIPE",
+                     PipeCallbackThenLongJump, "KPFIJIR", 0);
     passed &= expect("SIGILL handler receives the original context and returns", InfoHandlerReturns, "FIR", 0);
     passed &= expect("single-argument SIGABRT handler returns", LegacyHandlerReturns, "FOR", 0);
-    passed &= expect("signal handler reentry exits by original signal", SignalReentry, "FP", SIGSEGV);
-    passed &= expect("signal reentry after a second reinstallation", SignalReentryAfterSecondReinstall, "FP", SIGSEGV);
+    passed &= expect("a saved SDK callback after reinstall breaks the return cycle through the system",
+                     SignalCallback, "FP", SIGSEGV);
+    passed &= expect("a saved reinstalled SDK callback breaks the return cycle through the system",
+                     SignalCallbackAfterSecondReinstall, "FP", SIGSEGV);
     passed &= expect("existing signal handler chain", SignalWithoutReinstall, "PFA", SIGSEGV);
+    passed &= expect("without reinstallation, a returning predecessor receives kernel redelivery",
+                     SignalWithoutReinstallReturningHandlers, "PFQAR", 0);
     passed &= expect("exception handler reentry forwards once", ExceptionReentry, "FP", SIGABRT);
     passed &= expect("exception reentry after a second reinstallation", ExceptionAfterSecondReinstall, "FP", SIGABRT);
     passed &= expect("later exception handler without reinstallation", ExceptionWithoutReinstall, "PF", SIGABRT);
+    passed &= expect("original exception handler forwards a nested callback without reinstallation",
+                     NestedExceptionWithoutReinstall, "FAA", SIGABRT);
+    passed &= expect("reinstallation identifies displaced handlers and skips unchanged registrations", ReinstallDiagnostics, "", 0);
     if (passed) {
         puts("Crash handler reinstallation: repeated takeover, original context, SIGTERM and reentry checks passed");
     }

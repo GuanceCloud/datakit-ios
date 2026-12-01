@@ -158,11 +158,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// automatically calling it for transient HTTP 401 or request failures.
 + (void)resetVisitorID;
 
-/// Call after RUM crash collection and the other crash reporter are enabled.
-/// Reinstalls displaced Objective-C exception and BSD signal handlers.
-/// Call again if another reporter replaces the SDK's handlers. Avoid concurrent handler changes.
-/// The SDK handles the crash first and forwards the original crash to the displaced handler.
-/// SIGTERM stops Crash monitoring and is forwarded without a report by default.
+/// Reinstalls displaced Objective-C exception and BSD signal handlers, except SIGPIPE and SIGTERM.
+/// Call after RUM crash collection is active and the other crash reporter has installed its handlers.
+/// Handler registrations are process-wide. Serialize this call with other handler registration changes.
+/// A later installation can replace these handlers. Call again after that installation completes.
+/// The SDK handles the event first, then passes it to the displaced handler.
+/// That handler controls further forwarding and whether it terminates the process.
+/// SIGPIPE and SIGTERM are not reinstalled. If either signal reaches an SDK callback, the SDK forwards it to the handler saved at initial installation.
+/// SIGTERM reporting is disabled by default. Handling SIGTERM stops Crash monitoring without writing a report.
 /// Has no effect before SDK crash collection is active. Mach exceptions and C++ terminate are unaffected.
 + (void)reinstallCrashHandlers;
 

@@ -19,9 +19,16 @@
 
 #include "FTCrashLogger.h"
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <os/log.h>
 #include <stdatomic.h>
 #include <string.h>
+
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "Crash logging requires lock-free pointer access");
 
@@ -59,10 +66,32 @@ void ft_asyncLogC(int levelType, const char *level, const char *file, const char
         return;
     }
 
+    const int savedErrno = fmt == NULL ? errno : 0;
     char buffer[256];
     va_list args;
     va_start(args, fmt);
-    vsnprintf(buffer, sizeof(buffer), fmt, args);
+    if (fmt != NULL) {
+        vsnprintf(buffer, sizeof(buffer), fmt, args);
+    } else {
+        // FTLOG_REINSTALLED_HANDLER supplies handler identity from the normal reinstall path.
+        const char *monitor = va_arg(args, const char *);
+        const void *displaced = va_arg(args, const void *);
+        const char *installed = va_arg(args, const char *);
+#if __has_feature(ptrauth_calls)
+        displaced = ptrauth_strip(displaced, ptrauth_key_function_pointer);
+#endif
+        Dl_info info = { 0 };
+        if (dladdr(displaced, &info) != 0 && info.dli_fname != NULL && info.dli_fbase != NULL) {
+            const uintptr_t offset = (uintptr_t)displaced - (uintptr_t)info.dli_fbase;
+            snprintf(buffer, sizeof(buffer),
+                     "Reinstalled %s: replaced %.64s+0x%" PRIxPTR " (nearest=%.80s), installed %s",
+                     monitor, lastPathEntry(info.dli_fname), offset,
+                     info.dli_sname != NULL ? info.dli_sname : "unavailable", installed);
+        } else {
+            snprintf(buffer, sizeof(buffer), "Reinstalled %s: replaced handler image unavailable, installed %s",
+                     monitor, installed);
+        }
+    }
     va_end(args);
 
     switch (levelType) {
@@ -80,5 +109,8 @@ void ft_asyncLogC(int levelType, const char *level, const char *file, const char
             os_log_info(logger, "[FTLog][Crash][%{public}s] %{public}s %{public}s [Line %d] %{public}s",
                         level, lastPathEntry(file), function, line, buffer);
             break;
+    }
+    if (fmt == NULL) {
+        errno = savedErrno;
     }
 }

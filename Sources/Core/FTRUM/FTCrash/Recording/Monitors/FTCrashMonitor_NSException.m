@@ -55,6 +55,9 @@ static struct {
 
 } g_state = { .reinstalling = ATOMIC_FLAG_INIT };
 
+// A displaced handler can call either SDK entry it saved before reinstall.
+static _Thread_local bool handlingReinstalledException;
+
 static bool isEnabled(void) { return g_state.isEnabled && g_state.installedState == FTCrashCM_Installed; }
 
 // ============================================================================
@@ -101,15 +104,6 @@ static FTCRASH_NOINLINE void handleException(NSException *exception, BOOL isUser
                                         BOOL logAllThreads,
                                         NSUncaughtExceptionHandler *nextHandler) FTCRASH_KEEP_FUNCTION_IN_STACKTRACE
 {
-    // A reporter may call the SDK handler it saved before reinstallation.
-    static _Thread_local bool handlingUncaughtException;
-    if (!isUserReported) {
-        if (handlingUncaughtException) {
-            return;
-        }
-        handlingUncaughtException = true;
-    }
-
     const uint64_t eventTime = ft_earlyCrashNow();
     if (isEnabled()) {
         FTLOG_DEBUG("Trapped exception start");
@@ -155,11 +149,8 @@ static FTCRASH_NOINLINE void handleException(NSException *exception, BOOL isUser
     exit_immediately:
         free(callstack);
     }
-    if (!isUserReported) {
-        if (nextHandler != NULL) {
-            nextHandler(exception);
-        }
-        handlingUncaughtException = false;
+    if (!isUserReported && nextHandler != NULL) {
+        nextHandler(exception);
     }
     FTCRASH_THWART_TAIL_CALL_OPTIMISATION
 }
@@ -172,13 +163,24 @@ static FTCRASH_NOINLINE void handleException(NSException *exception, BOOL isUser
 
 static void handleUncaughtException(NSException *exception) FTCRASH_KEEP_FUNCTION_IN_STACKTRACE
 {
+    if (handlingReinstalledException) {
+        return;
+    }
     handleException(exception, NO, YES, g_state.previousUncaughtExceptionHandler);
     FTCRASH_THWART_TAIL_CALL_OPTIMISATION
 }
 
 static void handleReinstalledException(NSException *exception) FTCRASH_KEEP_FUNCTION_IN_STACKTRACE
 {
-    handleException(exception, NO, YES, atomic_load(&g_state.replacedHandler));
+    if (handlingReinstalledException) {
+        return;
+    }
+    handlingReinstalledException = true;
+    @try {
+        handleException(exception, NO, YES, atomic_load(&g_state.replacedHandler));
+    } @finally {
+        handlingReinstalledException = false;
+    }
     FTCRASH_THWART_TAIL_CALL_OPTIMISATION
 }
 
@@ -192,6 +194,7 @@ void ftcrashcm_nsexception_reinstallHandler(void)
     if (current != NULL && current != handleUncaughtException && current != handleReinstalledException) {
         atomic_store(&g_state.replacedHandler, current);
         NSSetUncaughtExceptionHandler(handleReinstalledException);
+        FTLOG_REINSTALLED_HANDLER("NSUncaughtException", (const void *)current, "handleReinstalledException");
     }
 
     atomic_flag_clear(&g_state.reinstalling);
