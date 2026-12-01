@@ -13,7 +13,7 @@
 
 # 1.6.9
 
-1. Automatic Long Task and ANR collection now ignores background stalls by default, and ANR reports retain the application state captured at stall start. Improved stall timing accuracy, captured stack preservation, and monitor startup reliability.
+1. Automatic Long Task and ANR collection now ignores background stalls by default, and ANR reports retain the application state captured at stall start. Improved stall timing accuracy, captured stack preservation, and monitor startup reliability. Prevented SDK method swizzling and automatic View scanning from triggering Objective-C `+initialize` prematurely.
 2. Added `FTRumConfig.enableTraceUserViewLoadingTime` and `viewLoadingTimeClassNameExcludes` to disable automatic page loading-time collection globally or by controller class while preserving RUM View tracking.
 3. Added the RUM Resource `network_signal_strength` field to report network link quality on iOS 26, tvOS 26, and macOS 26 or later. Network state is captured when the Resource starts.
 4. Improved RUM `custom_keys` reporting to include global custom context, user extra properties, and custom event properties.
