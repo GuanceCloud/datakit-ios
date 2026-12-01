@@ -1,3 +1,8 @@
+# 1.6.10-beta.1
+
+1. Added `+[FTSDKAgent reinstallCrashHandlers]` to restore Guance crash collection when another crash reporter replaces its handlers. Improved forwarding for uncaught Objective-C exceptions and BSD signals when multiple crash reporters are installed.
+---
+
 # 1.6.10-alpha.1
 
 1. Improved automatic `URLSession` instrumentation compatibility with dynamically generated delegate classes and cyclic delegate forwarding.

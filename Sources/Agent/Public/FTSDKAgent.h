@@ -158,17 +158,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// automatically calling it for transient HTTP 401 or request failures.
 + (void)resetVisitorID;
 
-/// Reinstalls displaced Objective-C exception and BSD signal handlers, except SIGPIPE and SIGTERM.
-/// Call after RUM crash collection is active and the other crash reporter has installed its handlers.
-/// Handler registrations are process-wide. Serialize this call with other handler registration changes.
-/// A later installation can replace these handlers. Call again after that installation completes.
-/// The SDK handles the event first, then passes it to the displaced handler.
-/// That handler controls further forwarding and whether it terminates the process.
-/// SIGPIPE and SIGTERM are not reinstalled. If either signal reaches an SDK callback, the SDK forwards it to the handler saved at initial installation.
-/// SIGTERM reporting is disabled by default. Handling SIGTERM stops Crash monitoring without writing a report.
-/// Has no effect before SDK crash collection is active. Mach exceptions and C++ terminate are unaffected.
-+ (void)reinstallCrashHandlers;
-
 /// Trigger request to get remote configuration environment variables
 /// The minimum update time interval defaults to FTSDKConfig.remoteConfigMiniUpdateInterval. If the time interval since the last request doesn't meet the setting, no request will be initiated
 + (void)updateRemoteConfig;
@@ -198,6 +187,27 @@ NS_ASSUME_NONNULL_BEGIN
 ///   - url: The Dataway upload URL
 ///   - token: The client authentication token for Dataway
 + (void)setDatawayURL:(NSString *)url clientToken:(NSString *)token;
+
+
+/**
+ * Reinstalls the Guance SDK's handlers for uncaught Objective-C exceptions
+ * and BSD signals, excluding SIGPIPE and SIGTERM.
+ *
+ * Use this method only if another crash reporter replaces the SDK's handlers
+ * without forwarding crash events to them and the order in which the crash
+ * reporters are enabled cannot be changed.
+ *
+ * Call this method after Guance RUM crash collection is active and the other
+ * crash reporter has installed its handlers.
+ *
+ * @warning Handler registration is process-wide. Serialize this call with
+ * other handler registrations. The SDK handles the crash event first and,
+ * when applicable, forwards it to the handler it displaced. Further forwarding
+ * depends on that handler and the SDK's recursion protection. Previously
+ * registered handlers may miss the event. Verify that each crash reporter
+ * you rely on still receives crash events.
+ */
++ (void)reinstallCrashHandlers;
 
 #pragma mark ========== DEPRECATED ==========
 /// Set filter Resource domain
