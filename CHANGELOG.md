@@ -1,3 +1,12 @@
+# 1.6.10
+
+1. Improved automatic `URLSession` instrumentation compatibility with dynamically generated delegate classes and cyclic delegate forwarding.
+2. Added `+[FTSDKAgent reinstallCrashHandlers]` to restore Guance crash collection when another crash reporter replaces its handlers. Call it after Guance RUM crash collection is active and the other reporter has installed its handlers. Improved forwarding for uncaught Objective-C exceptions and BSD signals when multiple crash reporters are installed.
+3. Added opt-in local Crash Monitor diagnostics via `[FTLog enableCrashMonitorLog:YES]`. Logging is disabled by default, can be enabled before SDK initialization, and works independently of SDK debug logging.
+4. Fixed a potential SDK shutdown deadlock involving RUM Resource callbacks. After restart, the SDK ignores late callbacks from requests it was tracking before shutdown.
+5. Added device model mappings for iPhone 18 Pro, iPhone 18 Pro Max, iPhone Duo, and iPhone 17e.
+---
+
 # 1.6.10-beta.1
 
 1. Added `+[FTSDKAgent reinstallCrashHandlers]` to restore Guance crash collection when another crash reporter replaces its handlers. Improved forwarding for uncaught Objective-C exceptions and BSD signals when multiple crash reporters are installed.
