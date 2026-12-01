@@ -43,8 +43,6 @@
 #import "FTSessionReplayConfig.h"
 #import "FTModuleManager.h"
 #import "FTRemoteConfigManager.h"
-#import "FTScheduler.h"
-#import "FTQueue.h"
 #import "FTRecordingCoordinator.h"
 #import "FTFeatureStorage.h"
 #import "FTFeatureDirectories.h"
@@ -67,32 +65,15 @@ typedef NS_ENUM(NSInteger, SampleState) {
 @interface FTSessionReplayFeature(Testing)
 @property (nonatomic, strong) dispatch_queue_t processorsQueue;
 @property (nonatomic, strong) FTSessionReplayConfig *config;
-@property (nonatomic, assign) SampleState sampleState;
-@property (nonatomic, strong) id<FTScheduler> scheduler;
-- (FTRecordingCoordinator *)ft_recordingCoordinator;
-- (void)evaluateRecordingConditions;
+@property (nonatomic, assign, readonly) SampleState sampleState;
 @end
 
 @implementation FTSessionReplayFeature(Testing)
 @dynamic processorsQueue;
 @dynamic config;
-- (FTRecordingCoordinator *)ft_recordingCoordinator {
-    return [self valueForKey:@"recordingCoordinator"];
-}
 - (SampleState)sampleState {
-    return (SampleState)[self ft_recordingCoordinator].sampleState;
-}
-- (void)setSampleState:(SampleState)sampleState {
-    [[self ft_recordingCoordinator] setSampleState:(FTRecordingSampleState)sampleState];
-}
-- (id<FTScheduler>)scheduler {
-    return [self ft_recordingCoordinator].scheduler;
-}
-- (void)setScheduler:(id<FTScheduler>)scheduler {
-    [self ft_recordingCoordinator].scheduler = scheduler;
-}
-- (void)evaluateRecordingConditions {
-    [[self ft_recordingCoordinator] evaluateRecordingConditions];
+    FTRecordingCoordinator *coordinator = [self valueForKey:@"recordingCoordinator"];
+    return (SampleState)coordinator.sampleState;
 }
 @end
 
@@ -107,38 +88,6 @@ typedef NS_ENUM(NSInteger, SampleState) {
 @interface FTTmpCacheManager(Testing)
 - (void)cleanupLastProcess;
 - (void)receive:(NSString *)key message:(NSDictionary *)message;
-@end
-
-@interface FTTestSyncQueue : NSObject<FTQueue>
-@end
-@implementation FTTestSyncQueue
-- (void)run:(void (^)(void))block {
-    if (block) {
-        block();
-    }
-}
-@end
-
-@interface FTTestSessionReplayScheduler : NSObject<FTScheduler>
-@property (nonatomic, strong, readonly) id<FTQueue> queue;
-@property (nonatomic, assign) NSInteger startCount;
-@property (nonatomic, assign) NSInteger stopCount;
-@end
-@implementation FTTestSessionReplayScheduler
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        _queue = [[FTTestSyncQueue alloc] init];
-    }
-    return self;
-}
-- (void)scheduleWithOperation:(void (^)(void))operation {}
-- (void)start {
-    self.startCount += 1;
-}
-- (void)stop {
-    self.stopCount += 1;
-}
 @end
 
 @interface FTTestSessionReplayCacheWriter : NSObject<FTCacheWriter>
@@ -909,32 +858,6 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
     XCTAssertFalse([context.realDirectory hasFileWithName:afterErrorPreviousProcessFile]);
     XCTAssertTrue([context.cacheDirectory hasFileWithName:currentProcessFile]);
     XCTAssertFalse([context.realDirectory hasFileWithName:currentProcessFile]);
-}
-
-- (void)testSessionReplayRecordingStartsForErrorSampleState{
-    FTSessionReplayFeature *feature = [[FTSessionReplayFeature alloc] initWithConfig:[[FTSessionReplayConfig alloc] init]];
-    FTTestSessionReplayScheduler *scheduler = [[FTTestSessionReplayScheduler alloc] init];
-    feature.scheduler = scheduler;
-    feature.sampleState = SampleStateError;
-
-    [feature startRecording];
-
-    XCTAssertEqual(scheduler.startCount, 1);
-    XCTAssertEqual(scheduler.stopCount, 0);
-}
-
-- (void)testSessionReplayRecordingStopsForNoneSampleState{
-    FTSessionReplayFeature *feature = [[FTSessionReplayFeature alloc] initWithConfig:[[FTSessionReplayConfig alloc] init]];
-    FTTestSessionReplayScheduler *scheduler = [[FTTestSessionReplayScheduler alloc] init];
-    feature.scheduler = scheduler;
-    feature.sampleState = SampleStateError;
-    [feature startRecording];
-
-    feature.sampleState = SampleStateNone;
-    [feature evaluateRecordingConditions];
-
-    XCTAssertEqual(scheduler.startCount, 1);
-    XCTAssertEqual(scheduler.stopCount, 1);
 }
 
 - (void)testFeatureStorageUpdatesCacheWriterActiveStateForTrackingConsent{

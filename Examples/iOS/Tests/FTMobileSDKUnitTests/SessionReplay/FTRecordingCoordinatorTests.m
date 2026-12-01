@@ -87,6 +87,30 @@
         trackingConsentDidChange:nil];
 }
 
+- (void)testSessionReplayRecordingStartsForErrorSampleState {
+    FTRecordingCoordinatorTestScheduler *scheduler = [FTRecordingCoordinatorTestScheduler new];
+    FTRecordingCoordinator *coordinator = [self coordinatorWithScheduler:scheduler];
+    [coordinator setSampleState:FTRecordingSampleStateError];
+
+    [coordinator startRecording];
+
+    XCTAssertEqual(scheduler.startCount, 1);
+    XCTAssertEqual(scheduler.stopCount, 0);
+}
+
+- (void)testSessionReplayRecordingStopsForNoneSampleState {
+    FTRecordingCoordinatorTestScheduler *scheduler = [FTRecordingCoordinatorTestScheduler new];
+    FTRecordingCoordinator *coordinator = [self coordinatorWithScheduler:scheduler];
+    [coordinator setSampleState:FTRecordingSampleStateError];
+    [coordinator startRecording];
+
+    [coordinator handleRUMContextMessage:@{}];
+
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNone);
+    XCTAssertEqual(scheduler.startCount, 1);
+    XCTAssertEqual(scheduler.stopCount, 1);
+}
+
 - (void)testExternalRecorderOwnersPauseUntilLastOwnerReleases {
     FTRecordingCoordinatorTestScheduler *scheduler = [FTRecordingCoordinatorTestScheduler new];
     FTRecordingCoordinator *coordinator = [self coordinatorWithScheduler:scheduler];

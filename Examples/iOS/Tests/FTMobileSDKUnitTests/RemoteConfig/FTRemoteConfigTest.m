@@ -641,9 +641,17 @@
     id<OHHTTPStubsDescriptor> stubs = [self mockRemoteData];
     self.expectation = [self expectationWithDescription:@"UpdateRemoteConfig"];
     [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    dispatch_semaphore_t allowRemoteConfig = dispatch_semaphore_create(0);
     
     FTSDKConfig *config = [[FTSDKConfig alloc]initWithDatakitUrl:datakit];
     config.remoteConfiguration = YES;
+    config.remoteConfigFetchCompletionBlock = ^FTRemoteConfigModel *(BOOL success, NSError *error, FTRemoteConfigModel *model, NSDictionary *content) {
+        XCTAssertTrue(success);
+        XCTAssertNil(error);
+        // The SDK applies the fetched config after this callback returns.
+        XCTAssertEqual(dispatch_semaphore_wait(allowRemoteConfig, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), 0L);
+        return nil;
+    };
     [FTMobileAgent startWithConfigOptions:config];
     [FTRemoteConfigManager sharedInstance].delegate = self;
     FTRumConfig *rum = [[FTRumConfig alloc]initWithAppid:appId];
@@ -659,11 +667,15 @@
     [[FTMobileAgent sharedInstance] startLoggerWithConfigOptions:log];
     [[FTMobileAgent sharedInstance] startTraceWithConfigOptions:trace];
 
-    [[FTExternalDataManager sharedManager] addAction:@"testUpdate_no" actionType:@"test" property:nil];
-    
-    [self waitForExpectations:@[self.expectation]];
-    
-    
+    FTRUMManager *rumManager = [FTGlobalRumManager sharedInstance].rumManager;
+    @try {
+        [[FTExternalDataManager sharedManager] addAction:@"testUpdate_no" actionType:@"test" property:nil];
+        [rumManager syncProcess];
+    } @finally {
+        dispatch_semaphore_signal(allowRemoteConfig);
+    }
+    [self waitForExpectations:@[self.expectation] timeout:5];
+
     dispatch_sync([FTLogger sharedInstance].loggerQueue, ^{
         FTLoggerConfig *log = [FTLogger sharedInstance].config;
         XCTAssertTrue([[FTLogger sharedInstance].logLevelFilterSet containsObject:@"logTest"]);
@@ -685,13 +697,15 @@
     
     [[FTExternalDataManager sharedManager] addAction:@"testUpdate" actionType:@"test" property:nil];
     
-    [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
+    [rumManager syncProcess];
     NSArray *newArray = [[FTTrackerEventDBTool sharedManager] getFirstRecords:100 withType:FT_DATA_TYPE_RUM];
+    NSMutableArray<NSString *> *actionNames = [NSMutableArray array];
     [FTModelHelper resolveModelArray:newArray callBack:^(NSString * _Nonnull source, NSDictionary * _Nonnull tags, NSDictionary * _Nonnull fields, BOOL * _Nonnull stop) {
-        if ([source isEqualToString:FT_RUM_SOURCE_ACTION]){
-            XCTAssertTrue([tags[FT_KEY_ACTION_NAME] isEqualToString:@"testUpdate"]);
+        if ([source isEqualToString:FT_RUM_SOURCE_ACTION]) {
+            [actionNames addObject:tags[FT_KEY_ACTION_NAME] ?: @""];
         }
     }];
+    XCTAssertEqualObjects(actionNames, (@[@"testUpdate"]));
     
     [OHHTTPStubs removeStub:stubs];
     [FTMobileAgent shutDown];

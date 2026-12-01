@@ -41,6 +41,7 @@
 #import "FTVisitorIDManager.h"
 #import "FTURLSessionInstrumentation.h"
 #import "NSURLSessionTask+FTSwizzler.h"
+#import "FTURLConnectionLoopbackHTTPServer.h"
 @interface FTURLSessionInterceptor(Testing)
 @property (nonatomic, strong) dispatch_queue_t queue;
 @end
@@ -458,7 +459,7 @@
  *  RumAutoTrace = NO
  *  Session.ResourcePropertyProvider != nil
  *  Global.ResourcePropertyProvider = nil
- *  Verification: - RUM-Resource_Count = 2
+ *  Verification: - RUM-Resource_Count = 1
  *      - Custom collected URLSession: Count = 1, fields successfully added ResourcePropertyProvider custom parameters
  *      - Other URLSession: Count = 0
  */
@@ -500,69 +501,94 @@
 }
 - (void)resourcePropertyProviderWithAutoTrace:(BOOL)autoTrace enableSession:(BOOL)enableSession
                                  enableGlobal:(BOOL)enableGlobal{
+    FTURLConnectionLoopbackHTTPServer *server = [[FTURLConnectionLoopbackHTTPServer alloc] init];
+    BOOL started = [server start];
+    XCTAssertTrue(started);
+    if (!started) return;
+    [self addTeardownBlock:^{ [server stop]; }];
+    NSURL *sessionURL = [server URLForPath:@"/session"];
+    NSURL *globalURL = [server URLForPath:@"/global"];
+    NSString *sessionResponseBody = @"real/session";
+    NSString *globalResponseBody = @"real/global";
+
     ResourcePropertyProvider sessionProvider = enableSession?^NSDictionary * _Nullable(NSURLRequest *request, NSURLResponse *response, NSData *data, NSError *error) {
-        XCTAssertTrue(request);
         NSString *body = [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding];
-        NSString *responseBody = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        XCTAssertTrue([body isEqualToString:@"111"]);
-        return @{@"s_request_body":body,@"s_response_data":responseBody};
+        NSString *receivedBody = [[NSString alloc] initWithData:data ?: NSData.data encoding:NSUTF8StringEncoding];
+        return @{@"s_request_body": body ?: @"", @"s_response_data": receivedBody ?: @""};
     }:nil;
     ResourcePropertyProvider globalProvider = enableGlobal?^NSDictionary * _Nullable(NSURLRequest *request, NSURLResponse *response, NSData *data, NSError *error) {
-        XCTAssertTrue(request);
-        NSString *body = [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding];
-        NSString *responseData = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        return @{@"g_request_body":body,@"g_response_data":responseData};
+        NSString *body = [[NSString alloc] initWithData:request.HTTPBody ?: NSData.data encoding:NSUTF8StringEncoding];
+        NSString *receivedBody = [[NSString alloc] initWithData:data ?: NSData.data encoding:NSUTF8StringEncoding];
+        return @{@"g_request_body": body ?: @"", @"g_response_data": receivedBody ?: @""};
     }:nil;
     [self initSDKEnableAutoTrace:autoTrace resourcePropertyProvider:globalProvider];
-    XCTestExpectation *sessionExpectation = [self expectationWithDescription:@"Session"];
-    XCTestExpectation *globalExpectation = [self expectationWithDescription:@"Global"];
-    HttpEngineTestUtil *engine = [[HttpEngineTestUtil alloc]initWithSessionInstrumentationType:InstrumentationInherit provider:sessionProvider requestInterceptor:nil traceInterceptor:nil completion:^{
-        [sessionExpectation fulfill];
-    }];
-    [engine network:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
 
+    NSOperationQueue *callbackQueue = [[NSOperationQueue alloc] init];
+    callbackQueue.maxConcurrentOperationCount = 1;
+    FTURLSessionDelegate *delegate = [[FTURLSessionDelegate alloc] init];
+    delegate.provider = sessionProvider;
+    NSURLSession *customSession = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration
+                                                               delegate:delegate delegateQueue:callbackQueue];
+    NSURLSession *globalSession = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration
+                                                               delegate:nil delegateQueue:callbackQueue];
+    XCTestExpectation *sessionExpectation = [self expectationWithDescription:@"Session completion returned"];
+    XCTestExpectation *globalExpectation = [self expectationWithDescription:@"Global completion returned"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:sessionURL];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = [@"111" dataUsingEncoding:NSUTF8StringEncoding];
+
+    // The SDK queues resource completion after the user callback returns.
+    // A follow-up operation on the serial delegate queue waits for both steps.
+    NSURLSessionTask *sessionTask = [customSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        XCTAssertNil(error);
+        XCTAssertEqualObjects(data, [sessionResponseBody dataUsingEncoding:NSUTF8StringEncoding]);
+        [callbackQueue addOperationWithBlock:^{ [sessionExpectation fulfill]; }];
     }];
-    
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]];
-    NSString *urlStr = [[NSProcessInfo processInfo] environment][@"TRACE_URL"];
-    NSURL *url = [NSURL URLWithString:urlStr];
-    url = [url URLByAppendingPathComponent:@"global"];
-    NSURLSessionTask *globalTask = [session dataTaskWithURL:url completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        [globalExpectation fulfill];
+    NSURLSessionTask *globalTask = [globalSession dataTaskWithURL:globalURL completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        XCTAssertNil(error);
+        XCTAssertEqualObjects(data, [globalResponseBody dataUsingEncoding:NSUTF8StringEncoding]);
+        [callbackQueue addOperationWithBlock:^{ [globalExpectation fulfill]; }];
     }];
+    [sessionTask resume];
     [globalTask resume];
-  
-    [self waitForExpectations:@[sessionExpectation,globalExpectation] timeout:30];
-    
+    [self waitForExpectations:@[sessionExpectation, globalExpectation] timeout:5];
+    [customSession finishTasksAndInvalidate];
+    [globalSession finishTasksAndInvalidate];
     dispatch_sync([FTURLSessionInterceptor shared].queue, ^{});
-
     [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
+
     NSArray *newArray = [[FTTrackerEventDBTool sharedManager] getFirstRecords:10 withType:FT_DATA_TYPE_RUM];
-    __block int hasResourceCount = 0;
+    NSMutableDictionary<NSString *, NSDictionary *> *resourceFields = [NSMutableDictionary dictionary];
     [FTModelHelper resolveModelArray:newArray callBack:^(NSString * _Nonnull source, NSDictionary * _Nonnull tags, NSDictionary * _Nonnull fields, BOOL * _Nonnull stop) {
-        if ([source isEqualToString:FT_RUM_SOURCE_RESOURCE]) {
-            hasResourceCount ++;
-            NSString *requestUrl = tags[FT_KEY_RESOURCE_URL];
-            if(enableSession){
-                if(![requestUrl containsString:@"global"]){
-                    XCTAssertTrue([fields.allKeys containsObject:@"s_request_body"]);
-                    XCTAssertTrue([fields.allKeys containsObject:@"s_response_data"]);
-                }else{
-                    if(enableGlobal){
-                        XCTAssertTrue([fields.allKeys containsObject:@"g_request_body"]);
-                        XCTAssertTrue([fields.allKeys containsObject:@"g_response_data"]);
-                    }
-                }
-            }else{
-                if (enableGlobal) {
-                    XCTAssertTrue([fields.allKeys containsObject:@"g_request_body"]);
-                    XCTAssertTrue([fields.allKeys containsObject:@"g_response_data"]);
-                }
-            }
-            
+        if (![source isEqualToString:FT_RUM_SOURCE_RESOURCE]) return;
+        NSString *url = tags[FT_KEY_RESOURCE_URL];
+        if (![url isEqualToString:sessionURL.absoluteString] && ![url isEqualToString:globalURL.absoluteString]) {
+            XCTFail(@"Unexpected resource URL: %@", url);
+            return;
         }
+        XCTAssertNil(resourceFields[url], @"Duplicate resource for %@", url);
+        resourceFields[url] = fields;
     }];
-    XCTAssertEqual(hasResourceCount, autoTrace ? 2 : 1);
+
+    XCTAssertEqual(resourceFields.count, autoTrace ? 2 : 1);
+    NSDictionary *sessionFields = resourceFields[sessionURL.absoluteString];
+    XCTAssertNotNil(sessionFields);
+    XCTAssertEqualObjects(sessionFields[@"s_request_body"], enableSession ? @"111" : nil);
+    XCTAssertEqualObjects(sessionFields[@"s_response_data"], enableSession ? sessionResponseBody : nil);
+    BOOL usesGlobalProvider = !enableSession && enableGlobal;
+    XCTAssertEqualObjects(sessionFields[@"g_request_body"], usesGlobalProvider ? @"111" : nil);
+    XCTAssertEqualObjects(sessionFields[@"g_response_data"], usesGlobalProvider ? sessionResponseBody : nil);
+
+    NSDictionary *globalFields = resourceFields[globalURL.absoluteString];
+    if (autoTrace) {
+        XCTAssertNotNil(globalFields);
+        XCTAssertNil(globalFields[@"s_request_body"]);
+        XCTAssertNil(globalFields[@"s_response_data"]);
+        XCTAssertEqualObjects(globalFields[@"g_request_body"], enableGlobal ? @"" : nil);
+        XCTAssertEqualObjects(globalFields[@"g_response_data"], enableGlobal ? globalResponseBody : nil);
+    } else {
+        XCTAssertNil(globalFields);
+    }
     [[FTTrackerEventDBTool sharedManager] deleteAllDatas];
 }
 #pragma mark - Trace

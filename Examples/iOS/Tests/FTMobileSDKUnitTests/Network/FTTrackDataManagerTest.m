@@ -42,6 +42,17 @@
 @property (nonatomic, assign, readonly) BOOL isUploading;
 @property (nonatomic, assign, readonly) BOOL hasPendingUpload;
 @property (nonatomic, strong, readonly) dispatch_queue_t networkQueue;
+- (void)waitBeforeRetry:(NSTimeInterval)delay;
+@end
+
+@interface FTRetryUploadProbe : FTDataUploadWorker
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *retryDelays;
+@end
+
+@implementation FTRetryUploadProbe
+- (void)waitBeforeRetry:(NSTimeInterval)delay {
+    [self.retryDelays addObject:@(delay)];
+}
 @end
 
 @interface FTUploadSchedulingProbe : FTDataUploadWorker
@@ -1085,58 +1096,52 @@
     }
 }
 /**
- * packageId remains unchanged
- * sdk_id changes
- * Request count: normal sync + retry count (5) = 6
+ * A failed batch keeps its serial. Each request generates fresh package and data IDs.
  */
 - (void)testNetworkFail_NetworkRetry{
     [FTTrackDataManager shutDown];
     [FTLog enableLog:YES];
-    NSMutableArray<NSInputStream *> *datas = [NSMutableArray new];
-    NSMutableSet *set = [[NSMutableSet alloc]init];
+    NSMutableArray<NSInputStream *> *bodyStreams = [NSMutableArray array];
+    NSMutableArray<NSString *> *packageIDs = [NSMutableArray array];
     NSString *urlStr = @"http://www.test.com/some/url/retry";
     id<OHHTTPStubsDescriptor> stub = [OHHTTPStubs stubRequestsPassingTest:^BOOL(NSURLRequest *request) {
-        if ([request.URL.absoluteString containsString:urlStr]) {
-            NSString *str = [request.allHTTPHeaderFields valueForKey:@"X-Pkg-Id"];
-            if(str){
-                [set addObject:[request.allHTTPHeaderFields valueForKey:@"X-Pkg-Id"]];
-                [datas addObject:request.HTTPBodyStream];
-            }
-            return YES;
-        }
-        return NO;
+        return [request.URL.absoluteString hasPrefix:urlStr];
     } withStubResponse:^OHHTTPStubsResponse*(NSURLRequest *request) {
-        NSString *data  =[FTJSONUtil convertToJsonData:@{@"data":@"Hello World!",@"code":@501}];
-        NSData *requestData = [data dataUsingEncoding:NSUTF8StringEncoding];
-        return [OHHTTPStubsResponse responseWithData:requestData statusCode:501 headers:nil];
+        NSString *packageID = [request valueForHTTPHeaderField:@"X-Pkg-Id"];
+        XCTAssertGreaterThan(packageID.length, 0u);
+        [packageIDs addObject:packageID ?: @""];
+        if (request.HTTPBodyStream) [bodyStreams addObject:request.HTTPBodyStream];
+        return [OHHTTPStubsResponse responseWithData:NSData.data statusCode:501 headers:nil];
     }];
     FTNetworkInfoManager *manager = [FTNetworkInfoManager sharedInstance];
     manager.setUploadURL(urlStr,nil,nil)
         .setSdkVersion(@"RequestTest");
 
     [[FTTrackerEventDBTool sharedManager] deleteAllDatas];
-    [FTTrackDataManager startWithAutoSync:NO syncPageSize:10 syncSleepTime:0];
+    FTTrackDataManager *dataManager = [FTTrackDataManager startWithAutoSync:NO syncPageSize:10 syncSleepTime:0];
+    FTRetryUploadProbe *worker = [[FTRetryUploadProbe alloc] initWithSyncPageSize:10 syncSleepTime:0];
+    worker.retryDelays = [NSMutableArray array];
+    worker.counter = dataManager.dataUploadWorker.counter;
+    worker.errorSampledConsume = dataManager.dataUploadWorker.errorSampledConsume;
+    [dataManager.dataUploadWorker invalidateAndCancelPendingUploads];
+    dataManager.dataUploadWorker = worker;
 
-    [[FTTrackDataManager sharedInstance] addTrackData:[FTModelHelper createRUMModel:@"testNetworkFail_NetworkRetry"] type:FTAddDataRUM];
-
-    FTDataUploadWorker *worker = [FTTrackDataManager sharedInstance].dataUploadWorker;
+    [dataManager addTrackData:[FTModelHelper createRUMModel:@"testNetworkFail_NetworkRetry"] type:FTAddDataRUM];
     @try {
-        CFTimeInterval startTime = CACurrentMediaTime();
-        NSString *packageId = [FTRumRequest.serialGenerator getCurrentSerialNumber];
+        NSString *batchSerial = [FTRumRequest.serialGenerator getCurrentSerialNumber];
         [self completeOneManualUploadPass:worker];
-        CFTimeInterval endTime = CACurrentMediaTime();
-        CFTimeInterval duration = endTime-startTime;
-        NSLog(@"endTime-startTime:%f",duration);
-        XCTAssertTrue(duration>7 && duration<9);
-        NSString *endPackageId = [FTRumRequest.serialGenerator getCurrentSerialNumber];
-        XCTAssertTrue([endPackageId isEqualToString:packageId]);
-        XCTAssertTrue(set.count == 6);
+        XCTAssertEqualObjects(worker.retryDelays, (@[@0.5, @1.0, @1.5, @2.0, @2.5]));
+        XCTAssertEqual(packageIDs.count, 6u);
+        XCTAssertEqual([NSSet setWithArray:packageIDs].count, 6u);
+        XCTAssertEqualObjects([FTRumRequest.serialGenerator getCurrentSerialNumber], batchSerial);
+        XCTAssertEqual([[FTTrackerEventDBTool sharedManager] getDatasCountWithType:FT_DATA_TYPE_RUM], 1);
 
-
-        NSString *first = [[NSString alloc]initWithData:[FTTestUtils transStreamToData:datas.firstObject] encoding:NSUTF8StringEncoding];
-        NSString *last = [[NSString alloc]initWithData:[FTTestUtils transStreamToData:datas.lastObject] encoding:NSUTF8StringEncoding];
-
-        [self compareSdkID:first second:last increase:0];
+        XCTAssertEqual(bodyStreams.count, 6u);
+        if (bodyStreams.count == 6) {
+            NSString *first = [[NSString alloc] initWithData:[FTTestUtils transStreamToData:bodyStreams.firstObject] encoding:NSUTF8StringEncoding];
+            NSString *last = [[NSString alloc] initWithData:[FTTestUtils transStreamToData:bodyStreams.lastObject] encoding:NSUTF8StringEncoding];
+            [self compareSdkID:first second:last increase:0];
+        }
     } @finally {
         [FTTrackDataManager shutDown];
         [OHHTTPStubs removeStub:stub];

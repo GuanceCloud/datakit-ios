@@ -34,6 +34,7 @@
 #import "OHHTTPStubs.h"
 #import "FTURLSessionInterceptor.h"
 #import "FTURLConnectionInstrumentation.h"
+#import "FTURLConnectionLoopbackHTTPServer.h"
 #import "FTTraceContext.h"
 #import <objc/runtime.h>
 #import <arpa/inet.h>
@@ -145,7 +146,7 @@
 }
 @end
 
-@interface FTURLConnectionLoopbackHTTPServer : NSObject
+@interface FTURLConnectionLoopbackHTTPServer ()
 @property (atomic, assign) BOOL running;
 @property (nonatomic, assign) int listener;
 @property (nonatomic, assign) uint16_t port;
@@ -153,9 +154,6 @@
 @property (nonatomic, strong) NSLock *lock;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *requests;
 @property (nonatomic, copy, nullable) void (^beforeResponse)(NSString *path);
-- (BOOL)start;
-- (void)stop;
-- (NSURL *)URLForPath:(NSString *)path;
 - (nullable NSDictionary *)requestForPath:(NSString *)path;
 - (void)handleClient:(int)client;
 @end
