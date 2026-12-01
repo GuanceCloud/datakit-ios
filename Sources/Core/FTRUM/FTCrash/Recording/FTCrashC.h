@@ -47,6 +47,9 @@ bool ftcrash_prepareEventForRecording(struct FTCrash_MonitorContext *context);
 
 void ftcrash_install(const char *appName, const char *const installPath,FTCrashCMonitorType monitors);
 
+/** Reinstall the enabled handlers after the initial installation has completed. */
+void ftcrash_reinstallHandlers(void);
+
 /** Set the user-supplied data in JSON format.
  *
  * @param userInfoJSON Pre-baked JSON containing user-supplied information.

@@ -43,9 +43,11 @@ xcrun clang -std=gnu11 -Wall -Wextra -Werror \
 "$output/early-crash-reentry"
 
 # Capture the C logger's OSLog calls without relying on system log settings.
-xcrun clang -std=gnu11 -Wall -Wextra -Werror -mmacosx-version-min=12.0 \
+# Disable the fortified snprintf macros for this object so the format probe can intercept them.
+xcrun clang -std=gnu11 -Wall -Wextra -Werror -mmacosx-version-min=12.0 -D_FORTIFY_SOURCE=0 \
   -Dos_log_create=ft_testCreateCrashLog -Dos_log_type_enabled=ft_testCrashLogTypeEnabled \
-  -D_os_log_error_impl=ft_testWriteCrashLog \
+  -D_os_log_error_impl=ft_testWriteCrashLog -D_os_log_impl=ft_testWriteCrashLog \
+  -Ddladdr=ft_testResolveCrashHandler -Dvsnprintf=ft_testFormatCrashLog -Dsnprintf=ft_testFormatCrashHandlerLog \
   -c "$base/Base/FTCrashLogger.c" -o "$output/crash-logger.o"
 xcrun clang -fobjc-arc -Wno-nullability-completeness -framework Foundation \
   -I "$base/Base" -I "$base/include" -I "$base/Thread/include" \
@@ -54,3 +56,15 @@ xcrun clang -fobjc-arc -Wno-nullability-completeness -framework Foundation \
   "$output/crash-logger.o" \
   "$root/Tests/EarlyCrash/CrashMonitorLoggingTests.m" -o "$output/crash-monitor-logging"
 "$output/crash-monitor-logging"
+
+# Run process-wide exception and signal handler tests in isolated child processes.
+crash_inc=(-I "$base/Base" -I "$base/include" -I "$base/Thread/include" -I "$root/Sources/Core/FTRUM/include"
+  -I "$crash/Recording" -I "$crash/Recording/Monitors" -I "$crash/RecordingCore")
+xcrun clang -std=gnu11 -Wall -Wextra -Werror -Wno-missing-field-initializers -mmacosx-version-min=12.0 "${crash_inc[@]}" \
+  '-Dsigaction(...)=ft_test_sigaction(__VA_ARGS__)' -c "$crash/Recording/Monitors/FTCrashMonitor_Signal.c" -o "$output/monitor-signal.o"
+xcrun clang -fobjc-arc -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-nullability-completeness -mmacosx-version-min=12.0 \
+  "${crash_inc[@]}" -framework Foundation \
+  "$crash/Recording/Monitors/FTCrashMonitor_NSException.m" "$output/monitor-signal.o" \
+  "$crash/RecordingCore/FTCrashSignalInfo.c" "$crash/RecordingCore/FTCrashMonitorAPI.c" \
+  "$root/Tests/EarlyCrash/CrashHandlerReinstallTests.m" -o "$output/crash-handler-reinstall"
+"$output/crash-handler-reinstall"

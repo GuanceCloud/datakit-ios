@@ -39,6 +39,7 @@ extern "C" {
 /** Access the Monitor API.
  */
 FTCrashMonitorAPI *ftcrashcm_signal_getAPI(void);
+void ftcrashcm_signal_reinstallHandlers(void);
 
 /** Enables or disables SIGTERM monitoring.
  *  Default to false.

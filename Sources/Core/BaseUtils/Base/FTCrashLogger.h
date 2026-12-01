@@ -46,6 +46,10 @@ void ft_asyncLogC(int levelType,const char *level, const char *file,const char *
 #define FTLOG_INFO(FMT, ...) a_FTLOG_FULL(FT_LOG_LEVEL_INFO,"INFO", FMT, ##__VA_ARGS__)
 #define FTLOG_WARN(FMT, ...) a_FTLOG_FULL(FT_LOG_LEVEL_WARN,"WARNING", FMT, ##__VA_ARGS__)
 
+// The existing logger resolves the displaced handler only when Crash Monitor logging is enabled.
+#define FTLOG_REINSTALLED_HANDLER(monitor, displaced, installed) \
+    FTLOG_INFO(NULL, (const char *)(monitor), (const void *)(displaced), (const char *)(installed))
+
 #ifdef __cplusplus
 }
 #endif

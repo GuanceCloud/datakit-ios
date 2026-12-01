@@ -77,6 +77,8 @@ NS_ASSUME_NONNULL_BEGIN
          issueDataProvider:(nullable FTIssueDataProvider)issueDataProvider;
 
 + (void)clearIssueDataProvider;
+/** Reinstalls enabled exception and signal handlers after the initial crash monitor installation. */
++ (void)reinstallHandlers;
 
 @end
 

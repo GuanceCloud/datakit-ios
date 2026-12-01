@@ -40,6 +40,7 @@ extern "C" {
 /** Access the Monitor API.
  */
 FTCrashMonitorAPI *ftcrashcm_nsexception_getAPI(void);
+void ftcrashcm_nsexception_reinstallHandler(void);
 
 #ifdef __cplusplus
 }
