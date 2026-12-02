@@ -17,7 +17,6 @@ typedef NS_ENUM(NSUInteger, FTURLConnectionHandlerState) {
 };
 
 /// Per-request state for NSURLConnection automatic Resource and Trace instrumentation.
-NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.")
 @interface FTURLConnectionHandler : NSObject
 
 @property (nonatomic, copy, readonly) NSString *identifier;

@@ -33,7 +33,7 @@
 #import "FTAutoTrackHandler.h"
 #import "FTRUMManager.h"
 #import "FTDisplayRateMonitor.h"
-#import "FTRumConfig.h"
+#import "FTRumConfig+Private.h"
 #import "FTRUMMonitor.h"
 #import "FTExternalDataManager+Private.h"
 #import "FTInternalConstants.h"
@@ -165,7 +165,7 @@ static NSObject *sharedInstanceLock;
                                 errorInfoWrapper:(FTErrorMonitorInfo *)errorInfoWrapper{
     FTRUMDependencies *dependencies = [[FTRUMDependencies alloc]init];
     dependencies.appId = rumConfig.appid;
-    dependencies.nextViewActionPredicate = rumConfig.nextViewActionPredicate;
+    dependencies.nextViewActionPredicate = [rumConfig configuredNextViewActionPredicate];
     dependencies.networkSettledResourcePredicate = rumConfig.networkSettledResourcePredicate;
     dependencies.monitor = monitor;
     dependencies.writer = writer;

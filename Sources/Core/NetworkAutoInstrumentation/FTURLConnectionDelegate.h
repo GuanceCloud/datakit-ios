@@ -13,7 +13,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// Only observes Resource callbacks; authentication, cache, and body-stream decisions
 /// remain with Foundation. These methods also serve as hook observer implementations;
 /// they resolve state from the connection and never access delegate ivars.
-NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.")
 @interface FTURLConnectionDelegate : NSObject <NSURLConnectionDataDelegate>
 
 @end

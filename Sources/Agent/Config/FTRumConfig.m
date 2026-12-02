@@ -19,7 +19,7 @@
 //
 
 #import <TargetConditionals.h>
-#import "FTRumConfig.h"
+#import "FTRumConfig+Private.h"
 #import "FTConstants.h"
 #import "FTBaseInfoHandler.h"
 #import "FTInternalConstants.h"
@@ -102,6 +102,9 @@
         _crashMonitoring = FTCrashMonitorTypeHighCompatibility;
     }
     return self;
+}
+- (nullable id<FTRUMNextViewActionPredicate>)configuredNextViewActionPredicate {
+    return _nextViewActionPredicate;
 }
 - (void)setNetworkSettledResourcePredicate:(id<FTRUMNetworkSettledResourcePredicate>)predicate {
     _networkSettledResourcePredicate = predicate ?: [FTRUMTimeBasedNetworkSettledPredicate new];

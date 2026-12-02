@@ -34,7 +34,6 @@ static void *FTURLConnectionStartKey = &FTURLConnectionStartKey;
 static void *FTURLConnectionCancelKey = &FTURLConnectionCancelKey;
 static void *FTURLConnectionQueueIdentityKey = &FTURLConnectionQueueIdentityKey;
 
-NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.")
 @interface FTSystemURLConnectionClock : NSObject <FTURLConnectionClock>
 @end
 
@@ -43,7 +42,6 @@ NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not suppo
 - (uint64_t)continuousTime { return [FTDateUtil continuousTime]; }
 @end
 
-NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.")
 @interface FTURLConnectionPreparation : NSObject
 @property (nonatomic, copy) NSURLRequest *request;
 @property (nonatomic, strong) id delegate;
@@ -71,13 +69,12 @@ NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not suppo
 @property (nonatomic, strong) NSMapTable<NSString *, FTURLConnectionHandler *> *preparingHandlers;
 - (BOOL)isHandlerCurrent:(FTURLConnectionHandler *)handler;
 - (nullable FTURLConnectionHandler *)preparingHandlerForRequest:(NSURLRequest *)request;
-- (void)installHooksIfNeeded NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.");
+- (void)installHooksIfNeeded;
 @end
 
 @implementation FTURLConnectionInstrumentation
 
-static FTURLConnectionInstrumentation *sharedInstance
-    NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.");
+static FTURLConnectionInstrumentation *sharedInstance;
 static NSObject *sharedInstanceLock;
 static NSUInteger nextGeneration;
 
@@ -438,6 +435,10 @@ didReachTerminalWithResponse:(NSURLResponse *)response
 - (void)installHooksIfNeeded {
 #if (!defined(FT_DISABLE_SWIZZLING_RESOURCE) || FT_DISABLE_SWIZZLING_RESOURCE == 0) && \
     (!defined(FT_DISABLE_NSURLCONNECTION_INSTRUMENTATION) || FT_DISABLE_NSURLCONNECTION_INSTRUMENTATION == 0)
+    // The host app and its widget can share an extension-safe framework binary.
+    if ([NSBundle.mainBundle.bundleURL.pathExtension isEqualToString:@"appex"]) {
+        return;
+    }
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
 #pragma clang diagnostic push

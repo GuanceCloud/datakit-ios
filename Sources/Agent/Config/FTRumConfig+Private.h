@@ -28,6 +28,8 @@ NS_ASSUME_NONNULL_BEGIN
 -(instancetype)initWithDictionary:(NSDictionary *)dict;
 /// Convert config to dictionary
 -(NSDictionary *)convertToDictionary;
+/// The configured rule consumed by the host app's RUM manager.
+- (nullable id<FTRUMNextViewActionPredicate>)configuredNextViewActionPredicate;
 @end
 
 NS_ASSUME_NONNULL_END

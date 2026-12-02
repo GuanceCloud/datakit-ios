@@ -12,7 +12,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// Hooks a non-nil delegate in place. Missing observations receive defaults on
 /// the original class, like URLSession. No ISA change or forwarding proxy is used.
 /// Root/proxy/download-only and forwarded-observation delegates are unsupported.
-NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.")
 @interface FTURLConnectionDelegateInstrumentor : NSObject
 
 + (BOOL)instrumentDelegate:(id)delegate;

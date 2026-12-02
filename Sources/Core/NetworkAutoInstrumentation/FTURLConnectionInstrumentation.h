@@ -16,14 +16,13 @@ FOUNDATION_EXPORT NSString * const FTURLConnectionRequestOwnerPropertyKey;
 /// This helper does not install or invoke NSURLConnection instrumentation.
 FOUNDATION_EXPORT BOOL FTRequestIsOwnedByURLConnection(NSURLRequest *request);
 
-NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.")
 @protocol FTURLConnectionClock <NSObject>
 - (NSDate *)date;
 - (uint64_t)continuousTime;
 @end
 
 /// Automatic RUM Resource and Trace instrumentation for NSURLConnection.
-NS_EXTENSION_UNAVAILABLE("NSURLConnection automatic instrumentation is not supported in app extensions.")
+/// Hooks are installed only in the host app process.
 @interface FTURLConnectionInstrumentation : NSObject
 
 @property (atomic, assign, readonly) BOOL shouldTraceInterceptor;
