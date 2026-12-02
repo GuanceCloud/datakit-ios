@@ -45,7 +45,7 @@ extern "C" {
 
 typedef struct FTCrashMachineContext {
     thread_t thisThread;
-    thread_t allThreads[100];
+    thread_t allThreads[MAX_CAPTURED_THREADS];
     int threadCount;
     bool isCrashedContext;
     bool isCurrentThread;

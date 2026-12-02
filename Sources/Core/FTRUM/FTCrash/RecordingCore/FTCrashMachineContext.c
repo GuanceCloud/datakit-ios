@@ -68,6 +68,15 @@ static inline bool isStackOverflow(const FTCrashMachineContext *const context)
     return stackCursor.state.hasGivenUp;
 }
 
+static void releaseThreadList(task_t task, thread_act_array_t threads,
+                              mach_msg_type_number_t count)
+{
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        mach_port_deallocate(task, threads[i]);
+    }
+    vm_deallocate(task, (vm_address_t)threads, sizeof(*threads) * count);
+}
+
 static inline bool getThreadList(FTCrashMachineContext *context)
 {
     const task_t thisTask = mach_task_self();
@@ -101,10 +110,7 @@ static inline bool getThreadList(FTCrashMachineContext *context)
     }
     context->threadCount = (int)threadCount;
 
-    for (mach_msg_type_number_t i = 0; i < actualThreadCount; i++) {
-        mach_port_deallocate(thisTask, threads[i]);
-    }
-    vm_deallocate(thisTask, (vm_address_t)threads, sizeof(thread_t) * actualThreadCount);
+    releaseThreadList(thisTask, threads, actualThreadCount);
 
     return true;
 }
@@ -195,9 +201,9 @@ void ftcrashmc_suspendEnvironment_upToMaxSupportedThreads(thread_act_array_t *th
     const thread_act_array_t threads = *threadsToSuspend;
     const mach_msg_type_number_t threadsCount = *threadsToSuspendCount;
     if (threadsCount > maxSupportedThreads) {
-        threadsToSuspendCount = 0;
+        releaseThreadList(thisTask, threads, threadsCount);
         FTLOG_ERROR("Too many threads to suspend. Aborting operation.");
-        return;
+        goto failed;
     }
     for (mach_msg_type_number_t i = 0; i < threadsCount; i++) {
         thread_t thread = threads[i];
@@ -253,10 +259,7 @@ void ftcrashmc_resumeEnvironment(thread_act_array_t *threads_inOut, mach_msg_typ
         }
     }
 
-    for (mach_msg_type_number_t i = 0; i < numThreads; i++) {
-        mach_port_deallocate(thisTask, threads[i]);
-    }
-    vm_deallocate(thisTask, (vm_address_t)threads, sizeof(thread_t) * numThreads);
+    releaseThreadList(thisTask, threads, numThreads);
 
     FTLOG_DEBUG("Resume complete.");
 done:
