@@ -56,7 +56,7 @@ static char *srIdentifierKey = "FTSRIdentifierKey";
 
     // create grayscale color space
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceGray();
-    CGBitmapInfo bitmapInfo = kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault;
+    CGBitmapInfo bitmapInfo = (CGBitmapInfo)kCGImageAlphaPremultipliedLast;
     CGContextRef context = CGBitmapContextCreate(
         NULL,
         rect.size.width,

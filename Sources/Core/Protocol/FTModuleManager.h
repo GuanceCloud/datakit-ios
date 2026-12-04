@@ -40,10 +40,12 @@ FOUNDATION_EXPORT FTMessageKey const FTMessageKeySRSampleRateUpdate;
 - (void)postMessageWithKey:(NSString *)key message:(NSDictionary *)message sync:(BOOL)sync;
 
 /// Add delegate class that conforms to FTMessageReceiver protocol
-/// - Parameter delegate: Delegate class that conforms to FTMessageReceiver protocol
+///
+/// - Parameter receiver: Delegate class that conforms to FTMessageReceiver protocol
 - (void)addMessageReceiver:(id<FTMessageReceiver>)receiver;
 /// Remove delegate class that conforms to FTMessageReceiver protocol
-/// - Parameter delegate: Delegate class that conforms to FTMessageReceiver protocol
+///
+/// - Parameter receiver: Delegate class that conforms to FTMessageReceiver protocol
 - (void)removeMessageReceiver:(id<FTMessageReceiver>)receiver;
 
 - (void)registerService:(Protocol *)service instance:(id)instance;

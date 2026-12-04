@@ -115,7 +115,7 @@
         [self finishEvent:event detector:detector];
         return UINT64_MAX;
     }
-    BOOL (^acceptsResult)(void) = ^BOOL{ return !atomic_load(&_stopped) && self.longTaskEvent == event; };
+    BOOL (^acceptsResult)(void) = ^BOOL{ return !atomic_load(&self->_stopped) && self.longTaskEvent == event; };
     __block BOOL backgroundMatched = NO;
     // Capture predicates only check admission. Cleanup waits until capture has returned.
     BOOL (^observeStateAndContinue)(void) = ^BOOL{

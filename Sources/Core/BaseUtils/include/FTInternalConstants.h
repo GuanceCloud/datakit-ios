@@ -27,8 +27,8 @@ typedef NS_ENUM(NSUInteger, FTRUMAppState) {
     FTRUMAppStateBackgroundAndForeground,
 };
 
-FOUNDATION_EXPORT NSString * _Nonnull FTStringFromRUMAppState(FTRUMAppState state);
-FOUNDATION_EXPORT FTRUMAppState FTRUMAppStateFromString(NSString * _Nullable state);
+FOUNDATION_EXPORT NSString *FTStringFromRUMAppState(FTRUMAppState state);
+FOUNDATION_EXPORT FTRUMAppState FTRUMAppStateFromString(NSString *state);
 
 
 typedef NS_ENUM(NSUInteger, FTError) {
