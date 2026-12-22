@@ -213,9 +213,15 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
     dispatch_async(self.queue, uploadWork);
 }
 - (void)scheduleNextCycle{
-    if(!self.cancelled && self.readWork){
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_delay.current * NSEC_PER_SEC)), self.queue, self.readWork);
+    dispatch_block_t readWork = self.readWork;
+    if (!readWork) return;
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_delay.current * NSEC_PER_SEC));
+    // Keep the final check and enqueue together with respect to cancel clearing readWork.
+    pthread_rwlock_rdlock(&_readWorkLock);
+    if (!self.cancelled && _readWork == readWork) {
+        dispatch_after(deadline, self.queue, readWork);
     }
+    pthread_rwlock_unlock(&_readWorkLock);
 }
 #pragma mark upload
 -(FTUploadStatus *)flushWithEvent:(id)event parameters:(NSDictionary *)parameters{

@@ -32,6 +32,81 @@
 #import "FTRecorder.h"
 #import "FTViewAttributes.h"
 #import "FTConstants.h"
+#import "FTFeatureUpload.h"
+#import "FTDataUploadDelay.h"
+#import "FTPerformancePreset.h"
+#import "FTSegmentRequest.h"
+
+@interface FTFeatureUpload (ReplayUploadTest)
+@property (nonatomic, readonly) dispatch_queue_t queue;
+@property (nonatomic, copy) dispatch_block_t readWork;
+@property (nonatomic, strong) FTDataUploadDelay *delay;
+- (void)scheduleNextCycle;
+@end
+
+@interface FTReplayTestUploadDelay : FTDataUploadDelay
+@property (nonatomic, copy) dispatch_block_t onCurrent;
+@end
+
+@implementation FTReplayTestUploadDelay
+- (NSTimeInterval)current {
+    if (self.onCurrent) self.onCurrent();
+    return 0;
+}
+@end
+
+@interface FTReplayTestCycleUploader : FTFeatureUpload
+@end
+
+@implementation FTReplayTestCycleUploader
+// The test installs a counted read block before starting the first cycle.
+- (void)startReadWork {}
+@end
+
+@interface FTReplayUploadCycleTests : XCTestCase
+@end
+
+@implementation FTReplayUploadCycleTests
+- (void)checkUploadCycleWithCancellationDuringDelay:(BOOL)cancel {
+    FTFeatureUpload *upload = [[FTReplayTestCycleUploader alloc] initWithFeatureName:@"session-replay"
+        fileReader:(id)[NSObject new] cacheWriter:(id)[NSObject new] requestBuilder:[FTSegmentRequest new]
+        maxBatchesPerUpload:1 performance:[FTPerformancePreset new] context:@{}];
+    dispatch_queue_t queue = upload.queue;
+    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+    dispatch_semaphore_t resume = dispatch_semaphore_create(0);
+    FTReplayTestUploadDelay *delay = [FTReplayTestUploadDelay new];
+    delay.onCurrent = ^{
+        dispatch_semaphore_signal(entered);
+        XCTAssertEqual(dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)), 0L);
+    };
+    upload.delay = delay;
+    __block NSUInteger reads = 0;
+    dispatch_block_t work = dispatch_block_create(0, ^{ reads++; });
+    upload.readWork = work;
+    dispatch_async(queue, ^{ [upload scheduleNextCycle]; });
+    XCTAssertEqual(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)), 0L);
+    if (cancel) {
+        [upload cancel];
+        XCTAssertNil(upload.readWork);
+        XCTAssertNotEqual(dispatch_block_testcancel(work), 0L);
+    }
+    dispatch_semaphore_signal(resume);
+    // Drain the scheduler, then the zero-delay work it may have enqueued.
+    dispatch_sync(queue, ^{});
+    dispatch_sync(queue, ^{ XCTAssertEqual(reads, cancel ? 0u : 1u); });
+    // GCD marks even a cancelled block as completed if it was submitted.
+    XCTAssertEqual(dispatch_block_wait(work, DISPATCH_TIME_NOW) == 0, !cancel);
+    if (!cancel) [upload cancel];
+}
+
+- (void)testUploadCancellationDuringDelayStopsNextCycle {
+    [self checkUploadCycleWithCancellationDuringDelay:YES];
+}
+
+- (void)testActiveUploadSchedulesOneNextCycle {
+    [self checkUploadCycleWithCancellationDuringDelay:NO];
+}
+@end
 
 @interface FTModuleManager (ReplayTestDrain)
 - (void)syncProcess;
