@@ -34,6 +34,7 @@
 #import "FTTLV.h"
 #import "FTFile.h"
 #import "FTUploadConditions.h"
+#import "FTSegmentRequest.h"
 #import "FTSegmentJSON.h"
 #import "FTDataStore.h"
 #import "FTFileWriter.h"
@@ -61,6 +62,10 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
 @property (nonatomic, copy) NSString *featureName;
 @property (nonatomic, strong) FTUploadStatus *lastUploadStatus;
 @property (atomic, assign) BOOL cancelled;
+// A failed file stays in the queue. Remember accepted groups on this uploader.
+@property (nonatomic, copy) NSString *uploadingFileKey;
+@property (nonatomic, strong) NSCache<NSString *, NSNumber *> *acceptedSegmentGroups;
+
 @end
 @implementation FTFeatureUpload
 @synthesize readWork = _readWork;
@@ -183,15 +188,21 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
             
             FTBatch *batch = [strongSelf.fileReader readBatch:file];
             if(batch){
+                NSString *fileKey = [file isKindOfClass:FTFile.class] ? ((FTFile *)file).url.path : file.name;
+                strongSelf.uploadingFileKey = fileKey;
                 FTUploadStatus *uploadStatus = [strongSelf flushWithEvent:batch.events parameters:parameters];
+                strongSelf.uploadingFileKey = nil;
                 if (strongSelf.cancelled) return;
                 if(uploadStatus.success){
-                    [strongSelf.requestBuilder.classSerialGenerator increaseRequestSerialNumber];
+                    if (![strongSelf.requestBuilder isKindOfClass:FTSegmentRequest.class]) {
+                        [strongSelf.requestBuilder.classSerialGenerator increaseRequestSerialNumber];
+                    }
                     if(mutableFiles.count == 0){
                         [strongSelf.delay decrease];
                     }
                     FTInnerLogDebug(@"[NETWORK][%@] Upload succeeded: %@",strongSelf.featureName,uploadStatus.debugDescription);
                     strongSelf.lastUploadStatus = nil;
+                    if (fileKey) [strongSelf.acceptedSegmentGroups removeObjectForKey:fileKey];
                     [strongSelf.fileReader markBatchAsRead:batch];
                 }else{
                     strongSelf.lastUploadStatus = uploadStatus;
@@ -227,35 +238,66 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
 -(FTUploadStatus *)flushWithEvent:(id)event parameters:(NSDictionary *)parameters{
     if (self.cancelled) return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:nil];
     @try {
-        __block FTUploadStatus *uploadStatus = nil;
-        __weak typeof(self) weakSelf = self;
-        dispatch_semaphore_t flushSemaphore = dispatch_semaphore_create(0);
+        if ([self.requestBuilder isKindOfClass:FTSegmentRequest.class]) {
+            return [self flushReplaySegments:event parameters:parameters];
+        }
         [self.requestBuilder requestWithEvents:event parameters:parameters];
-        [self.httpClient sendRequest:self.requestBuilder completion:^(NSHTTPURLResponse * _Nullable httpResponse, NSData * _Nullable data, NSError * _Nullable error) {
-            __strong __typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.cancelled) {
-                dispatch_semaphore_signal(flushSemaphore); 
-                return;
-            }
-            if (error || ![httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
-                FTInnerLogError(@"[NETWORK][%@] %@", strongSelf.featureName,[NSString stringWithFormat:@"Network failure: %@", error ? error : @"Unknown error"]);
-            }else{
-                NSInteger statusCode = httpResponse.statusCode;
-                FTInnerLogDebug(@"[NETWORK][%@] Upload Response statusCode : %ld",strongSelf.featureName,(long)statusCode);
-                if (statusCode != 200 && data.length>0) {
-                    FTInnerLogError(@"[NETWORK][%@] Server exception, try again later responseData = %@",strongSelf.featureName,[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
-                }
-            }
-            uploadStatus = [FTUploadStatus statusWithHTTPResponse:httpResponse error:error previousStatus:strongSelf.lastUploadStatus];
-            dispatch_semaphore_signal(flushSemaphore);
-        }];
-        dispatch_semaphore_wait(flushSemaphore, DISPATCH_TIME_FOREVER);
-        return uploadStatus ?: [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
+        return [self sendPreparedRequest];
     }  @catch (NSException *exception) {
         FTInnerLogError(@"exception %@",exception);
     }
 
     return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
+}
+- (FTUploadStatus *)flushReplaySegments:(NSArray<NSData *> *)events parameters:(NSDictionary *)parameters {
+    FTSegmentRequest *request = (FTSegmentRequest *)self.requestBuilder;
+    NSArray<FTSegmentJSON *> *groups = [request mergedSegmentsFromEvents:events];
+    if (!groups.count) {
+        return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
+    }
+    NSString *fileKey = self.uploadingFileKey;
+    NSUInteger start = fileKey ? [[self.acceptedSegmentGroups objectForKey:fileKey] unsignedIntegerValue] : 0;
+    for (NSUInteger index = start; index < groups.count; index++) {
+        if (self.cancelled) return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:nil];
+        [request prepareSegment:groups[index] parameters:parameters];
+        FTUploadStatus *status = [self sendPreparedRequest];
+        if (!status.success) return status;
+        [request.classSerialGenerator increaseRequestSerialNumber];
+        if (groups.count > 1 && fileKey) {
+            if (!self.acceptedSegmentGroups) {
+                self.acceptedSegmentGroups = [NSCache new];
+                self.acceptedSegmentGroups.countLimit = 16;
+            }
+            [self.acceptedSegmentGroups setObject:@(index + 1) forKey:fileKey];
+        }
+    }
+    return [FTUploadStatus successStatus];
+}
+
+- (FTUploadStatus *)sendPreparedRequest {
+    __block FTUploadStatus *uploadStatus = nil;
+    __weak typeof(self) weakSelf = self;
+    dispatch_semaphore_t flushSemaphore = dispatch_semaphore_create(0);
+    [self.httpClient sendRequest:self.requestBuilder completion:^(NSHTTPURLResponse * _Nullable httpResponse, NSData * _Nullable data, NSError * _Nullable error) {
+        __strong __typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.cancelled) {
+            dispatch_semaphore_signal(flushSemaphore);
+            return;
+        }
+        if (error || ![httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
+            FTInnerLogError(@"[NETWORK][%@] %@", strongSelf.featureName,[NSString stringWithFormat:@"Network failure: %@", error ? error : @"Unknown error"]);
+        }else{
+            NSInteger statusCode = httpResponse.statusCode;
+            FTInnerLogDebug(@"[NETWORK][%@] Upload Response statusCode : %ld",strongSelf.featureName,(long)statusCode);
+            if (statusCode != 200 && data.length>0) {
+                FTInnerLogError(@"[NETWORK][%@] Server exception, try again later responseData = %@",strongSelf.featureName,[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+            }
+        }
+        uploadStatus = [FTUploadStatus statusWithHTTPResponse:httpResponse error:error previousStatus:strongSelf.lastUploadStatus];
+        dispatch_semaphore_signal(flushSemaphore);
+    }];
+    dispatch_semaphore_wait(flushSemaphore, DISPATCH_TIME_FOREVER);
+    return uploadStatus ?: [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
 }
 - (void)cancel {
     self.cancelled = YES;

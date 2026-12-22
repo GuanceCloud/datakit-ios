@@ -36,12 +36,15 @@
 #import "FTDataUploadDelay.h"
 #import "FTPerformancePreset.h"
 #import "FTSegmentRequest.h"
+#import "FTUploadStatus.h"
+#import "FTSegmentJSON.h"
 
 @interface FTFeatureUpload (ReplayUploadTest)
 @property (nonatomic, readonly) dispatch_queue_t queue;
 @property (nonatomic, copy) dispatch_block_t readWork;
 @property (nonatomic, strong) FTDataUploadDelay *delay;
 - (void)scheduleNextCycle;
+- (FTUploadStatus *)flushWithEvent:(id)event parameters:(NSDictionary *)parameters;
 @end
 
 @interface FTReplayTestUploadDelay : FTDataUploadDelay
@@ -105,6 +108,65 @@
 
 - (void)testActiveUploadSchedulesOneNextCycle {
     [self checkUploadCycleWithCancellationDuringDelay:NO];
+}
+@end
+
+@interface FTReplaySegmentUploaderTestDouble : FTFeatureUpload
+@property (nonatomic, strong) NSMutableArray<NSArray *> *sentGroups;
+@end
+
+@implementation FTReplaySegmentUploaderTestDouble
+- (FTUploadStatus *)sendPreparedRequest {
+    FTSegmentJSON *segment = [[self valueForKey:@"requestBuilder"] valueForKey:@"segment"];
+    [self.sentGroups addObject:@[segment.appId, segment.sessionID, segment.viewID, @(segment.start), @(segment.end), @(segment.recordsCount)]];
+    if (self.sentGroups.count == 2) {
+        return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:nil];
+    }
+    return [FTUploadStatus successStatus];
+}
+@end
+
+@interface FTReplayUploadGroupTests : XCTestCase
+@end
+
+@implementation FTReplayUploadGroupTests
+- (void)testReplayUploadSeparatesViewsAndRetriesRemainingGroups {
+    FTReplaySegmentUploaderTestDouble *uploader = [FTReplaySegmentUploaderTestDouble new];
+    uploader.sentGroups = [NSMutableArray array];
+    [uploader setValue:[FTSegmentRequest new] forKey:@"requestBuilder"];
+    [uploader setValue:@"test-batch" forKey:@"uploadingFileKey"];
+    NSData *(^event)(NSString *, NSNumber *) = ^NSData *(NSString *view, NSNumber *timestamp) {
+        return [NSJSONSerialization dataWithJSONObject:@{
+            @"applicationID": @"app", @"sessionID": @"S", @"viewID": view,
+            @"records": @[@{@"type": @10, @"timestamp": timestamp}]
+        } options:0 error:nil];
+    };
+    NSArray<NSData *> *events = @[
+        event(@"A", @1000), event(@"B", @2000), event(@"A", @1500), event(@"C", @3000)
+    ];
+    NSArray *first = @[@"app", @"S", @"A", @1000, @1500, @2];
+    NSArray *second = @[@"app", @"S", @"B", @2000, @2000, @1];
+    NSArray *third = @[@"app", @"S", @"C", @3000, @3000, @1];
+
+    XCTAssertFalse([uploader flushWithEvent:events parameters:@{}].success);
+    XCTAssertEqualObjects(uploader.sentGroups, (@[first, second]));
+    XCTAssertTrue([uploader flushWithEvent:events parameters:@{}].success);
+    XCTAssertEqualObjects(uploader.sentGroups, (@[first, second, second, third]));
+}
+
+- (void)testReplayGroupsByViewIDAndKeepsFirstSessionWhenViewIDIsReused {
+    FTSegmentRequest *request = [FTSegmentRequest new];
+    NSMutableArray *events = [NSMutableArray new];
+    for (NSString *session in @[@"A", @"B"]) {
+        [events addObject:[NSJSONSerialization dataWithJSONObject:@{
+            @"applicationID": @"app", @"sessionID": session, @"viewID": @"view",
+            @"records": @[@{@"type": @10, @"timestamp": @1000}]
+        } options:0 error:nil]];
+    }
+    NSArray<FTSegmentJSON *> *groups = [request mergedSegmentsFromEvents:events];
+    XCTAssertEqual(groups.count, 1u);
+    XCTAssertEqualObjects(groups.firstObject.sessionID, @"A");
+    XCTAssertEqual(groups.firstObject.recordsCount, 2u);
 }
 @end
 
