@@ -32,6 +32,7 @@
 #import "FTRecorder.h"
 #import "FTViewAttributes.h"
 #import "FTConstants.h"
+#import "FTProcessSuddenTerminationControl.h"
 #import "FTFeatureUpload.h"
 #import "FTDataUploadDelay.h"
 #import "FTPerformancePreset.h"
@@ -167,6 +168,56 @@
     XCTAssertEqual(groups.count, 1u);
     XCTAssertEqualObjects(groups.firstObject.sessionID, @"A");
     XCTAssertEqual(groups.firstObject.recordsCount, 2u);
+}
+@end
+
+@interface FTReplayTestTerminationControl : FTProcessSuddenTerminationControl
+@property (atomic, assign) NSUInteger disableCount;
+@property (atomic, assign) NSUInteger enableCount;
+@end
+
+@implementation FTReplayTestTerminationControl
+- (void)disableSuddenTermination { self.disableCount++; }
+- (void)enableSuddenTermination { self.enableCount++; }
+@end
+
+@interface FTReplaySuddenTerminationTests : XCTestCase
+@end
+
+@implementation FTReplaySuddenTerminationTests
+- (void)testOverlappingQueuedOperationsHoldProtectionBeforeExecution {
+    FTReplayTestTerminationControl *control = [FTReplayTestTerminationControl new];
+    dispatch_queue_t queue = dispatch_queue_create("com.ft.test.replay.termination", DISPATCH_QUEUE_SERIAL);
+    NSMutableArray<NSString *> *completed = [NSMutableArray array];
+
+    dispatch_suspend(queue);
+    @try {
+        [control enqueueOnQueue:queue operation:^{
+            [completed addObject:@"first"];
+        }];
+        [control enqueueOnQueue:queue operation:^{
+            XCTAssertEqual(control.enableCount, TARGET_OS_OSX ? 1u : 0u);
+            [completed addObject:@"second"];
+        }];
+        XCTAssertEqual(control.disableCount, TARGET_OS_OSX ? 2u : 0u);
+        XCTAssertEqual(control.enableCount, 0u);
+    } @finally {
+        dispatch_resume(queue);
+    }
+
+    dispatch_sync(queue, ^{});
+    XCTAssertEqualObjects(completed, (@[@"first", @"second"]));
+    XCTAssertEqual(control.enableCount, TARGET_OS_OSX ? 2u : 0u);
+}
+
+- (void)testInlineOperationReleasesProtectionAfterException {
+    FTReplayTestTerminationControl *control = [FTReplayTestTerminationControl new];
+    XCTAssertThrowsSpecificNamed([control performProtectedOperation:^{
+        XCTAssertEqual(control.disableCount, TARGET_OS_OSX ? 1u : 0u);
+        XCTAssertEqual(control.enableCount, 0u);
+        @throw [NSException exceptionWithName:@"FTReplayTestFailure" reason:nil userInfo:nil];
+    }], NSException, @"FTReplayTestFailure");
+    XCTAssertEqual(control.enableCount, TARGET_OS_OSX ? 1u : 0u);
 }
 @end
 

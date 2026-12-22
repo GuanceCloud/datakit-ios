@@ -25,6 +25,7 @@
 #import "FTDataReader.h"
 #import "FTFileReader.h"
 #import "FTSessionReplayCoreImports.h"
+#import "FTProcessSuddenTerminationControl.h"
 #import "FTTmpCacheManager.h"
 
 static NSString * const FTWebViewFilePrefix = @"w";
@@ -180,7 +181,7 @@ static void *FTStorageContextQueueKey = &FTStorageContextQueueKey;
     return [[FTFilesOrchestrator alloc]initWithDirectory:directory performance:self.performance];
 }
 - (void)performStorageOperation:(void(^)(void))operation failureMessage:(NSString *)failureMessage{
-    dispatch_async(self.queue, ^{
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.queue operation:^{
         @try {
             if (operation) {
                 operation();
@@ -189,7 +190,7 @@ static void *FTStorageContextQueueKey = &FTStorageContextQueueKey;
         @catch (NSException *exception) {
             FTInnerLogError(@"[Session Replay] %@ in %@: %@", failureMessage, self.featureName, exception.description);
         }
-    });
+    }];
 }
 - (id<FTWriter>)fileWriterForOrchestrator:(FTFilesOrchestrator *)orchestrator{
     if (!orchestrator) {

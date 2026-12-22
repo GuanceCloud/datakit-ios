@@ -23,6 +23,7 @@
 #import "FTFile.h"
 #import "FTSRBaseFrame.h"
 #import "FTSessionReplayCoreImports.h"
+#import "FTProcessSuddenTerminationControl.h"
 @interface FTFileWriter()
 @property (nonatomic, strong) id<FTFilesOrchestratorType> orchestrator;
 @property (nonatomic, strong) dispatch_queue_t queue;
@@ -40,7 +41,7 @@
     [self write:datas forceNewFile:NO];
 }
 - (void)write:(NSData *)datas forceNewFile:(BOOL)force{
-    dispatch_async(self.queue, ^{
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.queue operation:^{
         @try {
             NSData *data = datas;
             FTTLV *tlv = [[FTTLV alloc]initWithType:1 value:data];
@@ -58,7 +59,7 @@
         } @catch (NSException *exception) {
             FTInnerLogError(@"[Session Replay] EXCEPTION: %@", exception.description);
         }
-    });
+    }];
 }
 @end
 

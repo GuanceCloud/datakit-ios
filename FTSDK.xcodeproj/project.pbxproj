@@ -601,6 +601,7 @@
 		179A537B2F84EDDE00FE4B6F /* FTCALayerChange.m in Sources */ = {isa = PBXBuildFile; fileRef = 1701B1A42F56FB0200E2AE8A /* FTCALayerChange.m */; };
 		179A537C2F84EDDE00FE4B6F /* FTCALayerChangeSnapshot.m in Sources */ = {isa = PBXBuildFile; fileRef = 1701B1AC2F56FBB100E2AE8A /* FTCALayerChangeSnapshot.m */; };
 		179A537D2F84EDDE00FE4B6F /* FTCALayerSwizzler.m in Sources */ = {isa = PBXBuildFile; fileRef = 1701B1B42F57D11100E2AE8A /* FTCALayerSwizzler.m */; };
+		719CFF2CD470433EA5CD12F7 /* FTProcessSuddenTerminationControl.m in Sources */ = {isa = PBXBuildFile; fileRef = 9C77A30A7BFD4EC3ACEE225D /* FTProcessSuddenTerminationControl.m */; };
 		179A537E2F84EDDE00FE4B6F /* FTQueue.m in Sources */ = {isa = PBXBuildFile; fileRef = 1701B1962F5594C500E2AE8A /* FTQueue.m */; };
 		179A537F2F84EDDE00FE4B6F /* FTResourceCheckRequest.m in Sources */ = {isa = PBXBuildFile; fileRef = 1701B18F2F55503F00E2AE8A /* FTResourceCheckRequest.m */; };
 		179A53802F84EDDE00FE4B6F /* FTTimerScheduler.m in Sources */ = {isa = PBXBuildFile; fileRef = 1701B1B02F56FDA100E2AE8A /* FTTimerScheduler.m */; };
@@ -1248,6 +1249,8 @@
 		1701B18E2F55503F00E2AE8A /* FTResourceCheckRequest.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTResourceCheckRequest.h; sourceTree = "<group>"; };
 		1701B18F2F55503F00E2AE8A /* FTResourceCheckRequest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTResourceCheckRequest.m; sourceTree = "<group>"; };
 		1701B1932F55812F00E2AE8A /* FTScheduler.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTScheduler.h; sourceTree = "<group>"; };
+		13A6FBF615B84A8E9A896A82 /* FTProcessSuddenTerminationControl.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTProcessSuddenTerminationControl.h; sourceTree = "<group>"; };
+		9C77A30A7BFD4EC3ACEE225D /* FTProcessSuddenTerminationControl.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTProcessSuddenTerminationControl.m; sourceTree = "<group>"; };
 		1701B1952F5594C500E2AE8A /* FTQueue.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTQueue.h; sourceTree = "<group>"; };
 		1701B1962F5594C500E2AE8A /* FTQueue.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTQueue.m; sourceTree = "<group>"; };
 		1701B1992F55AFD300E2AE8A /* FTScreenChangeScheduler.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTScreenChangeScheduler.h; sourceTree = "<group>"; };
@@ -2145,6 +2148,8 @@
 				1701B1932F55812F00E2AE8A /* FTScheduler.h */,
 				1701B1992F55AFD300E2AE8A /* FTScreenChangeScheduler.h */,
 				1701B19A2F55AFD300E2AE8A /* FTScreenChangeScheduler.m */,
+				13A6FBF615B84A8E9A896A82 /* FTProcessSuddenTerminationControl.h */,
+				9C77A30A7BFD4EC3ACEE225D /* FTProcessSuddenTerminationControl.m */,
 				1701B1952F5594C500E2AE8A /* FTQueue.h */,
 				1701B1962F5594C500E2AE8A /* FTQueue.m */,
 			);
@@ -4210,6 +4215,7 @@
 				17018D1A2F50253200688324 /* FTNodesFlattener.m in Sources */,
 				17018D3C2F50253200688324 /* FTPerformancePreset.m in Sources */,
 				17018D182F50253200688324 /* FTPerformancePresetOverride.m in Sources */,
+				719CFF2CD470433EA5CD12F7 /* FTProcessSuddenTerminationControl.m in Sources */,
 				179A537E2F84EDDE00FE4B6F /* FTQueue.m in Sources */,
 				17018D222F50253200688324 /* FTReader.m in Sources */,
 				17018D362F50253200688324 /* FTRecorder.m in Sources */,
