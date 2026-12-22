@@ -4,7 +4,9 @@ import GuanceSDK
 enum SwiftConsumer {
     static func main() {
         FTLog.enableCrashMonitorLog(true)
-        _ = FTSDKAgent.sharedInstance()
+        if FTSDKAgent.isInitialized() {
+            _ = FTSDKAgent.sharedInstance()
+        }
         _ = FTDefaultActionTrackingHandler()
         _ = FTDefaultUIKitViewTrackingHandler()
     }

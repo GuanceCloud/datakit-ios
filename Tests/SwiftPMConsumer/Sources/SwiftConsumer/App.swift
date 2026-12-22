@@ -16,7 +16,9 @@ final class ConsumerTNSRule: NSObject, FTRUMNetworkSettledResourcePredicate {
 enum SwiftConsumer {
     static func main() {
         FTLog.enableCrashMonitorLog(true)
-        _ = FTSDKAgent.sharedInstance()
+        if FTSDKAgent.isInitialized() {
+            _ = FTSDKAgent.sharedInstance()
+        }
         let rum = FTRumConfig(appid: "app")
         rum.nextViewActionPredicate = FTRUMTimeBasedNextViewActionPredicate(maxTimeNs: 5_000_000_000)
         rum.networkSettledResourcePredicate = FTRUMTimeBasedNetworkSettledPredicate(thresholdNs: 200_000_000)

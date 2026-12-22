@@ -42,6 +42,10 @@ NS_ASSUME_NONNULL_BEGIN
 -(instancetype) init __attribute__((unavailable("Please use sharedInstance to access")));
 
 #pragma mark ========== init instance ==========
+/// Returns YES after successful base SDK initialization in this process and until shutdown.
+/// Safe to call from any thread, including before or during startup. Does not start the SDK.
++ (BOOL)isInitialized;
+
 /// Returns the previously initialized singleton.
 /// Before calling this method, you must first call the startWithConfigOptions method
 + (instancetype)sharedInstance;

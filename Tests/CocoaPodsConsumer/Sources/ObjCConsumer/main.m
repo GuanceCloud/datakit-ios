@@ -9,7 +9,7 @@ int main(void) {
     @autoreleasepool {
         [FTLog enableCrashMonitorLog:YES];
         FTSDKConfig *config = [[FTSDKConfig alloc] initWithDatakitUrl:@"https://example.com"];
-        FTSDKAgent *agent = [FTSDKAgent sharedInstance];
+        FTSDKAgent *agent = [FTSDKAgent isInitialized] ? [FTSDKAgent sharedInstance] : nil;
         FTDefaultActionTrackingHandler *actionHandler = [FTDefaultActionTrackingHandler new];
         FTDefaultUIKitViewTrackingHandler *viewHandler = [FTDefaultUIKitViewTrackingHandler new];
         FTSessionReplayConfig *replayConfig = [FTSessionReplayConfig new];
