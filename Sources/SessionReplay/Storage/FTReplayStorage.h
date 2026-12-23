@@ -51,7 +51,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// If revocation cleanup needs a retry, only the latest request takes effect after cleanup.
 - (void)applyAuthorization:(FTReplayAuthorization)authorization
         registeredStorages:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages;
-/// Enqueues deletion of local Replay files and the persisted resource index.
+/// Clears local Replay files, scheduled image IDs and the legacy index.
+/// Server confirmations remain valid in memory and on disk under their existing expiry policy.
 - (void)clearAllData:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages
           completion:(void (^ _Nullable)(BOOL success))completion;
 - (void)enqueueMaintenanceForFeature:(NSString *)name storage:(FTFeatureStorage *)storage;

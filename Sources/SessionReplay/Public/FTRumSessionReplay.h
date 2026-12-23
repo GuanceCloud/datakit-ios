@@ -37,10 +37,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Previously authorized uploads can finish.
 - (void)setTrackingConsent:(FTSessionReplayTrackingConsent)trackingConsent NS_SWIFT_NAME(set(trackingConsent:));
 
-/// Deletes local Replay files asynchronously. Available even before initialization or after shutdown.
+/// Deletes local Replay data asynchronously and preserves cached server confirmations for images.
+/// Available even before initialization or after shutdown.
 - (void)clearAllSessionReplayData;
 
-/// Deletes local Replay files and resource indexes in file queue order.
+/// Deletes local Replay files and resets scheduled image IDs in file queue order.
+/// Preserves cached server confirmations for images.
 /// The optional completion runs once on the main thread. Empty storage succeeds.
 /// Recording and uploads continue. Later writes can create new files.
 - (void)clearAllSessionReplayDataWithCompletion:(void (^ _Nullable)(BOOL success))completion;

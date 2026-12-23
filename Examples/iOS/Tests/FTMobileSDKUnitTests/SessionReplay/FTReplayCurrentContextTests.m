@@ -3493,13 +3493,15 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         FTResourceAvailabilityStore *reopened = [[FTResourceAvailabilityStore alloc] initWithSnapshotURL:snapshotURL queue:self.files];
         drain();
         XCTAssertTrue([reopened containsResource:identifier]);
+        NSData *snapshot = [NSData dataWithContentsOfURL:snapshotURL];
+        XCTAssertGreaterThan(snapshot.length, 0u);
         [self.replay clearAllSessionReplayData];
         drain();
-        XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:snapshotURL.path]);
-        XCTAssertFalse([availability containsResource:identifier]);
+        XCTAssertEqualObjects([NSData dataWithContentsOfURL:snapshotURL], snapshot);
+        XCTAssertTrue([availability containsResource:identifier]);
         FTResourceAvailabilityStore *afterClear = [[FTResourceAvailabilityStore alloc] initWithSnapshotURL:snapshotURL queue:self.files];
         drain();
-        XCTAssertFalse([afterClear containsResource:identifier]);
+        XCTAssertTrue([afterClear containsResource:identifier]);
     } @finally {
         network.setUploadURL(datakitURL, datawayURL, clientToken);
         (void)network.configState;
@@ -4329,10 +4331,11 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         XCTAssertNil([self.replay valueForKey:@"sessionReplayFeature"]);
         XCTAssertEqual(self.records.errorSampled.files.count, 0u);
         XCTAssertEqual(self.resources.pendingErrorSampled.files.count + self.resources.errorSampled.files.count, 0u);
-        XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:snapshot.path]);
+        XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:snapshot.path]);
         [self restoreDirectory:self.records.pendingErrorSampled from:saved];
         [self clearRuntime:self.replay expecting:YES];
         [self clearRuntime:self.replay expecting:YES];
+        XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:snapshot.path]);
         [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
     } @finally {
         dispatch_resume(processors);
@@ -4345,7 +4348,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     }
 }
 
-- (void)testFailedIndexDoesNotSkipConfirmationCleanupOrDisturbRUM {
+- (void)testFailedIndexPreservesConfirmationsAndDoesNotDisturbRUM {
     FTRUMDependencies *dependencies = [FTRUMDependencies new];
     dependencies.appId = @"app";
     dependencies.sampleRate = 100;
@@ -4361,9 +4364,10 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:index.path]);
     self.sharedStorage.failIndexRemoval = YES;
     [self clearRuntime:self.replay expecting:NO];
-    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:index.path]);
+    XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:index.path]);
     self.sharedStorage.failIndexRemoval = NO;
     [self clearRuntime:self.replay expecting:YES];
+    XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:index.path]);
     long long time = [NSDate.date ft_nanosecondTimeStamp];
     [rum addErrorWithType:@"test" stateStr:@"run" message:@"After clear" stack:@"stack" property:nil time:time];
     [rum syncProcess];

@@ -50,10 +50,6 @@ static BOOL FTResourceAvailabilityIsFresh(NSTimeInterval createdAt, NSTimeInterv
 
 typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store);
 
-@interface FTResourceAvailabilityStore ()
-- (BOOL)clearSnapshotOnFileQueue;
-@end
-
 @implementation FTResourceAvailabilityStore {
     // The file queue owns disk I/O. The confirmation lock protects memory shared with the uploader.
     NSMutableDictionary<NSString *, NSString *> *_confirmations;
@@ -209,14 +205,6 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
         NSData *data = [NSJSONSerialization dataWithJSONObject:snapshot options:0 error:nil];
         if (data.length && data.length <= FT_MAX_DATA_LENGTH) [self->_snapshotFile write:data];
     }];
-}
-
-- (BOOL)clearSnapshotOnFileQueue {
-    @synchronized (_confirmations) {
-        [_confirmations removeAllObjects];
-        _createdAt = 0;
-    }
-    return [FTDirectory removeIndexAtURL:_snapshotFile.url];
 }
 
 @end
@@ -560,11 +548,6 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
         @try {
             FTFeatureDataStore *index = (FTFeatureDataStore *)[self dataStoreForFeature:FTReplayResourcesFeature];
             success &= [index clearAllDataOnFileQueue];
-        } @catch (NSException *exception) {
-            success = NO;
-        }
-        @try {
-            success &= [self.resourceAvailabilityStore clearSnapshotOnFileQueue];
         } @catch (NSException *exception) {
             success = NO;
         }
