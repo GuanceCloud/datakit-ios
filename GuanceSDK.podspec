@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
 
 	s.name         = "GuanceSDK"
-	s.version      = "1.6.10"
+	s.version      = "1.6.11-alpha.1"
 	s.summary      = "Guance Cloud iOS Data Collection SDK"
 	#s.description  = ""
 	s.homepage     = "https://github.com/GuanceCloud/datakit-ios.git"
@@ -132,7 +132,9 @@ Pod::Spec.new do |s|
 		 sr.ios.deployment_target = '15.0'
 		 sr.osx.deployment_target = '12.0'
 		 sr.public_header_files = 'Sources/SessionReplay/Public/*.h'
-		 sr.source_files = 'Sources/SessionReplay/**/*{.h,.m}'
+		 sr.source_files = 'Sources/SessionReplay/**/*{.h,.m,.swift}'
+		 sr.ios.exclude_files = 'Sources/SessionReplay/Recorder/SRWireframe/ViewTreeSnapshot/ViewsRecorder/FTSwiftUIReflectionBridgeStub.m'
+		 sr.osx.exclude_files = 'Sources/SessionReplay/**/*.swift'
 		 sr.dependency 'GuanceSDK/Core'
 		 sr.pod_target_xcconfig = {
 			 'HEADER_SEARCH_PATHS' => header_search_paths,
