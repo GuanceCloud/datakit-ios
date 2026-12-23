@@ -21,10 +21,11 @@
 #import <Foundation/Foundation.h>
 #import "FTRUMDataWriteProtocol.h"
 #import "FTLoggerDataWriteProtocol.h"
+#import "FTMetricsDataWriteProtocol.h"
 #import "FTUploadProtocol.h"
 NS_ASSUME_NONNULL_BEGIN
 
-@interface FTDataWriterWorker : NSObject<FTRUMDataWriteProtocol,FTLoggerDataWriteProtocol,FTSessionOnErrorDataHandler>
+@interface FTDataWriterWorker : NSObject<FTRUMDataWriteProtocol,FTLoggerDataWriteProtocol,FTMetricsDataWriteProtocol,FTSessionOnErrorDataHandler>
 /// Import an extension event using the host preset context, then use writeRUMData:.
 - (void)extensionRumWrite:(NSString *)source tags:(NSDictionary *)tags fields:(NSDictionary *)fields time:(long long)time;
 

@@ -80,6 +80,7 @@
     [self.launchTracker shutDown];
     self.launchTracker = nil;
     self.addRumDatasDelegate = nil;
+    self.windowLoadingMetric = nil;
     [FTAutoTrack sharedInstance].addRumDatasDelegate = nil;
 }
 @end

@@ -33,6 +33,7 @@ typedef void (^LogDataWriteDBCallback)(void);
 - (void)setLogCacheLimitCount:(int)count discardNew:(BOOL)discardNew;
 - (void)setRumCacheLimitCount:(int)count discardNew:(BOOL)discardNew;
 - (void)addLogData:(id)data;
+- (BOOL)addMetricData:(id)data;
 - (BOOL)addRumData:(id)data;
 /// Determine whether log storage has reached half capacity
 - (BOOL)reachHalfLimit;

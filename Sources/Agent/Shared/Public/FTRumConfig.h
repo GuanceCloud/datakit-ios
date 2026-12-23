@@ -107,8 +107,18 @@ typedef BOOL (^FTSessionTaskErrorFilter)(NSError *_Nonnull error);
 
 
 
+/// Automatic metrics from enabled RUM collectors, independent of detail sampling.
+typedef NS_OPTIONS(NSUInteger, FTRumMetric) {
+    FTRumMetricStability = 1 << 0,
+    FTRumMetricActive = 1 << 1,
+    FTRumMetricVital = 1 << 2,
+};
+
 /// RUM functionality configuration items
 @interface FTRumConfig : NSObject
+/// Defaults to none. Only collected events contribute. On macOS, window loading
+/// uses the first key-window transition. FPS and hot launches require UIKit.
+@property (nonatomic, assign) FTRumMetric rumMetrics;
 /// iOS startup prewarm heuristic threshold in milliseconds. Default 0 disables duration inference.
 /// Suggested opt-in: 1500. Long intervals are not proof of OS prewarming; compare startup
 /// distributions before using calibrated measurements for SLOs. System-detected prewarming

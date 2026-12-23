@@ -249,6 +249,9 @@ static NSDictionary *g_registerOrders;
 - (void)filterReports:(NSArray<id<FTCrashReport>> *)reports
          onCompletion:(nullable FTCrashReportFilterCompletion)onCompletion{
     NSMutableArray<id<FTCrashReport>> *filteredReports = [NSMutableArray arrayWithCapacity:[reports count]];
+    FTIncidentMetricHandler metric = self.incidentMetric;
+    NSMutableSet *seen = metric ? [NSMutableSet set] : nil;
+    NSMutableArray<dispatch_block_t> *pending = metric ? [NSMutableArray array] : nil;
     for (FTCrashReportDictionary *report in reports) {
         if ([report isKindOfClass:[FTCrashReportDictionary class]] == NO) {
             FTInnerLogError(@"Unexpected non-dictionary report: %@", report);
@@ -263,9 +266,20 @@ static NSDictionary *g_registerOrders;
             NSDictionary *userInfo = report.value[FTCrashField_User];
             if (userInfo != nil) {
                 FTFatalErrorContextModel *errorContext = [[FTFatalErrorContextModel alloc] initWithDict:userInfo];
-                if(!errorContext.lastSessionState){
-                    continue;
+                NSDictionary *tags = errorContext.metricTags;
+                int64_t time = self.crashDate;
+                if (metric && tags.count && time > 0) {
+                    NSDictionary *info = [self infoReport:report.value];
+                    NSString *identifier = info[FTCrashField_ID];
+                    // Older reports can lack an ID. Only coalesce identical payloads in that case.
+                    id key = report.value;
+                    if ([identifier isKindOfClass:NSString.class] && identifier.length) key = identifier;
+                    if (![seen containsObject:key]) {
+                        [seen addObject:key];
+                        [pending addObject:^{ metric(@{@"crash": @1}, tags, time); }];
+                    }
                 }
+                if (!errorContext.lastSessionState && !self.issueFieldEnricher) continue;
                 NSMutableDictionary *extra = [NSMutableDictionary new];
                 NSString *registers = [self crashedThreadCPUStateStringForReport:report.value cpuArch:[self cpuArchForReport:report.value]];
                 [extra setValue:registers forKey:@"registers"];
@@ -329,6 +343,7 @@ static NSDictionary *g_registerOrders;
                                                                        reservedKeys:reservedKeys];
                     FTRUMMergeProperties(errorFields, errorFieldKeys, customFields, [NSSet setWithArray:customFields.allKeys]);
                 }
+                if (!errorContext.lastSessionState) continue;
                 errorModel.source = FT_RUM_SOURCE_ERROR;
                 
                 if(errorContext.lastViewContext){
@@ -384,6 +399,9 @@ static NSDictionary *g_registerOrders;
         
     }
     ftcrash_callCompletion(onCompletion, filteredReports, nil);
+    if (pending.count && metric == self.incidentMetric) {
+        for (dispatch_block_t submit in pending) submit();
+    }
 }
 #pragma mark ----- FTBacktraceReporting -----
 -(NSString *)generateBacktrace:(thread_t)thread{

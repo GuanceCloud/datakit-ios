@@ -22,6 +22,7 @@
 #error This file must be compiled with ARC. Either turn on ARC for the project or use -fobjc-arc flag on this file.
 #endif
 #import "FTSDKAgent.h"
+#import "FTMetrics+Private.h"
 #include <stdatomic.h>
 #import "FTLoggerConfig.h"
 #import "FTRecordModel.h"
@@ -74,6 +75,7 @@
 @property (nonatomic, strong) FTRumConfig *rumConfig;
 @property (nonatomic, strong) FTTraceConfig *traceConfig;
 @property (nonatomic, strong) FTSDKConfig *sdkConfig;
+@property (nonatomic, strong) FTSDKMetricPointWriter *metricWriter;
 - (nullable NSArray *)effectiveAllowWebViewHost;
 @end
 @implementation FTSDKAgent
@@ -135,6 +137,10 @@ static atomic_bool sdkInitialized;
     }
     return self;
 }
+- (void)startMetricsWithConfigOptions:(FTMetricsConfig *)config {
+    self.metricWriter.linkKeys = config.rumLinkKeys;
+}
+
 - (void)startRumWithConfigOptions:(FTRumConfig *)rumConfigOptions{
     NSAssert((rumConfigOptions.appid.length!=0 ), @"Please set appid for user access monitoring application ID");
     @try {
@@ -256,6 +262,8 @@ static atomic_bool sdkInitialized;
     // Start data processing manager
     [FTTrackerEventDBTool sharedManagerWithEnableLimitWithDbSize:config.enableLimitWithDbSize];
     [FTTrackDataManager startWithAutoSync:autoSync syncPageSize:config.syncPageSize syncSleepTime:config.syncSleepTime];
+    self.metricWriter = [[FTSDKMetricPointWriter alloc] initWithWriter:[FTTrackDataManager sharedInstance].dataWriterWorker];
+    [FTMetrics sharedInstance].writer = self.metricWriter;
     [[FTTrackDataManager sharedInstance] setEnableLimitWithDb:config.enableLimitWithDbSize size:config.dbCacheLimit discardNew:config.dbDiscardType == FTDBDiscard];
 
     [[FTExtensionDataManager sharedInstance] writeMobileConfig:[config convertToDictionary]];
@@ -489,7 +497,8 @@ static atomic_bool sdkInitialized;
 - (void)flushSyncData{
     @try {
         if ([FTNetworkInfoManager sharedInstance].isNetworkConfigured) {
-            [[FTTrackDataManager sharedInstance] flushSyncData];
+            FTTrackDataManager *manager = [FTTrackDataManager sharedInstance];
+            [self.metricWriter afterPendingWrites:^{ [manager flushSyncData]; }];
         }
     } @catch (NSException *exception) {
         FTInnerLogError(@"%@ error: %@", self, exception);
@@ -544,19 +553,27 @@ static atomic_bool sdkInitialized;
             return;
         }
         atomic_store(&sdkInitialized, false);
+        [sharedInstance.metricWriter stop];
+        [FTMetrics sharedInstance].writer = nil;
         [sharedInstance releaseInternalResources];
         sharedInstance = nil;
     }
 }
 + (void)clearAllData{
     @try {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        dispatch_block_t clear = ^{
             if([[FTTrackerEventDBTool sharedManager] deleteAllDatas]){
                 FTInnerLogInfo(@"[SDK] Clear All Data Success!!!");
             }else{
                 FTInnerLogInfo(@"[SDK] Clear All Data Error!!!");
             }
-        });
+        };
+        FTSDKMetricPointWriter *writer = [FTMetrics sharedInstance].writer;
+        if (writer) {
+            [writer afterPendingWrites:clear];
+            return;
+        }
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), clear);
     }
     @catch (NSException *exception) {
         FTInnerLogError(@"%@ error: %@", self, exception);
@@ -571,6 +588,7 @@ static atomic_bool sdkInitialized;
 - (void)syncProcess{
     [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
     [[FTLogger sharedInstance] syncProcess];
+    [[FTMetrics sharedInstance].writer syncProcess];
 }
 - (void)additionalConfigurationWithSource:(NSString *)source{
     [FTPresetProperty sharedInstance].sessionReplaySource = source;

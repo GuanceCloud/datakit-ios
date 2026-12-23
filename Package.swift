@@ -58,6 +58,7 @@ let package = Package(
                 "_FTRUM",
                 "_FTURLSessionAutoInstrumentation",
                 "_FTLogger",
+                "_FTMetrics",
                 "_FTBaseUtils",
                 "_FTProtocol",
                 "_FTVisitorID",
@@ -70,6 +71,7 @@ let package = Package(
             publicHeadersPath: "Agent/Public",
             cSettings: [
                 .headerSearchPath("Agent/Core"),
+                .headerSearchPath("Core/Metrics"),
                 .headerSearchPath("Agent/AutoTrack"),
                 .headerSearchPath("Agent/Config"),
                 .headerSearchPath("Agent/ExternalData"),
@@ -161,6 +163,12 @@ let package = Package(
             ],
             path: "Sources/Core/Logger",
             publicHeadersPath: "."
+        ),
+        .target(
+            name: "_FTMetrics",
+            dependencies: ["_FTBaseUtils", "_FTProtocol"],
+            path: "Sources/Core/Metrics",
+            publicHeadersPath: "include"
         ),
         .target(
             name: "_FTVisitorID",

@@ -20,12 +20,14 @@
 #import <Foundation/Foundation.h>
 #import "FTCrashReportFilter.h"
 #import "FTIssueDataProvider.h"
+#import "FTFatalErrorContext.h"
 #import "FTErrorDataProtocol.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
 @interface FTCrashReportWrapper : NSObject<FTCrashReportFilter>
 
+@property (atomic, copy, nullable) FTIncidentMetricHandler incidentMetric;
 -(void)setEnableMemory:(BOOL)enableMemory;
 
 -(void)setEnableCpu:(BOOL)enableCpu;

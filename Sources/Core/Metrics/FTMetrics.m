@@ -1,0 +1,228 @@
+//  Copyright 2026 Shanghai Guance Information Technology Co., Ltd.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
+#import "FTMetrics+Private.h"
+#import "FTConstants.h"
+#import "FTPresetProperty.h"
+#import <time.h>
+
+#if TARGET_OS_OSX
+static NSString * const FTMetricPlatform = @"macos";
+#elif TARGET_OS_TV
+static NSString * const FTMetricPlatform = @"tvos";
+#else
+// Mac Catalyst uses the same RUM platform tag as iOS.
+static NSString * const FTMetricPlatform = @"ios";
+#endif
+
+static BOOL FTMetricString(NSString *value) {
+    return [value isKindOfClass:NSString.class] &&
+        [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length &&
+        [value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound &&
+        [value canBeConvertedToEncoding:NSUTF8StringEncoding];
+}
+
+static BOOL FTMetricNumberIsValid(NSNumber *number) {
+    return [number isKindOfClass:NSNumber.class] &&
+        CFGetTypeID((__bridge CFTypeRef)number) != CFBooleanGetTypeID() &&
+        isfinite(number.doubleValue) &&
+        (CFNumberIsFloatType((__bridge CFNumberRef)number) || [number compare:@(INT64_MAX)] != NSOrderedDescending);
+}
+
+static BOOL FTMetricFieldsAreValid(NSDictionary *fields) {
+    if (![fields isKindOfClass:NSDictionary.class] || !fields.count) return NO;
+    for (NSString *key in fields) {
+        if (!FTMetricString(key) || !FTMetricNumberIsValid(fields[key])) return NO;
+    }
+    return YES;
+}
+
+static NSArray *FTMetricLinkKeys(NSArray *keys) {
+    if (![keys isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSString *key in @[FT_APP_ID, FT_VERSION, FT_COMMON_PROPERTY_DEVICE_UUID]) {
+        if ([keys containsObject:key]) [result addObject:key];
+    }
+    return [result copy];
+}
+
+static char FTMetricQueueKey;
+
+@implementation FTSDKMetricPointWriter {
+    __weak id<FTMetricsDataWriteProtocol> _writer;
+    dispatch_queue_t _queue;
+    int64_t _lastAutomaticTime;
+}
+
+- (instancetype)initWithWriter:(id<FTMetricsDataWriteProtocol>)writer {
+    if ((self = [super init])) {
+        _writer = writer;
+        _linkKeys = @[];
+        _queue = dispatch_queue_create("com.ft.metrics", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(_queue, &FTMetricQueueKey, (__bridge void *)self, NULL);
+    }
+    return self;
+}
+
+- (void)setLinkKeys:(NSArray *)linkKeys {
+    NSArray *snapshot = FTMetricLinkKeys(linkKeys);
+    @synchronized (self) { _linkKeys = snapshot; }
+}
+
+- (NSArray *)linkKeys {
+    @synchronized (self) { return _linkKeys; }
+}
+
+@synthesize linkKeys = _linkKeys;
+
+- (void)stop {
+    _writer = nil;
+}
+
+- (void)afterPendingWrites:(dispatch_block_t)work {
+    dispatch_async(_queue, ^{
+        if (self->_writer) work();
+    });
+}
+
+- (void)syncProcess {
+    if (dispatch_get_specific(&FTMetricQueueKey) != (__bridge void *)self) dispatch_sync(_queue, ^{});
+}
+
+// Serialize allocation only. Explicit event times bypass this sequence, including repeated times.
+- (int64_t)automaticTime {
+    int64_t now = (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+    return [self automaticTimeForClock:now];
+}
+
+- (int64_t)automaticTimeForClock:(int64_t)now {
+    @synchronized (self) {
+        _lastAutomaticTime = MAX(now, _lastAutomaticTime + 1);
+        return _lastAutomaticTime;
+    }
+}
+
+- (void)writeCustom:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields
+               time:(int64_t)time keys:(NSArray *)keys historical:(BOOL)historical {
+    @try {
+        if (dispatch_get_specific(&FTMetricQueueKey)) return; // A modifier called back into Metrics.
+        if (!FTMetricString(name) || [name hasPrefix:@"#"] || [name isEqualToString:@"rum_metrics"] ||
+            (tags && ![tags isKindOfClass:NSDictionary.class]) ||
+            !FTMetricFieldsAreValid(fields) || time <= 0) return;
+        NSArray *selected = keys ? FTMetricLinkKeys(keys) : self.linkKeys;
+        NSMutableDictionary *business = [NSMutableDictionary dictionary];
+        for (NSString *key in tags) {
+            if (!FTMetricString(key) || !FTMetricString(tags[key])) return;
+            if ([selected containsObject:key] || [key isEqualToString:FT_COMMON_PROPERTY_DEVICE_UUID] ||
+                [key isEqualToString:FT_USER_ID]) continue;
+            business[key] = [tags[key] copy];
+        }
+        NSDictionary *preset = selected.count ? [[FTPresetProperty sharedInstance]
+            metricTagsIncludingDevice:!historical && [selected containsObject:FT_COMMON_PROPERTY_DEVICE_UUID] user:NO] : nil;
+        NSMutableDictionary *linked = [NSMutableDictionary dictionary];
+        for (NSString *key in selected) {
+            if (FTMetricString(preset[key])) linked[key] = preset[key];
+        }
+        [self enqueue:[name copy] tags:[business copy] fields:[fields copy] linked:[linked copy] time:time automatic:NO];
+    } @catch (__unused NSException *exception) {
+        // Malformed bridge input must not affect the host app.
+    }
+}
+
+- (void)writeRumFields:(NSDictionary *)fields tags:(NSDictionary *)tags time:(int64_t)time {
+    if (time <= 0 || !fields.count || !FTMetricString(tags[FT_APP_ID])) return;
+    NSMutableDictionary *official = [NSMutableDictionary dictionaryWithObject:FTMetricPlatform forKey:@"platform"];
+    NSArray *allowed = fields[@"launch"] ? @[FT_APP_ID, FT_ENV, FT_VERSION, FT_KEY_SERVICE, FT_COMMON_PROPERTY_DEVICE_UUID, FT_USER_ID]
+                                        : @[FT_APP_ID, FT_ENV, FT_VERSION, FT_KEY_SERVICE];
+    for (NSString *key in allowed) {
+        if (FTMetricString(tags[key])) official[key] = [tags[key] copy];
+    }
+    [self enqueue:@"rum_metrics" tags:@{} fields:[fields copy] linked:[official copy] time:time automatic:YES];
+}
+
+// Only owned scalar dictionaries cross this boundary. Run user modifiers and SQLite off main.
+- (void)enqueue:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields
+         linked:(NSDictionary *)linked time:(int64_t)time automatic:(BOOL)automatic {
+    [self afterPendingWrites:^{
+        @try {
+            FTPresetProperty *preset = [FTPresetProperty sharedInstance];
+            NSMutableDictionary *combined = [[preset applyModifier:tags] mutableCopy];
+            [combined addEntriesFromDictionary:linked];
+            NSDictionary *values = automatic ? fields : [preset applyModifier:fields];
+            NSArray *modified = [preset applyLineModifier:name tags:combined fields:values];
+            NSDictionary *finalTags = modified ? modified.firstObject : combined;
+            NSDictionary *finalFields = modified ? modified.lastObject : values;
+            if (automatic && (![finalTags[@"platform"] isEqual:FTMetricPlatform] || !FTMetricString(finalTags[FT_APP_ID]))) return;
+            if (!FTMetricFieldsAreValid(finalFields)) return;
+            for (NSString *key in finalTags) {
+                if (!FTMetricString(key) || !FTMetricString(finalTags[key]) || finalFields[key]) return;
+            }
+            [self->_writer writeMetric:name
+                                  tags:[finalTags copy]
+                                fields:[finalFields copy]
+                                  time:time];
+        } @catch (__unused NSException *exception) {
+            // Never include customer values in diagnostics.
+        }
+    }];
+}
+
+@end
+
+@implementation FTMetrics
+
++ (instancetype)sharedInstance {
+    static FTMetrics *metrics;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ metrics = [[self alloc] initPrivate]; });
+    return metrics;
+}
+
+- (instancetype)initPrivate { return [super init]; }
+
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field {
+    [self addMetricCount:name fieldName:field tags:nil rumLinkKeys:nil];
+}
+
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field tags:(NSDictionary *)tags {
+    [self addMetricCount:name fieldName:field tags:tags rumLinkKeys:nil];
+}
+
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field
+                  tags:(NSDictionary *)tags rumLinkKeys:(NSArray *)keys {
+    if (FTMetricString(field)) [self addMetric:name tags:tags fields:@{field:@1LL} rumLinkKeys:keys];
+}
+
+- (void)addMetric:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields {
+    [self addMetric:name tags:tags fields:fields rumLinkKeys:nil];
+}
+
+- (void)addMetric:(NSString *)name tags:(NSDictionary *)tags
+           fields:(NSDictionary *)fields rumLinkKeys:(NSArray *)keys {
+    FTSDKMetricPointWriter *writer = self.writer;
+    int64_t time = [writer automaticTime];
+    [writer writeCustom:name tags:tags fields:fields time:time keys:keys historical:NO];
+}
+
+- (void)addMetric:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields timestamp:(int64_t)time {
+    [self addMetric:name tags:tags fields:fields timestamp:time rumLinkKeys:nil];
+}
+
+- (void)addMetric:(NSString *)name tags:(NSDictionary *)tags
+           fields:(NSDictionary *)fields timestamp:(int64_t)time rumLinkKeys:(NSArray *)keys {
+    [self.writer writeCustom:name tags:tags fields:fields time:time keys:keys historical:YES];
+}
+
+@end

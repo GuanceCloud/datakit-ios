@@ -24,8 +24,9 @@
 #import "FTAutoTrackProtocol.h"
 #import "FTSwizzler.h"
 #import "FTConstants.h"
+#import "NSDate+FTUtil.h"
 #import <objc/runtime.h>
-#import "FTGlobalRumManager.h"
+#import "FTAutoTrackHandler.h"
 #import "FTAutoTrack.h"
 @implementation NSWindow (FTAutoTrack)
 #pragma mark - Rum Data -
@@ -76,20 +77,26 @@ static char *viewControllerUUID = "viewControllerUUID";
     self.datakit_viewLoadStartTime = [NSDate date];
     return win;
 }
+// AppKit reuses the cached duration for View details on refocus. A metric
+// belongs only to the first key transition, before the start time is cleared.
+- (void)datakit_recordFirstKeyAtDate:(NSDate *)date {
+    NSDate *start = self.datakit_viewLoadStartTime;
+    if (!start) return;
+    self.datakit_viewLoadStartTime = nil;
+    int64_t duration = (int64_t)([date timeIntervalSinceDate:start] * NSEC_PER_SEC);
+    if ([self isKindOfClass:NSPanel.class] && ((NSPanel *)self).becomesKeyOnlyIfNeeded) {
+        duration = 0;
+    }
+    self.datakit_loadDuration = @(duration);
+    void (^metric)(NSDictionary *, int64_t) = [FTAutoTrackHandler sharedInstance].windowLoadingMetric;
+    if (metric && duration > 0) {
+        metric(@{FT_KEY_LOADING_TIME:@(duration)}, date.ft_nanosecondTimeStamp);
+    }
+}
 -(void)datakit_becomeKeyWindow{
     [self datakit_becomeKeyWindow];
-    //window
-    //Record the time difference between init - keyWindow as window display loading duration
-    //Only record the first time becoming keyWindow
-    if(self.datakit_viewLoadStartTime){
-        self.datakit_loadDuration = @((long long)([[NSDate date] timeIntervalSinceDate:self.datakit_viewLoadStartTime] * 1000000000.0));
-        self.datakit_viewLoadStartTime = nil;
-        if([self isKindOfClass:NSPanel.class]){
-            NSPanel *panel = (NSPanel *)self;
-            if(panel.becomesKeyOnlyIfNeeded){
-                self.datakit_loadDuration = @0;
-            }
-        }
+    if (self.datakit_viewLoadStartTime) {
+        [self datakit_recordFirstKeyAtDate:NSDate.date];
     }
     self.datakit_viewUUID = [NSUUID UUID].UUIDString;
     if([FTAutoTrack sharedInstance].addRumDatasDelegate){

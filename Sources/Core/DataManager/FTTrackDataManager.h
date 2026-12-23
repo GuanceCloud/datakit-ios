@@ -64,6 +64,9 @@ NS_ASSUME_NONNULL_BEGIN
 ///   - type: data storage type
 - (void)addTrackData:(FTRecordModel *)data type:(FTAddDataType)type;
 
+/// Called only on the metric writer queue.
+- (void)addMetric:(FTRecordModel *)record;
+
 /// Upload data
 - (void)flushSyncData;
 

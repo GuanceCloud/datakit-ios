@@ -40,6 +40,8 @@
 #import "FTRUMContext.h"
 #import "FTMessageReceiver.h"
 #import "FTRUMViewHandler.h"
+#import "FTMonitorItem.h"
+#import "FTMonitorValue.h"
 #import "FTAppLifeCycle.h"
 #import "FTVisitorIDManager+Private.h"
 #if FT_HAS_UIKIT
@@ -79,6 +81,11 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
 @property (nonatomic, strong) FTRUMSessionHandler *sessionHandler;
 // Accessed only on rumQueue; loading data is consumed by the next matching ViewStart.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *preViewDuration;
+// rumQueue owns one physical automatic View across detail-session renewals.
+@property (nonatomic, copy, nullable) NSString *metricViewID;
+@property (nonatomic, strong, nullable) NSDate *metricViewStart;
+@property (nonatomic, strong, nullable) FTMonitorItem *metricDisplay;
+@property (nonatomic, assign) BOOL metricLoadingSent;
 @property (nonatomic, strong) dispatch_queue_t rumQueue;
 @property (atomic,copy,readwrite) NSString *viewReferrer;
 @property (atomic,copy,nullable) NSString *viewReferrerId;
@@ -283,6 +290,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
             viewModel.fields = property;
             viewModel.customFieldKeys = FTRUMDecodeCustomKeys(property.allKeys);
 
+            [self startMetricView:viewModel];
             [self process:viewModel context:context];
             self.viewReferrer = name;
             self.viewReferrerId = viewId;
@@ -291,10 +299,47 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
         }
     });
 }
+- (void)startMetricView:(FTRUMViewModel *)model {
+    if (!self.rumDependencies.viewMetric || [model.view_id isEqualToString:self.metricViewID]) return;
+    [self finishMetricView];
+    if (model.trackingType != FTRUMViewTrackingTypeAutomatic) return;
+    self.metricViewID = model.view_id;
+    self.metricViewStart = model.time;
+    self.metricLoadingSent = NO;
+    FTRUMMonitor *monitor = self.rumDependencies.monitor;
+    if (monitor.displayMonitor) {
+        // Subscribe to the existing display link only. No extra timer, CPU or memory reader.
+        self.metricDisplay = [[FTMonitorItem alloc] initWithCpuMonitor:nil memoryMonitor:nil
+            displayRateMonitor:monitor.displayMonitor frequency:monitor.frequency];
+    }
+    [self recordMetricLoading:model.loading_time];
+}
+
+- (void)recordMetricLoading:(NSNumber *)duration {
+    if (!self.metricViewID || self.metricLoadingSent || duration.longLongValue <= 0) return;
+    self.metricLoadingSent = YES;
+    self.rumDependencies.viewMetric(@{FT_KEY_LOADING_TIME:@(duration.longLongValue)}, self.metricViewStart.ft_nanosecondTimeStamp);
+}
+
+- (void)finishMetricView {
+    if (!self.metricViewID) return;
+    FTMonitorValue *fps = self.metricDisplay.refreshDisplay;
+    int64_t time = self.metricViewStart.ft_nanosecondTimeStamp;
+    self.metricDisplay = nil;
+    self.metricViewID = nil;
+    self.metricViewStart = nil;
+    if (fps.sampleValueCount <= 0) return;
+    NSMutableDictionary *fields = [NSMutableDictionary dictionary];
+    if (isfinite(fps.meanValue) && fps.meanValue > 0) fields[FT_FPS_AVG] = @(fps.meanValue);
+    if (isfinite(fps.minValue) && fps.minValue > 0) fields[FT_FPS_MINI] = @(fps.minValue);
+    if (fields.count) self.rumDependencies.viewMetric([fields copy], time);
+}
+
 -(void)updateViewLoadingTime:(NSNumber *)duration{
 
     dispatch_async(self.rumQueue, ^{
         @try {
+            [self recordMetricLoading:duration];
             FTRUMViewLoadingModel *viewModel = [[FTRUMViewLoadingModel alloc]initWithDuration:duration];
 
             [self process:viewModel context:[[FTRUMPropertySnapshot alloc] initWithTags:nil customKeys:nil]];
@@ -316,6 +361,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     dispatch_async(self.rumQueue, ^{
         @try {
             FTRUMPropertySnapshot *context = [self rumDynamicProperty];
+            if (!viewId || [viewId isEqualToString:self.metricViewID]) [self finishMetricView];
             NSString *stopViewId = viewId?viewId:[self.sessionHandler getCurrentViewID];
             if(!stopViewId){
                 return;
@@ -377,7 +423,9 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     [self addLaunch:name type:type launchTime:time duration:duration property:property endDate:[time dateByAddingTimeInterval:MAX(0, duration.doubleValue / 1e9)]];
 }
 - (void)addLaunch:(NSString *)name type:(NSString *)type launchTime:(NSDate *)time duration:(NSNumber *)duration property:(nullable NSDictionary *)property endDate:(NSDate *)endDate {
-
+    if (self.rumDependencies.launchMetric) {
+        self.rumDependencies.launchMetric(type, duration, time.ft_nanosecondTimeStamp);
+    }
     dispatch_async(self.rumQueue, ^{
         @try {
             FTRUMPropertySnapshot *context = [self rumDynamicProperty];
@@ -774,6 +822,13 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
         }
     }
     FTRUMSessionHandler *current  = self.sessionHandler;
+    if (self.metricViewID && model.type == FTRUMDataAppStateChange) {
+        FTRUMAppStateChangeModel *change = (FTRUMAppStateChangeModel *)model;
+        if (change.appState == FTRUMAppStateBackgroundOnly &&
+            (!change.timeComparable || [change.time compare:self.metricViewStart] != NSOrderedAscending)) {
+            [self finishMetricView];
+        }
+    }
     if (!current && model.type == FTRUMDataAppStateChange) return YES;
     if (current) {
         current.appState = self.appState;

@@ -12,6 +12,7 @@
 #import "FTRecordModel.h"
 #import "FTInnerLog.h"
 #import "FTConstants.h"
+#import "FTInternalConstants.h"
 #import "FTSDKCompat.h"
 static NSString * const FT_DB_REMOTE_FILTER_CHECKED = @"remote_filter_checked";
 static NSInteger const FT_DB_AUTO_VACUUM_INCREMENTAL = 2;
@@ -231,8 +232,8 @@ static dispatch_once_t onceToken;
 - (NSInteger)getUploadDatasCount{
     __block NSInteger count =0;
     [self zy_inDatabase:^(ZY_FMDatabase *db){
-        NSString *sqlStr = [NSString stringWithFormat:@"SELECT count(*) as 'count' FROM %@ WHERE op = ? or op = ?", FT_DB_TRACE_EVENT_TABLE_NAME];
-        ZY_FMResultSet *set = [db executeQuery:sqlStr,FT_DATA_TYPE_LOGGING,FT_DATA_TYPE_RUM];
+        NSString *sqlStr = [NSString stringWithFormat:@"SELECT count(*) as 'count' FROM %@ WHERE op IN (?, ?, ?)", FT_DB_TRACE_EVENT_TABLE_NAME];
+        ZY_FMResultSet *set = [db executeQuery:sqlStr,FT_DATA_TYPE_LOGGING,FT_DATA_TYPE_RUM,FT_DATA_TYPE_METRIC];
         while ([set next]) {
             count= [set intForColumn:@"count"];
         }
@@ -302,8 +303,8 @@ static dispatch_once_t onceToken;
     __block BOOL is;
     __weak __typeof(self) weakSelf = self;
     [self zy_inDatabase:^(ZY_FMDatabase *db){
-        NSString *sqlStr = [NSString stringWithFormat:@"DELETE FROM %@ WHERE _id in (SELECT _id from '%@' WHERE op = ? or op = ? ORDER by _id ASC LIMIT ?)",FT_DB_TRACE_EVENT_TABLE_NAME,FT_DB_TRACE_EVENT_TABLE_NAME];
-        is = [db executeUpdate:sqlStr,FT_DATA_TYPE_LOGGING,FT_DATA_TYPE_RUM,@(count)];
+        NSString *sqlStr = [NSString stringWithFormat:@"DELETE FROM %@ WHERE _id in (SELECT _id from '%@' WHERE op IN (?, ?, ?) ORDER by _id ASC LIMIT ?)",FT_DB_TRACE_EVENT_TABLE_NAME,FT_DB_TRACE_EVENT_TABLE_NAME];
+        is = [db executeUpdate:sqlStr,FT_DATA_TYPE_LOGGING,FT_DATA_TYPE_RUM,FT_DATA_TYPE_METRIC,@(count)];
         if(is && [FTDiagnosticsBridge enabled]) [FTDiagnosticsBridge record:@"storage_remove" channel:@"other" count:db.changes bytes:-1 reason:@"capacity_cleanup"];
         if(is && weakSelf.incrementalAutoVacuumEnabled){
             NSString *str = [NSString stringWithFormat:@"PRAGMA incremental_vacuum(%ld)", (long)count];

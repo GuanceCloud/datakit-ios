@@ -123,6 +123,10 @@
 		178AFD052E49CBF7009D3C09 /* FTRUMMonitorTest.m in Sources */ = {isa = PBXBuildFile; fileRef = 178AFCFA2E49CBF7009D3C09 /* FTRUMMonitorTest.m */; };
 		178AFD062E49CBF7009D3C09 /* FTRUMActionTest.m in Sources */ = {isa = PBXBuildFile; fileRef = 178AFCF82E49CBF7009D3C09 /* FTRUMActionTest.m */; };
 		178AFD072E49CBF7009D3C09 /* FTRUMTest.m in Sources */ = {isa = PBXBuildFile; fileRef = 178AFCFC2E49CBF7009D3C09 /* FTRUMTest.m */; };
+		FA72FD072E49CBF7009D3C09 /* FTMetricsTest.m in Sources */ = {isa = PBXBuildFile; fileRef = FA72FCFC2E49CBF7009D3C09 /* FTMetricsTest.m */; };
+		FA721632708100000000000D /* FTMetricsTest.m in Sources */ = {isa = PBXBuildFile; fileRef = FA72FCFC2E49CBF7009D3C09 /* FTMetricsTest.m */; };
+		FA721632708100000000000C /* FTMetricsTest.m in Sources */ = {isa = PBXBuildFile; fileRef = FA72FCFC2E49CBF7009D3C09 /* FTMetricsTest.m */; };
+		FA721632708100000000000B /* FTMetricsComponentTests.m in Sources */ = {isa = PBXBuildFile; fileRef = FA721632708100000000000A /* FTMetricsComponentTests.m */; };
 		178AFD082E49CBF7009D3C09 /* FTRUMSessionOnErrorSampleRateTest.m in Sources */ = {isa = PBXBuildFile; fileRef = 178AFCFB2E49CBF7009D3C09 /* FTRUMSessionOnErrorSampleRateTest.m */; };
 		178AFD092E49CBF7009D3C09 /* FTRUMViewTest.m in Sources */ = {isa = PBXBuildFile; fileRef = 178AFCFD2E49CBF7009D3C09 /* FTRUMViewTest.m */; };
 		178AFD0A2E49CBF7009D3C09 /* FTRUMConfigurationTest.m in Sources */ = {isa = PBXBuildFile; fileRef = 178AFCF92E49CBF7009D3C09 /* FTRUMConfigurationTest.m */; };
@@ -448,6 +452,8 @@
 		178AFCFA2E49CBF7009D3C09 /* FTRUMMonitorTest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTRUMMonitorTest.m; sourceTree = "<group>"; };
 		178AFCFB2E49CBF7009D3C09 /* FTRUMSessionOnErrorSampleRateTest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTRUMSessionOnErrorSampleRateTest.m; sourceTree = "<group>"; };
 		178AFCFC2E49CBF7009D3C09 /* FTRUMTest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTRUMTest.m; sourceTree = "<group>"; };
+		FA72FCFC2E49CBF7009D3C09 /* FTMetricsTest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTMetricsTest.m; sourceTree = "<group>"; };
+		FA721632708100000000000A /* FTMetricsComponentTests.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTMetricsComponentTests.m; sourceTree = "<group>"; };
 		178AFCFD2E49CBF7009D3C09 /* FTRUMViewTest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTRUMViewTest.m; sourceTree = "<group>"; };
 		1790FECE2F237DBB00E32AB0 /* longtask.log */ = {isa = PBXFileReference; lastKnownFileType = text; path = longtask.log; sourceTree = "<group>"; };
 		1790FECF2F237DBB00E32AB0 /* longtask_no_anr.log */ = {isa = PBXFileReference; lastKnownFileType = text; path = longtask_no_anr.log; sourceTree = "<group>"; };
@@ -911,6 +917,15 @@
 			path = RUM;
 			sourceTree = "<group>";
 		};
+		FA7216327081000000000009 /* Metrics */ = {
+			isa = PBXGroup;
+			children = (
+				FA72FCFC2E49CBF7009D3C09 /* FTMetricsTest.m */,
+				FA721632708100000000000A /* FTMetricsComponentTests.m */,
+			);
+			path = Metrics;
+			sourceTree = "<group>";
+		};
 		178AFCFE2E49CBF7009D3C09 /* RUM */ = {
 			isa = PBXGroup;
 			children = (
@@ -1169,6 +1184,7 @@
 				17F5C5222C60D62A007F2B2C /* FTURLProtocol.h */,
 				17F5C5202C60D62A007F2B2C /* FTURLProtocol.m */,
 				17132DC32C2D8AAD009DFE8F /* errors.json */,
+				FA7216327081000000000009 /* Metrics */,
 				178AFCFE2E49CBF7009D3C09 /* RUM */,
 				170D62312DFB0B7A00E9131F /* RemoteConfig */,
 				173A03F82CDDD32A00E07D53 /* LongTaskManagerTest */,
@@ -1959,6 +1975,7 @@
 				178AE3782D55B74F00BDC51B /* PerformanceBaseTest.m in Sources */,
 				17933E3B2D68578900524BF2 /* AddRumDatasHandlerMock.m in Sources */,
 				178AE3AC2D55D04100BDC51B /* FTLoggerTest.m in Sources */,
+				FA721632708100000000000C /* FTMetricsTest.m in Sources */,
 				178AE3792D55B74F00BDC51B /* FTLongTaskFileHandleTest.m in Sources */,
 				178AE37A2D55B74F00BDC51B /* FTSessionConfiguration.m in Sources */,
 				1783787F2D8D0BB600C590AE /* FTRUMMonitorTest.m in Sources */,
@@ -2120,6 +2137,8 @@
 				178AFD052E49CBF7009D3C09 /* FTRUMMonitorTest.m in Sources */,
 				178AFD062E49CBF7009D3C09 /* FTRUMActionTest.m in Sources */,
 				178AFD072E49CBF7009D3C09 /* FTRUMTest.m in Sources */,
+				FA72FD072E49CBF7009D3C09 /* FTMetricsTest.m in Sources */,
+				FA721632708100000000000B /* FTMetricsComponentTests.m in Sources */,
 				178AFD082E49CBF7009D3C09 /* FTRUMSessionOnErrorSampleRateTest.m in Sources */,
 				178AFD092E49CBF7009D3C09 /* FTRUMViewTest.m in Sources */,
 				178AFD0A2E49CBF7009D3C09 /* FTRUMConfigurationTest.m in Sources */,
@@ -2199,6 +2218,7 @@
 				171B2F112AD39DA4000DB2BC /* TestRumWebView.m in Sources */,
 				175BC1F72A0A58FD00AEBEB5 /* FTTestHelper.m in Sources */,
 				1707C83529E55C19009B7D9C /* FTLoggerTest.m in Sources */,
+				FA721632708100000000000D /* FTMetricsTest.m in Sources */,
 				17B296B529EE41A000B4A344 /* FTTraceTests.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -2488,7 +2508,8 @@
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = RRLM22BB37;
 				HEADER_SEARCH_PATHS = (
-					"\"$(SRCROOT)/..\"/**",
+					"\"$(SRCROOT)/..\"",
+					"\"$(SRCROOT)/../Sources\"/**",
 					"$(inherited)",
 				);
 				INFOPLIST_FILE = "macOS/Tests/macOS-AppTests/Info.plist";
@@ -3624,7 +3645,8 @@
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = RRLM22BB37;
 				HEADER_SEARCH_PATHS = (
-					"\"$(SRCROOT)/..\"/**",
+					"\"$(SRCROOT)/..\"",
+					"\"$(SRCROOT)/../Sources\"/**",
 					"$(inherited)",
 				);
 				INFOPLIST_FILE = "macOS/Tests/macOS-AppTests/Info.plist";
@@ -3652,7 +3674,8 @@
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = RRLM22BB37;
 				HEADER_SEARCH_PATHS = (
-					"\"$(SRCROOT)/..\"/**",
+					"\"$(SRCROOT)/..\"",
+					"\"$(SRCROOT)/../Sources\"/**",
 					"$(inherited)",
 				);
 				INFOPLIST_FILE = "macOS/Tests/macOS-AppTests/Info.plist";

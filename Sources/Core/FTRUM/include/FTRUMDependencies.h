@@ -34,6 +34,11 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol FTRUMNextViewActionPredicate;
 
 @interface FTRUMDependencies : NSObject
+/// Installed once during RUM initialization. Only enabled producers receive a sink.
+@property (nonatomic, copy, nullable) void (^launchMetric)(NSString *type, NSNumber *duration, int64_t time);
+@property (nonatomic, copy, nullable) void (^viewMetric)(NSDictionary *fields, int64_t time);
+@property (nonatomic, copy, nullable) FTIncidentMetricHandler incidentMetric;
+@property (nonatomic, assign) BOOL collectANRIssues;
 @property (nonatomic, assign) float sampleRate;
 @property (nonatomic, assign) float sessionOnErrorSampleRate;
 @property (nonatomic, assign) BOOL enableResourceHostIP;

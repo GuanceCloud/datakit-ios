@@ -26,6 +26,7 @@
 #import "FTTrackerEventDBTool.h"
 #import "FTJSONUtil.h"
 #import "FTConstants.h"
+#import "FTInternalConstants.h"
 #import "FTRecordModel.h"
 #import "FTNetworkConnectivity.h"
 #import "FTNetworkInfoManager.h"
@@ -395,8 +396,9 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
         FTInnerLogDebug(@"[NETWORK]:privateUpload start upload");
         BOOL rumNeedsNextUploadPass = [self flushWithType:FT_DATA_TYPE_RUM maxBatchesPerUploadPass:kRUMMaxBatchesPerUploadPass];
         BOOL logNeedsNextUploadPass = [self flushWithType:FT_DATA_TYPE_LOGGING maxBatchesPerUploadPass:kLogMaxBatchesPerUploadPass];
+        BOOL metricNeedsNextUploadPass = [self flushWithType:FT_DATA_TYPE_METRIC maxBatchesPerUploadPass:1];
         FTInnerLogDebug(@"[NETWORK]:privateUpload end upload");
-        return rumNeedsNextUploadPass || logNeedsNextUploadPass;
+        return rumNeedsNextUploadPass || logNeedsNextUploadPass || metricNeedsNextUploadPass;
     } @catch (NSException *exception) {
         FTInnerLogError(@"[NETWORK] Failed to execute upload operation %@",exception);
     }
@@ -434,7 +436,7 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
 
         if([type isEqualToString:FT_DATA_TYPE_LOGGING]){
             [self.counter uploadLogCount:events.count];
-        }else{
+        }else if ([type isEqualToString:FT_DATA_TYPE_RUM]){
             [self.counter uploadRUMCount:events.count];
         }
         FTInnerLogDebug(@"[NETWORK][%@] Batch upload succeeded (number of events in this report:%lu)", type,(unsigned long)[events count]);

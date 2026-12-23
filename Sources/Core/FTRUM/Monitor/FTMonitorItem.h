@@ -37,7 +37,10 @@ NS_ASSUME_NONNULL_BEGIN
 ///   - memoryMonitor: memory monitor
 ///   - displayRateMonitor: fps monitor
 ///   - frequency: sampling frequency
-- (instancetype)initWithCpuMonitor:(FTCPUMonitor *)cpuMonitor memoryMonitor:(FTMemoryMonitor *)memoryMonitor displayRateMonitor:(FTDisplayRateMonitor *)displayRateMonitor frequency:(NSTimeInterval)frequency;
+- (instancetype)initWithCpuMonitor:(nullable FTCPUMonitor *)cpuMonitor
+                     memoryMonitor:(nullable FTMemoryMonitor *)memoryMonitor
+                displayRateMonitor:(nullable FTDisplayRateMonitor *)displayRateMonitor
+                         frequency:(NSTimeInterval)frequency;
 /// Get fps data
 - (FTMonitorValue *)refreshDisplay;
 /// Get cpu data

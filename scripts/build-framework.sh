@@ -174,7 +174,7 @@ parse_product() {
 set_archive_platforms() {
   case "${SCHEME_NAME}" in
     FTSDK)
-      ARCHIVE_PLATFORMS=("iphoneos" "iphonesimulator" "appletvos" "appletvsimulator" "macosx")
+      ARCHIVE_PLATFORMS=("iphoneos" "iphonesimulator" "appletvos" "appletvsimulator" "macosx" "maccatalyst")
       ;;
     FTSessionReplay)
       ARCHIVE_PLATFORMS=("iphoneos" "iphonesimulator" "macosx")
@@ -202,6 +202,9 @@ platform_destination() {
     appletvsimulator)
       echo "generic/platform=tvOS Simulator"
       ;;
+    maccatalyst)
+      echo "generic/platform=macOS,variant=Mac Catalyst"
+      ;;
     macosx)
       echo "generic/platform=macOS"
       ;;
@@ -228,7 +231,7 @@ dsym_path_for_platform() {
 # ======================== [Step 1: Compile Single Archive (aligned with your compilation logic)] ========================
 # Parameter 1: Scheme name
 # Parameter 2: Product name
-# Parameter 3: Compilation platform (iphoneos/iphonesimulator/appletvos/appletvsimulator/macosx)
+# Parameter 3: Compilation platform (iphoneos/iphonesimulator/appletvos/appletvsimulator/macosx/maccatalyst)
 # Parameter 4: Whether to disable Swizzling (0/1)
 # Parameter 5: Archive output path (e.g., ./build/ios.xcarchive)
 build_archive() {
@@ -240,6 +243,10 @@ build_archive() {
   local archive_path="${archive_root}/${platform}.xcarchive"
   local derived_data_path="${archive_root}/DerivedData/${platform}"
   local destination
+  local sdk="${platform}"
+  if [[ "${platform}" == "maccatalyst" ]]; then
+    sdk="macosx"
+  fi
 
   destination="$(platform_destination "${platform}")"
 
@@ -265,7 +272,7 @@ build_archive() {
     -scheme "${scheme}" \
     -configuration "${CONFIGURATION}" \
     -archivePath "${archive_path}" \
-    -sdk "${platform}" \
+    -sdk "${sdk}" \
     -destination "${destination}" \
     -derivedDataPath "${derived_data_path}" \
     SKIP_INSTALL=NO \

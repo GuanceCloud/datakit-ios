@@ -59,6 +59,7 @@
         atomic_init(&_stopped, false);
         _ignoreBackgroundLongTaskAndANR = YES;
         _dependencies = dependencies; _delegate = delegate; _backtraceReporting = backtraceReporting;
+        dependencies.collectANRIssues = enableANR;
         _enableANR = enableANR; _enableFreeze = enableFreeze; _freezeDurationMs = freezeDurationMs;
         _anrProcessor = [[FTANRProcessor alloc] initWithDependencies:dependencies backtraceReporting:backtraceReporting ignoreBackgroundLongTaskAndANR:_ignoreBackgroundLongTaskAndANR];
         _longTaskDetector = [[FTLongTaskDetector alloc] initWithDelegate:self];
@@ -69,7 +70,8 @@
 }
 - (FTLongTaskActiveEvent *)eventForTiming:(FTLongTaskTiming)timing {
     FTFatalErrorContextModel *context = self.dependencies.fatalErrorContext.currentContextModel;
-    if (!context.lastSessionState) return nil;
+    if (!context.lastSessionState && !self.dependencies.incidentMetric &&
+        !(self.enableANR && self.dependencies.issueDataProvider)) return nil;
     NSString *situation = FTStringFromAppState(timing.startAppState);
     FTLongTaskActiveEvent *event = [[FTLongTaskActiveEvent alloc] initWithStartTimeNs:timing.startTimeNs freezeDurationMs:self.freezeDurationMs appState:situation];
     [event updateErrorContext:context];
@@ -159,6 +161,9 @@
     if (atomic_load(&_stopped)) return;
     if (self.enableANR && event.hasPersistedANRData) [self.anrProcessor.dataStore deleteFile];
     if (![self canDeliverWithDetector:detector]) return;
+    [self.anrProcessor submitMetricsForContext:event.errorContextModel startTimeNs:event.startTimeNs
+                                    longTask:event.isLongTask && self.enableFreeze
+                                         anr:event.isANR && self.enableANR];
     if (event.isLongTask && self.enableFreeze) {
         FTLongTaskEvent *result = [[FTLongTaskEvent alloc] initWithStack:event.mainThreadBacktrace ?: @""
             startTimeNs:event.startTimeNs endTimeNs:event.lastObservedTimeNs durationNs:event.durationNs];

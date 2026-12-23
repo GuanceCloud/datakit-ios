@@ -146,6 +146,12 @@ static FTTrackDataManager *sharedInstance = nil;
             insertItemResult = [self.dataCachePolicy addRumData:data];
             break;
     }
+    [self scheduleUploadAfterInsert:insertItemResult];
+}
+- (void)addMetric:(FTRecordModel *)record {
+    [self scheduleUploadAfterInsert:[self.dataCachePolicy addMetricData:record]];
+}
+- (void)scheduleUploadAfterInsert:(BOOL)insertItemResult {
     if(self.autoSync&&[self.dataCachePolicy reachHalfLimit]){
         FTInnerLogDebug(@"[NETWORK] reachHalfLimit start uploading");
         [self flushSyncData];

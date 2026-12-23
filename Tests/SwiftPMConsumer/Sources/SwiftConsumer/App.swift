@@ -20,6 +20,15 @@ enum SwiftConsumer {
             _ = FTSDKAgent.sharedInstance()
         }
         let rum = FTRumConfig(appid: "app")
+        rum.rumMetrics = [.stability, .active, .vital]
+        let metrics = FTMetricsConfig()
+        metrics.rumLinkKeys = ["app_id", "version"]
+        if FTSDKAgent.isInitialized() {
+            FTSDKAgent.sharedInstance().startMetrics(withConfigOptions: metrics)
+            FTMetrics.sharedInstance().addMetricCount("business", fieldName: "share")
+            FTMetrics.sharedInstance().addMetric("business", tags: ["result": "success"],
+                                                fields: ["duration_ms": 320], timestamp: 1_797_811_350_000_000_000)
+        }
         rum.nextViewActionPredicate = FTRUMTimeBasedNextViewActionPredicate(maxTimeNs: 5_000_000_000)
         rum.networkSettledResourcePredicate = FTRUMTimeBasedNetworkSettledPredicate(thresholdNs: 200_000_000)
         rum.nextViewActionPredicate = ConsumerINVRule()

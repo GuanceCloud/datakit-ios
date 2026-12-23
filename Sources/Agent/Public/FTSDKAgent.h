@@ -24,6 +24,7 @@
 #import <Foundation/Foundation.h>
 #import "FTSDKConfig.h"
 #import "FTLoggerConfig.h"
+#import "FTMetrics.h"
 #import "FTRumConfig.h"
 #import "FTExternalDataManager.h"
 #import "FTResourceMetricsModel.h"
@@ -69,6 +70,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// RUM user monitoring, collects user behavior data, supports collecting View, Action, Resource, LongTask, Error. Supports automatic collection and manual addition.
 /// - Parameter rumConfigOptions: rum configuration items.
 - (void)startRumWithConfigOptions:(FTRumConfig *)rumConfigOptions;
+/// Optional defaults for custom points. Base SDK initialization alone enables writes.
+- (void)startMetricsWithConfigOptions:(FTMetricsConfig *)config;
+
 /// Configure Logger Config to enable Logger functionality
 ///
 /// - Parameters:

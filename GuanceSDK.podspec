@@ -107,6 +107,13 @@ Pod::Spec.new do |s|
 			l.dependency 'GuanceSDK/Core/Protocol'
 		end
 
+		c.subspec 'Metrics' do |m|
+			m.source_files = 'Sources/Core/Metrics/**/*.{h,m}'
+			m.public_header_files = 'Sources/Core/Metrics/include/*.h'
+			m.dependency 'GuanceSDK/Core/BaseUtils'
+			m.dependency 'GuanceSDK/Core/Protocol'
+		end
+
 		c.subspec 'FTWKWebView' do |j|
 			j.ios.deployment_target = '15.0'
 			j.osx.deployment_target = '12.0'

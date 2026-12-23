@@ -123,6 +123,7 @@ FOUNDATION_EXPORT NSString *FTStringFromEnv(Env env);
 FOUNDATION_EXPORT NSTimeInterval FTIntervalFromMonitorFrequency(MonitorFrequency frequency);
 
 extern NSString * const FT_BLACK_LIST_VIEW;
+extern NSString * const FT_DATA_TYPE_METRIC;
 
 extern NSUInteger const FT_LOGGING_CONTENT_SIZE;
 

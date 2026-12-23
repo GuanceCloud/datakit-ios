@@ -59,6 +59,8 @@ NS_ASSUME_NONNULL_BEGIN
 -(void)setLogGlobalContext:(nullable NSDictionary *)logGlobalContext;
 
 - (FTRUMPropertySnapshot *)rumPropertySnapshot;
+/// Selected SDK-owned values only, with the existing data modifier already applied.
+- (NSDictionary<NSString *, NSString *> *)metricTagsIncludingDevice:(BOOL)device user:(BOOL)includeUser;
 - (NSDictionary *)rumTags;
 - (NSDictionary *)rumDynamicTags;
 

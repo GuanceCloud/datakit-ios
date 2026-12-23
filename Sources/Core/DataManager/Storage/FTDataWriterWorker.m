@@ -21,6 +21,7 @@
 #import "FTDataWriterWorker.h"
 #import "FTRUMDataWriteProtocol.h"
 #import "FTConstants.h"
+#import "FTInternalConstants.h"
 #import "FTTrackDataManager.h"
 #import "FTRecordModel.h"
 #import "FTPresetProperty.h"
@@ -33,6 +34,37 @@
 #import "FTDataFilterManager.h"
 #import "FTBaseInfoHandler.h"
 #import "FTSDKCompat.h"
+
+static NSString *FTMetricEscape(NSString *value, BOOL measurement) {
+    NSString *escaped = [value stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@" " withString:@"\\ "];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"," withString:@"\\,"];
+    return measurement ? escaped : [escaped stringByReplacingOccurrencesOfString:@"=" withString:@"\\="];
+}
+
+static NSString *FTMetricNumber(NSNumber *number) {
+    if (CFNumberIsFloatType((__bridge CFNumberRef)number)) {
+        NSString *value = number.stringValue;
+        return [value rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@".eE"]].location == NSNotFound
+            ? [value stringByAppendingString:@".0"] : value;
+    }
+    return [NSString stringWithFormat:@"%lldi", number.longLongValue];
+}
+
+static NSString *FTMetricLine(NSString *name, NSDictionary *tags, NSDictionary *fields, int64_t time) {
+    NSMutableString *line = [FTMetricEscape(name, YES) mutableCopy];
+    for (NSString *key in [tags.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        [line appendFormat:@",%@=%@", FTMetricEscape(key, NO), FTMetricEscape(tags[key], NO)];
+    }
+    NSString *separator = @" ";
+    for (NSString *key in [fields.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSString *value = FTMetricNumber(fields[key]);
+        [line appendFormat:@"%@%@=%@", separator, FTMetricEscape(key, NO), value];
+        separator = @",";
+    }
+    [line appendFormat:@" %lld", time];
+    return [line copy];
+}
 
 @interface FTDataWriterWorker()
 @property (atomic, assign) BOOL isCache;
@@ -213,6 +245,18 @@
     data.cache = @NO;
     [self writeRUMData:data];
 }
+// Metrics arrive validated and redacted. Encode once so retries keep the original line.
+- (void)writeMetric:(NSString *)measurement tags:(NSDictionary *)tags fields:(NSDictionary *)fields
+               time:(int64_t)time {
+    FTTrackDataManager *manager = [FTTrackDataManager sharedInstance];
+    if (manager.dataWriterWorker != self) return;
+    FTRecordModel *record = [FTRecordModel new];
+    record.op = FT_DATA_TYPE_METRIC;
+    record.tm = time;
+    record.data = FTMetricLine(measurement, tags, fields, time);
+    [manager addMetric:record];
+}
+
 // FT_DATA_TYPE_LOGGING
 -(void)loggingTags:(nullable NSDictionary *)tags field:(nullable NSDictionary *)field time:(long long)time linkRum:(BOOL)linkRum{
     @try {

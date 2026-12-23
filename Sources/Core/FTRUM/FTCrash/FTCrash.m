@@ -77,7 +77,11 @@ static mach_port_t main_thread_id;
 + (void)reinstallHandlers {
     ftcrash_reinstallHandlers();
 }
++ (void)setIncidentMetricHandler:(FTIncidentMetricHandler)handler {
+    [self shared].crashReportWrapper.incidentMetric = handler;
+}
 + (void)clearIssueDataProvider {
+    sharedHandler.crashReportWrapper.incidentMetric = nil;
     [sharedHandler.crashReportWrapper setIssueDataProvider:nil];
 }
 + (void)setupWithMonitoringType:(FTCrashCMonitorType)monitoring
@@ -240,7 +244,14 @@ static mach_port_t main_thread_id;
 #endif
 }
 - (void)sendCrashReport{
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+    // One store and parser are shared across SDK restarts. Serialize read, completion
+    // and metric delivery so two launches cannot both read the same pending reports.
+    static dispatch_once_t onceToken;
+    static dispatch_queue_t recoveryQueue;
+    dispatch_once(&onceToken, ^{
+        recoveryQueue = dispatch_queue_create("com.ft.crash.recovery", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(recoveryQueue, ^{
         __weak __typeof(self) weakSelf = self;
         [self.reportStore sendAllReportsWithCompletion:^(NSArray<id<FTCrashReport>> * _Nullable filteredReports, NSError * _Nullable error) {
             __strong typeof(weakSelf) strongSelf = weakSelf;

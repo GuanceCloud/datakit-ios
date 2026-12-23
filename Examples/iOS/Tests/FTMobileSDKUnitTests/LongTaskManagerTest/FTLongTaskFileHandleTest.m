@@ -152,6 +152,16 @@ typedef void (^FTWriteCallBack)(NSDictionary *fields, NSDictionary *tags);
 }
 @end
 
+@interface FTTestMetricSnapshotStore : FTLongTaskANRDataStore
+@property (nonatomic) BOOL failRemoval;
+@end
+
+@implementation FTTestMetricSnapshotStore
+- (void)deleteFile {
+    if (!self.failRemoval) [super deleteFile];
+}
+@end
+
 @interface FTLongTaskFileHandleTest : XCTestCase<FTRunloopDetectorDelegate,FTRUMDataWriteProtocol>
 @property (nonatomic, copy) FTLongTaskCallBack  callBack;
 @property (nonatomic, copy) FTWriteCallBack  writeCallBack;
@@ -281,6 +291,67 @@ typedef void (^FTWriteCallBack)(NSDictionary *fields, NSDictionary *tags);
     XCTAssertEqualObjects(self.observedANRSituation, @"run");
     self.backtraceMock.onAllThreads = nil;
     [manager shutDown];
+}
+
+- (void)testUnsampledANRAndFreezeCountOnceAtProducerStart {
+    FTLongTaskManager *manager = [self timingManagerANR:YES freeze:YES threshold:250];
+    FTRUMDependencies *deps = [manager valueForKey:@"dependencies"];
+    [deps.fatalErrorContext setLastSessionState:nil];
+    deps.fatalErrorContext.metricTags = @{@"app_id":@"original"};
+    __block NSUInteger calls = 0;
+    deps.incidentMetric = ^(NSDictionary *fields, NSDictionary *tags, int64_t time) {
+        calls++;
+        XCTAssertEqualObjects(fields, (@{@"long_task":@1, @"anr":@1}));
+        XCTAssertEqualObjects(tags, (@{@"app_id":@"original"}));
+        XCTAssertEqual(time, NSEC_PER_SEC);
+    };
+    FTTestObserveLongTaskState(manager, FTLongTaskPhaseBegin, NSEC_PER_SEC, 0, NSEC_PER_SEC, FTAppStateRun);
+    FTTestObserveLongTaskState(manager, FTLongTaskPhaseCheckpoint, NSEC_PER_SEC, 5001*NSEC_PER_MSEC, 7LL*NSEC_PER_SEC, FTAppStateRun);
+    FTTestObserveLongTaskState(manager, FTLongTaskPhaseEnd, NSEC_PER_SEC, 6LL*NSEC_PER_SEC, 8LL*NSEC_PER_SEC, FTAppStateRun);
+    FTTestObserveLongTaskState(manager, FTLongTaskPhaseEnd, NSEC_PER_SEC, 9LL*NSEC_PER_SEC, 11LL*NSEC_PER_SEC, FTAppStateRun);
+    XCTAssertEqual(calls, 1u);
+    [manager shutDown];
+}
+
+- (void)testMetricDeliveryIgnoresSnapshotDeletionFailure {
+    for (NSNumber *failRemoval in @[@NO, @YES]) {
+        FTLongTaskManager *manager = [self timingManagerANR:YES freeze:YES threshold:250];
+        FTANRProcessor *processor = FTTestANRProcessor(manager);
+        dispatch_sync(processor.dataStore.queue, ^{});
+        FTTestMetricSnapshotStore *store = [FTTestMetricSnapshotStore new];
+        store.dataStorePath = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        store.failRemoval = failRemoval.boolValue;
+        [processor setValue:store forKey:@"dataStore"];
+        FTRUMDependencies *deps = [manager valueForKey:@"dependencies"];
+        [deps.fatalErrorContext setLastSessionState:nil];
+        deps.fatalErrorContext.metricTags = @{@"app_id":@"original"};
+        deps.fatalErrorContext.metricFreezeThresholdNs = 250 * NSEC_PER_MSEC;
+        __block NSUInteger submissions = 0;
+        deps.incidentMetric = ^(NSDictionary *fields, NSDictionary *tags, int64_t time) {
+            submissions++;
+            XCTAssertEqualObjects(fields, (@{@"long_task":@1, @"anr":@1}));
+            XCTAssertEqualObjects(tags, (@{@"app_id":@"original"}));
+            XCTAssertEqual(time, NSEC_PER_SEC);
+        };
+        [self sendPhase:FTLongTaskPhaseBegin duration:0 end:NSEC_PER_SEC to:manager];
+        [self sendPhase:FTLongTaskPhaseCheckpoint duration:6LL*NSEC_PER_SEC end:7LL*NSEC_PER_SEC to:manager];
+        XCTAssertEqual([store readANRData].durationNs, 6LL*NSEC_PER_SEC);
+        [self sendPhase:FTLongTaskPhaseEnd duration:6LL*NSEC_PER_SEC end:7LL*NSEC_PER_SEC to:manager];
+        [self sendPhase:FTLongTaskPhaseEnd duration:7LL*NSEC_PER_SEC end:8LL*NSEC_PER_SEC to:manager];
+        XCTAssertEqual(submissions, 1u);
+        XCTAssertEqual([NSFileManager.defaultManager fileExistsAtPath:store.dataStorePath], failRemoval.boolValue);
+        deps.fatalErrorContext.metricTags = @{@"app_id":@"new"};
+        FTANRProcessor *restart = [[FTANRProcessor alloc] initWithDependencies:deps
+            backtraceReporting:self.backtraceMock ignoreBackgroundLongTaskAndANR:YES];
+        restart.dataStore.dataStorePath = store.dataStorePath;
+        [restart reportPreviousANRIfFound];
+        [restart reportPreviousANRIfFound];
+        dispatch_sync(restart.dataStore.queue, ^{});
+        // Recovery can see a stale snapshot only if live cleanup failed.
+        XCTAssertEqual(submissions, failRemoval.boolValue ? 2u : 1u);
+        XCTAssertNil([restart.dataStore readANRData]);
+        [manager shutDown];
+    }
 }
 
 - (void)testANRRetainsProducerStartThroughDelegateAndDuplicateEnd {
@@ -469,6 +540,10 @@ typedef void (^FTWriteCallBack)(NSDictionary *fields, NSDictionary *tags);
     self.writeCallBack = ^(NSDictionary *fields, NSDictionary *tags) {
         if (fields[FT_DURATION]) writtenDuration = [fields[FT_DURATION] longLongValue];
     };
+    // Details require a saved session. An unsampled snapshot must not borrow the new one.
+    XCTAssertEqual([FTTestANRProcessor(manager) reportANRData:data], 0LL);
+    XCTAssertEqual(writtenDuration, 0LL);
+    data.errorContextModel = self.fatalErrorContext.currentContextModel;
     XCTAssertEqual([FTTestANRProcessor(manager) reportANRData:data], 0LL);
     XCTAssertEqual(writtenDuration, 3000000000LL);
     self.writeCallBack = nil;

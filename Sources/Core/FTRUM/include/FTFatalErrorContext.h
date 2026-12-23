@@ -27,7 +27,13 @@ NS_ASSUME_NONNULL_BEGIN
 typedef void (^FTCrashContextChange)(NSDictionary *context);
 
 
+/// Enqueues immutable incident facts from the detector or safe report parsing queue.
+typedef void (^FTIncidentMetricHandler)(NSDictionary *fields, NSDictionary *tags, int64_t time);
+
 @interface FTFatalErrorContextModel : NSObject<FTDictionaryConvertible>
+@property (nonatomic, copy, nullable) NSDictionary *metricTags;
+/// Zero disables long task counting for this incident.
+@property (nonatomic, assign) int64_t metricFreezeThresholdNs;
 @property (nonatomic, strong) FTRUMPropertySnapshot *globalPropertySnapshot;
 @property (nonatomic, strong) FTRUMPropertySnapshot *dynamicPropertySnapshot;
 
@@ -60,7 +66,11 @@ typedef void (^FTCrashContextChange)(NSDictionary *context);
 @interface FTFatalErrorContext : NSObject
 
 
-@property (nonatomic, copy) FTCrashContextChange onChange;
+@property (atomic, copy, nullable) FTCrashContextChange onChange;
+@property (nonatomic, copy, nullable) NSDictionary *metricTags;
+@property (nonatomic, assign) int64_t metricFreezeThresholdNs;
+/// Publish the initial snapshot even if the current session was dropped.
+- (void)publishCurrentContext;
 
 - (instancetype)initWithErrorInfoProvider:(nullable id<FTErrorMonitorInfoProvider>)provider;
 - (instancetype)init NS_UNAVAILABLE;

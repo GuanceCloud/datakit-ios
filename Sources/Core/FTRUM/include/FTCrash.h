@@ -22,6 +22,7 @@
 #import "FTErrorDataProtocol.h"
 #import "FTRUMDataWriteProtocol.h"
 #import "FTIssueDataProvider.h"
+#import "FTFatalErrorContext.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -76,6 +77,7 @@ NS_ASSUME_NONNULL_BEGIN
           enableMonitorCpu:(BOOL)cpu
          issueDataProvider:(nullable FTIssueDataProvider)issueDataProvider;
 
++ (void)setIncidentMetricHandler:(nullable FTIncidentMetricHandler)handler;
 + (void)clearIssueDataProvider;
 /** Reinstalls enabled exception and signal handlers after the initial crash monitor installation. */
 + (void)reinstallHandlers;

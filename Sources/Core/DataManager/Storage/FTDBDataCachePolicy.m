@@ -22,6 +22,7 @@
 #import "FTDiagnosticsBridge.h"
 #import "FTTrackerEventDBTool.h"
 #import "FTConstants.h"
+#import "FTInternalConstants.h"
 #import "FTInnerLog.h"
 #import "FTSerialTimer.h"
 #import <pthread.h>
@@ -45,6 +46,8 @@ static const NSInteger kDBLimitRemoveCount = 100;
 @property (nonatomic, assign) long dbLimitSize;
 @property (atomic, assign) NSInteger logCount;
 @property (atomic, assign) NSInteger rumCount;
+// Metric writer queue only. Uploads and clears can only lower this upper bound.
+@property (nonatomic, strong) NSNumber *metricCountBound;
 
 @end
 @implementation FTDBDataCachePolicy{
@@ -101,6 +104,28 @@ static const NSInteger kDBLimitRemoveCount = 100;
     } else {
         [self scheduleLogCacheFlush];
     }
+}
+- (BOOL)addMetricData:(id)data {
+    FTTrackerEventDBTool *db = [FTTrackerEventDBTool sharedManager];
+    if (self.enableLimitWithDbSize) {
+        if ([self refreshCurrentDbSize] >= self.dbLimitSize) {
+            if (self.dbDiscardNew || ![self trimDBBelowLimitByDeletingOldestRecords]) return NO;
+        }
+    } else {
+        // A separate bounded channel must not consume the application's RUM quota.
+        if (!_metricCountBound || _metricCountBound.integerValue >= FT_DB_RUM_MAX_COUNT) {
+            NSInteger count = [db getDatasCountWithType:FT_DATA_TYPE_METRIC];
+            if (count >= FT_DB_RUM_MAX_COUNT) {
+                if (![db deleteDataWithType:FT_DATA_TYPE_METRIC count:kDBLimitRemoveCount]) return NO;
+                count = [db getDatasCountWithType:FT_DATA_TYPE_METRIC];
+            }
+            _metricCountBound = @(count);
+        }
+        _metricCountBound = @(_metricCountBound.integerValue + 1);
+    }
+    BOOL inserted = [db insertItem:data];
+    if (inserted) [self trimDBBelowLimitAfterInsertIfNeeded];
+    return inserted;
 }
 - (BOOL)addRumData:(id)data{
     BOOL countIncludesPendingRUM = NO;
@@ -170,7 +195,8 @@ static const NSInteger kDBLimitRemoveCount = 100;
 - (NSInteger)deleteOldUploadRecordsForDbLimit{
     NSInteger beforeLogCount = [[FTTrackerEventDBTool sharedManager] getDatasCountWithType:FT_DATA_TYPE_LOGGING];
     NSInteger beforeRUMCount = [[FTTrackerEventDBTool sharedManager] getDatasCountWithType:FT_DATA_TYPE_RUM];
-    if (beforeLogCount + beforeRUMCount <= 0) {
+    NSInteger beforeMetricCount = [[FTTrackerEventDBTool sharedManager] getDatasCountWithType:FT_DATA_TYPE_METRIC];
+    if (beforeLogCount + beforeRUMCount + beforeMetricCount <= 0) {
         return 0;
     }
     if (![[FTTrackerEventDBTool sharedManager] deleteUploadDataWithCount:kDBLimitRemoveCount]) {
@@ -182,7 +208,8 @@ static const NSInteger kDBLimitRemoveCount = 100;
     NSInteger deletedRUMCount = MAX(0, beforeRUMCount - afterRUMCount);
     [self decreaseLogCount:deletedLogCount];
     self.rumCount = MAX(0, self.rumCount - deletedRUMCount);
-    return deletedLogCount + deletedRUMCount;
+    NSInteger afterMetricCount = [[FTTrackerEventDBTool sharedManager] getDatasCountWithType:FT_DATA_TYPE_METRIC];
+    return deletedLogCount + deletedRUMCount + MAX(0, beforeMetricCount - afterMetricCount);
 }
 - (BOOL)trimDBBelowLimitByDeletingOldestRecords{
     while ([self refreshCurrentDbSize] >= self.dbLimitSize) {
