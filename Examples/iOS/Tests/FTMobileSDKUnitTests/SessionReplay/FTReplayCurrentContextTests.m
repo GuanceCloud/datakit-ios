@@ -287,6 +287,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 @property (nonatomic, readonly) dispatch_queue_t queue;
 @property (nonatomic, copy) dispatch_block_t readWork;
 @property (nonatomic, strong) FTDataUploadDelay *delay;
+- (void)uploadFile:(NSArray<id<FTReadableFile>> *)files parameters:(NSDictionary *)parameters;
 - (void)scheduleNextCycle;
 - (FTUploadStatus *)flushWithEvent:(id)event parameters:(NSDictionary *)parameters;
 @end
@@ -355,11 +356,15 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 @end
 
-@interface FTReplaySegmentUploaderTestDouble : FTFeatureUpload
+@interface FTReplaySegmentUploaderTestDouble : FTReplayTestCycleUploader
+@property (nonatomic, strong) XCTestExpectation *cycleFinished;
 @property (nonatomic, strong) NSMutableArray<NSArray *> *sentGroups;
 @end
 
 @implementation FTReplaySegmentUploaderTestDouble
+- (void)scheduleNextCycle {
+    [self.cycleFinished fulfill];
+}
 - (FTUploadStatus *)sendPreparedRequest {
     FTSegmentJSON *segment = [[self valueForKey:@"requestBuilder"] valueForKey:@"segment"];
     [self.sentGroups addObject:@[segment.appId, segment.sessionID, segment.viewID, @(segment.start), @(segment.end), @(segment.recordsCount)]];
@@ -1898,6 +1903,29 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     dispatch_sync(self.files, ^{
         XCTAssertTrue([encoded writeToURL:[directory.url URLByAppendingPathComponent:name] atomically:YES]);
     });
+}
+
+- (void)testEmptySegmentGroupDoesNotBlockNextFileInSameUploadCycle {
+    long long now = [NSDate.date ft_nanosecondTimeStamp] / NSEC_PER_MSEC;
+    [self stagePayload:[self segment:@"S" timestamps:@[]] inDirectory:self.records.granted epochMillis:now - 120000];
+    NSString *emptyFile = self.records.granted.files.firstObject.name;
+    [self stagePayload:[self segment:@"S" timestamps:@[@1000]] inDirectory:self.records.granted epochMillis:now - 60000];
+
+    id<FTReader> reader = self.storage.reader;
+    NSArray<id<FTReadableFile>> *files = [reader readFiles:10];
+    XCTAssertEqual(files.count, 2u);
+    XCTAssertEqualObjects(files.firstObject.name, emptyFile);
+    FTReplaySegmentUploaderTestDouble *uploader = [[FTReplaySegmentUploaderTestDouble alloc]
+        initWithFeatureName:@"session-replay" fileReader:reader cacheWriter:self.storage.cacheWriter
+        requestBuilder:[FTSegmentRequest new] maxBatchesPerUpload:10 performance:self.performance context:@{}];
+    uploader.sentGroups = [NSMutableArray array];
+    uploader.cycleFinished = [self expectationWithDescription:@"First upload cycle finished"];
+    [uploader uploadFile:files parameters:@{}];
+    [self waitForExpectationsWithTimeout:2 handler:nil];
+
+    XCTAssertEqualObjects(uploader.sentGroups, (@[@[@"app", @"S", @"view-A", @1000, @1000, @1]]));
+    XCTAssertEqual(self.records.granted.files.count, 0u);
+    [uploader cancel];
 }
 
 - (void)testStartupRestoresPersistedAndDelayedFatalErrorsBeforeExpiringCache {

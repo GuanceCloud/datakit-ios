@@ -272,7 +272,7 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
     FTSegmentRequest *request = (FTSegmentRequest *)self.requestBuilder;
     NSArray<FTSegmentJSON *> *groups = [request mergedSegmentsFromEvents:events];
     if (!groups.count) {
-        return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
+        return [FTUploadStatus successStatus];
     }
     NSString *fileKey = self.uploadingFileKey;
     NSUInteger start = fileKey ? [[self.acceptedSegmentGroups objectForKey:fileKey] unsignedIntegerValue] : 0;
