@@ -32,6 +32,8 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface FTFilesOrchestrator : NSObject<FTFilesOrchestratorType>
+/// Managed Replay files can move between directories created in the same millisecond.
+@property (nonatomic, assign) BOOL usesUniqueFileNames;
 @property (nonatomic, strong) id<FTStoragePerformancePreset> performance;
 @property (nonatomic, assign) BOOL ignoreFilesAgeWhenReading;
 

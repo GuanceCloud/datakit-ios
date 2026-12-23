@@ -42,9 +42,21 @@
     [self write:data forceNewFile:NO];
 }
 
+- (BOOL)nativeBaselineMissing {
+    return self.featureScope.storage.nativeBaselineMissing;
+}
+
 - (void)write:(NSData *)data forceNewFile:(BOOL)force{
+    [self write:data forceNewFile:force baseline:^{ return data; }];
+}
+
+- (void)write:(NSData *)data forceNewFile:(BOOL)force baseline:(NSData *(^)(void))baseline {
     [self.featureScope eventWriteContext:^(__unused FTFeatureContext *context, id<FTWriter> writer) {
-        [writer write:data forceNewFile:force];
+        if ([writer respondsToSelector:@selector(writeNativeData:forceNewFile:baseline:)]) {
+            [writer writeNativeData:data forceNewFile:force baseline:baseline];
+        } else if (data.length) {
+            [writer write:data forceNewFile:force];
+        }
     }];
 }
 

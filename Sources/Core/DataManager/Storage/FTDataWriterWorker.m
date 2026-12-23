@@ -40,7 +40,7 @@
 @property (atomic, assign) NSTimeInterval lastErrorTimeInterval;
 @property (nonatomic, assign) BOOL isTimerRunning;
 @property (nonatomic, assign) long long processStartTime;
-@property (nonatomic, assign) long long lastProcessFatalErrorTime;
+@property (atomic, assign) long long lastProcessFatalErrorTime;
 @property (nonatomic, strong) dispatch_queue_t errorSampledConsumeQueue;
 
 - (BOOL)writeSource:(NSString *)source
@@ -255,7 +255,7 @@
     self.lastErrorTimeInterval = lastErrorTimeInterval;
 }
 - (long long)getLastProcessFatalErrorTime{
-    return _lastProcessFatalErrorTime;
+    return self.lastProcessFatalErrorTime;
 }
 - (long long)getErrorTimeLineFromFileCache{
     NSNumber *lastError = [[NSUserDefaults standardUserDefaults] objectForKey:@"ft_last_error_time"];
@@ -280,7 +280,7 @@
 }
 /// Check if the previous process has ANR crash data, update and delete error sampled from the previous process
 -(void)lastFatalErrorIfFound:(long long)errorDate{
-    _lastProcessFatalErrorTime = errorDate;
+    self.lastProcessFatalErrorTime = errorDate;
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.errorSampledConsumeQueue, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;

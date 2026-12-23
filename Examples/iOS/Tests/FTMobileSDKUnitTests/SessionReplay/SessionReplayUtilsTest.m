@@ -24,6 +24,7 @@
 #import "FTHTTPClient.h"
 #import "FTJSONUtil.h"
 #import "FTFeatureUpload.h"
+#import "FTReplayStorage.h"
 #import "FTPerformancePreset.h"
 #import "FTResourceCheckRequest.h"
 #import "FTResourceProcessor.h"
@@ -108,6 +109,7 @@ BOOL isNAN(id value) {
 @end
 
 @interface FTMockSRResource : NSObject<FTSRResource>
+@property (nonatomic, assign) NSUInteger dataRequests;
 @property (nonatomic, copy) NSString *mimeType;
 @property (nonatomic, copy) NSString *identifier;
 @property (nonatomic, strong) NSData *data;
@@ -118,6 +120,7 @@ BOOL isNAN(id value) {
     return self.identifier;
 }
 - (NSData *)calculateData{
+    self.dataRequests++;
     return self.data;
 }
 @end
@@ -137,9 +140,6 @@ BOOL isNAN(id value) {
 - (void)write:(NSArray<FTEnrichedResource *> *)resources{
     [self.writtenResources addObjectsFromArray:resources];
 }
-- (void)writeExternalResourcesToNormalDirectory:(NSArray<FTEnrichedResource *> *)resources{
-    [self write:resources];
-}
 @end
 
 static void *FTExternalImageProcessorQueueKey = &FTExternalImageProcessorQueueKey;
@@ -147,7 +147,7 @@ static void *FTExternalImageProcessorQueueKey = &FTExternalImageProcessorQueueKe
 @interface FTMockExternalImageResourceWriter : NSObject<FTResourcesWriting>
 @property (nonatomic, strong) NSMutableArray<FTEnrichedResource *> *writtenResources;
 @property (nonatomic, assign) BOOL allWritesOnProcessorQueue;
-@property (nonatomic, assign) NSUInteger normalDirectoryCallCount;
+@property (nonatomic, assign) NSUInteger admittedWriteCount;
 @end
 
 @implementation FTMockExternalImageResourceWriter
@@ -163,36 +163,15 @@ static void *FTExternalImageProcessorQueueKey = &FTExternalImageProcessorQueueKe
     self.allWritesOnProcessorQueue = self.allWritesOnProcessorQueue && dispatch_get_specific(FTExternalImageProcessorQueueKey) != NULL;
     [self.writtenResources addObjectsFromArray:resources];
 }
-- (void)writeExternalResourcesToNormalDirectory:(NSArray<FTEnrichedResource *> *)resources{
-    self.normalDirectoryCallCount += 1;
-    [self write:resources];
-}
-@end
-
-@interface FTMockDataStore : NSObject<FTDataStore>
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSData *> *values;
-@property (nonatomic, strong) NSMutableArray<NSString *> *setKeys;
-@end
-
-@implementation FTMockDataStore
-- (instancetype)init{
-    self = [super init];
-    if (self) {
-        _values = [NSMutableDictionary new];
-        _setKeys = [NSMutableArray new];
+- (void)writeAdmittedResource:(FTEnrichedResource *)resource
+                   admission:(BOOL (^)(void))admission
+                  completion:(void (^)(BOOL))completion {
+    BOOL admitted = admission();
+    if (admitted) {
+        self.admittedWriteCount += 1;
+        [self write:@[resource]];
     }
-    return self;
-}
-- (void)setValue:(NSData *)value forKey:(NSString *)key version:(FTDataStoreKeyVersion)version{
-    self.values[key] = value;
-    [self.setKeys addObject:key];
-}
-- (void)removeValueForKey:(NSString *)key{
-    [self.values removeObjectForKey:key];
-}
-- (void)valueForKey:(NSString *)key callback:(DataStoreValueResult)callback{
-    NSData *data = self.values[key];
-    callback(nil, data, data ? DataStoreDefaultKeyVersion : (FTDataStoreKeyVersion)-1);
+    completion(admitted);
 }
 @end
 
@@ -249,23 +228,23 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
 
 @interface FTMockExternalSegmentScope : FTFeatureScope
 @property (nonatomic, strong) id<FTWriter> writer;
-@property (nonatomic, copy, nullable) FTTrackingConsent (^samplingConsentProvider)(void);
+@property (nonatomic, copy, nullable) FTRecordingSampleState (^sampleStateProvider)(void);
 - (instancetype)initWithWriter:(id<FTWriter>)writer;
 @end
 
 @implementation FTMockExternalSegmentScope
 - (instancetype)initWithWriter:(id<FTWriter>)writer{
-    self = [super initWithStorage:nil trackingConsentProvider:nil];
+    self = [super initWithStorage:nil sampleStateProvider:nil];
     if (self) {
         _writer = writer;
     }
     return self;
 }
-- (FTTrackingConsent)trackingConsent{
-    return self.samplingConsentProvider ? self.samplingConsentProvider() : FTTrackingConsentGranted;
+- (FTRecordingSampleState)sampleState{
+    return self.sampleStateProvider ? self.sampleStateProvider() : FTRecordingSampleStateNormal;
 }
 - (void)eventWriteContext:(FTFeatureWriteContext)block{
-    block([[FTFeatureContext alloc]initWithTrackingConsent:self.trackingConsent], self.writer);
+    block([[FTFeatureContext alloc]initWithSampleState:self.sampleState collectionAllowed:YES], self.writer);
 }
 @end
 
@@ -276,6 +255,19 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
 @property (nonatomic, assign) NSInteger checkStatusCode;
 @property (nonatomic, strong, nullable) NSData *checkResponseData;
 @property (nonatomic, assign) NSInteger writeStatusCode;
+@end
+
+@interface FTTestResourceAvailabilityStore : FTResourceAvailabilityStore
+@property (nonatomic, strong) NSURL *testCheckURL;
+@property (atomic, assign) NSTimeInterval testTime;
+@end
+
+@implementation FTTestResourceAvailabilityStore
+- (NSURL *)currentCheckURL { return self.testCheckURL; }
+- (NSTimeInterval)currentTime {
+    NSTimeInterval time = self.testTime;
+    return time ?: NSDate.date.timeIntervalSince1970;
+}
 @end
 
 @implementation FTMockHTTPClient
@@ -381,7 +373,7 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     FTMockExternalSegmentWriter *writer = [FTMockExternalSegmentWriter new];
     FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
     FTMockExternalSegmentScope *scope = [[FTMockExternalSegmentScope alloc] initWithWriter:writer];
-    scope.samplingConsentProvider = ^FTTrackingConsent { return coordinator.trackingConsent; };
+    scope.sampleStateProvider = ^FTRecordingSampleState { return coordinator.sampleState; };
     [feature setValue:scope forKey:@"recordScope"];
     dispatch_queue_t queue = [feature valueForKey:@"processorsQueue"];
     NSString *segment = @"segment";
@@ -411,7 +403,7 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     FTSessionReplayFeature *feature = [[FTSessionReplayFeature alloc] initWithConfig:[FTSessionReplayConfig new]];
     FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
     FTMockExternalSegmentScope *scope = [[FTMockExternalSegmentScope alloc] initWithWriter:[FTMockExternalSegmentWriter new]];
-    scope.samplingConsentProvider = ^FTTrackingConsent { return coordinator.trackingConsent; };
+    scope.sampleStateProvider = ^FTRecordingSampleState { return coordinator.sampleState; };
     [feature setValue:scope forKey:@"recordScope"];
     NSMutableDictionary *globalContext = [@{@"team": @"ios"} mutableCopy];
     NSMutableDictionary *rumContext = [@{
@@ -445,7 +437,7 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     [feature setValue:writer forKey:@"externalResourceWriter"];
     FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
     FTMockExternalSegmentScope *scope = [[FTMockExternalSegmentScope alloc] initWithWriter:[FTMockExternalSegmentWriter new]];
-    scope.samplingConsentProvider = ^FTTrackingConsent { return coordinator.trackingConsent; };
+    scope.sampleStateProvider = ^FTRecordingSampleState { return coordinator.sampleState; };
     [feature setValue:scope forKey:@"resourceScope"];
     dispatch_queue_t queue = [feature valueForKey:@"processorsQueue"];
     NSData *pngData = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
@@ -461,19 +453,19 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
 
     XCTAssertEqualObjects(identifier, @"900150983cd24fb0d6963f7d28e17f72");
     XCTAssertEqual(writer.writtenResources.count, 1);
-    XCTAssertEqual(writer.normalDirectoryCallCount, 1);
+    XCTAssertEqual(writer.admittedWriteCount, 1);
     XCTAssertEqualObjects(writer.writtenResources.firstObject.appId, @"app-1");
     XCTAssertEqualObjects(writer.writtenResources.firstObject.bindInfo, (@{@"team": @"ios"}));
 
     [coordinator setSampleState:FTRecordingSampleStateError];
     XCTAssertEqualObjects([feature saveExternalImageResourceData:pngData mimeType:@"image/png"], identifier);
     dispatch_sync(queue, ^{});
-    XCTAssertEqual(writer.normalDirectoryCallCount, 2);
+    XCTAssertEqual(writer.admittedWriteCount, 2);
 
     [coordinator setSampleState:FTRecordingSampleStateNone];
     XCTAssertNil([feature saveExternalImageResourceData:pngData mimeType:@"image/png"]);
     dispatch_sync(queue, ^{});
-    XCTAssertEqual(writer.normalDirectoryCallCount, 2);
+    XCTAssertEqual(writer.admittedWriteCount, 2);
 }
 
 - (void)testExternalSegmentsForceNewFileWhenViewChangesInSubmissionOrder {
@@ -531,7 +523,7 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
 
     XCTAssertEqual(writer.writtenResources.count, 1);
     XCTAssertTrue(writer.allWritesOnProcessorQueue);
-    XCTAssertEqual(writer.normalDirectoryCallCount, 1);
+    XCTAssertEqual(writer.admittedWriteCount, 1);
     FTEnrichedResource *resource = writer.writtenResources.firstObject;
     XCTAssertEqualObjects(resource.identifier, identifier);
     XCTAssertEqualObjects(resource.data, expectedData);
@@ -570,13 +562,19 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
 }
 
 - (FTImageFeatureUpload *)createImageUploadWithHTTPClient:(FTMockHTTPClient *)httpClient{
+    return [self createImageUploadWithHTTPClient:httpClient availabilityStore:nil];
+}
+
+- (FTImageFeatureUpload *)createImageUploadWithHTTPClient:(FTMockHTTPClient *)httpClient
+                                        availabilityStore:(FTResourceAvailabilityStore *)store {
     FTImageFeatureUpload *upload = [[FTImageFeatureUpload alloc] initWithFeatureName:@"session-replay-resources"
                                                                           fileReader:nil
                                                                          cacheWriter:nil
                                                                       requestBuilder:[[FTResourceRequest alloc] init]
                                                                  maxBatchesPerUpload:10
                                                                          performance:[[FTPerformancePreset alloc] init]
-                                                                             context:@{}];
+                                                                             context:@{}
+                                                           resourceAvailabilityStore:store];
     [upload setValue:httpClient forKey:@"httpClient"];
     [upload cancelSynchronously];
     return upload;
@@ -898,9 +896,16 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     FTEnrichedResource *withoutBindInfo = [[FTEnrichedResource alloc] init];
     withoutBindInfo.identifier = @"resource-id";
 
-    XCTAssertEqualObjects(first.deduplicationIdentifier, sameContext.deduplicationIdentifier);
-    XCTAssertNotEqualObjects(first.deduplicationIdentifier, differentContext.deduplicationIdentifier);
-    XCTAssertEqualObjects(withoutBindInfo.deduplicationIdentifier, withoutBindInfo.identifier);
+    for (FTEnrichedResource *resource in @[first, sameContext, differentContext, withoutBindInfo]) {
+        resource.appId = @"app";
+    }
+    XCTAssertNotNil(first.availabilityIdentifier);
+    XCTAssertEqualObjects(first.availabilityIdentifier, sameContext.availabilityIdentifier);
+    XCTAssertNotEqualObjects(first.availabilityIdentifier, differentContext.availabilityIdentifier);
+    NSString *untagged = withoutBindInfo.availabilityIdentifier;
+    XCTAssertNotNil(untagged);
+    withoutBindInfo.bindInfo = @{};
+    XCTAssertEqualObjects(withoutBindInfo.availabilityIdentifier, untagged);
 }
 
 - (void)testResourceProcessorWritesSameIdentifierForDifferentBindInfo{
@@ -925,12 +930,14 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     dispatch_sync(queue, ^{
     });
 
-    XCTAssertEqual(writer.writtenResources.count, 2);
+    // A processor without a writer hit must allow retries of the same resource.
+    XCTAssertEqual(writer.writtenResources.count, 3);
+    XCTAssertEqualObjects(writer.writtenResources[2].bindInfo, firstContext.bindInfo);
     XCTAssertEqualObjects(writer.writtenResources[0].bindInfo, firstContext.bindInfo);
     XCTAssertEqualObjects(writer.writtenResources[1].bindInfo, secondContext.bindInfo);
 }
 
-- (void)testResourcesWriterPersistsSameIdentifierForDifferentBindInfo{
+- (void)testResourcesWriterSeparatesAppsAndTagsBeforeEncoding{
     dispatch_queue_t queue = dispatch_queue_create("com.ft.sr.resources-writer.deduplication.test", DISPATCH_QUEUE_SERIAL);
     NSString *basePath = [NSString stringWithFormat:@"ft-session-replay-resource-writer-test/%@", NSUUID.UUID.UUIDString];
     FTDirectory *grantedDirectory = [[FTDirectory alloc] initWithSubdirectoryPath:basePath];
@@ -941,11 +948,10 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
                                                                         queue:queue
                                                                   directories:directories
                                                                   performance:[[FTPerformancePreset alloc] init]];
-    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage trackingConsentProvider:^FTTrackingConsent{
-        return FTTrackingConsentGranted;
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage sampleStateProvider:^FTRecordingSampleState{
+        return FTRecordingSampleStateNormal;
     }];
-    FTMockDataStore *dataStore = [[FTMockDataStore alloc] init];
-    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope dataStore:dataStore];
+    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope];
     FTEnrichedResource *first = [[FTEnrichedResource alloc] init];
     first.identifier = @"resource-id";
     first.appId = @"app-id";
@@ -964,38 +970,33 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     dispatch_sync(queue, ^{
     });
 
-    NSSet *knownIdentifiers = [writer valueForKey:@"knownIdentifiers"];
-    XCTAssertEqual(knownIdentifiers.count, 2);
-    XCTAssertTrue([knownIdentifiers containsObject:first.deduplicationIdentifier]);
-    XCTAssertTrue([knownIdentifiers containsObject:second.deduplicationIdentifier]);
-    XCTAssertTrue([dataStore.setKeys containsObject:@"ft-known-resources"]);
-
-    FTResourcesWriter *reloadedWriter = [[FTResourcesWriter alloc] initWithFeatureScope:scope dataStore:dataStore];
-    NSSet *reloadedKnownIdentifiers = [reloadedWriter valueForKey:@"knownIdentifiers"];
-    XCTAssertEqual(reloadedKnownIdentifiers.count, 2);
-    XCTAssertTrue([reloadedKnownIdentifiers containsObject:first.deduplicationIdentifier]);
-    XCTAssertTrue([reloadedKnownIdentifiers containsObject:second.deduplicationIdentifier]);
-
-    [reloadedWriter write:@[first, second]];
-    dispatch_sync(queue, ^{
-    });
-    XCTAssertEqual([[reloadedWriter valueForKey:@"knownIdentifiers"] count], 2);
-
-    FTEnrichedResource *third = [[FTEnrichedResource alloc] init];
-    third.identifier = @"resource-id";
-    third.appId = @"app-id";
-    third.data = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
-    third.mimeType = @"image/png";
-    third.bindInfo = @{@"wgtid": @"widget-3"};
-    [reloadedWriter write:@[third]];
-    dispatch_sync(queue, ^{
-    });
-    NSSet *updatedKnownIdentifiers = [reloadedWriter valueForKey:@"knownIdentifiers"];
-    XCTAssertEqual(updatedKnownIdentifiers.count, 3);
-    XCTAssertTrue([updatedKnownIdentifiers containsObject:third.deduplicationIdentifier]);
+    XCTAssertTrue([writer canSkipEncodingResource:first]);
+    XCTAssertTrue([writer canSkipEncodingResource:second]);
+    first.appId = @"other-app";
+    XCTAssertFalse([writer canSkipEncodingResource:first]);
+    dispatch_queue_t processing = dispatch_queue_create("ft.test.encoding", DISPATCH_QUEUE_SERIAL);
+    FTResourceProcessor *processor = [[FTResourceProcessor alloc] initWithQueue:processing resourceWriter:writer];
+    FTMockSRResource *image = [FTMockSRResource new];
+    image.identifier = first.identifier;
+    image.mimeType = first.mimeType;
+    image.data = first.data;
+    FTSRContext *context = [FTSRContext new];
+    context.applicationID = second.appId;
+    context.bindInfo = first.bindInfo;
+    [processor process:@[image] context:context];
+    dispatch_sync(processing, ^{});
+    XCTAssertEqual(image.dataRequests, 0u);
+    context.applicationID = first.appId;
+    [processor process:@[image, image] context:context];
+    dispatch_sync(processing, ^{});
+    dispatch_sync(queue, ^{});
+    XCTAssertEqual(image.dataRequests, 1u);
+    XCTAssertTrue([writer canSkipEncodingResource:first]);
+    XCTAssertEqual([[storage valueForKey:@"scheduledIdentifiers"] count], 3u);
+    [NSFileManager.defaultManager removeItemAtURL:grantedDirectory.url error:nil];
 }
 
-- (void)testResourcesWriterDoesNotPersistKnownIdentifierWhenNotGranted{
+- (void)testResourcesWriterDoesNotPersistKnownIdentifierWhenUnsampled{
     dispatch_queue_t queue = dispatch_queue_create("com.ft.sr.resources-writer.not-granted.test", DISPATCH_QUEUE_SERIAL);
     NSString *basePath = [NSString stringWithFormat:@"ft-session-replay-resource-writer-test/%@", NSUUID.UUID.UUIDString];
     FTDirectory *grantedDirectory = [[FTDirectory alloc] initWithSubdirectoryPath:basePath];
@@ -1006,12 +1007,11 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
                                                                         queue:queue
                                                                   directories:directories
                                                                   performance:[[FTPerformancePreset alloc] init]];
-    __block FTTrackingConsent trackingConsent = FTTrackingConsentNotGranted;
-    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage trackingConsentProvider:^FTTrackingConsent{
-        return trackingConsent;
+    __block FTRecordingSampleState sampleState = FTRecordingSampleStateNone;
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage sampleStateProvider:^FTRecordingSampleState{
+        return sampleState;
     }];
-    FTMockDataStore *dataStore = [[FTMockDataStore alloc] init];
-    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope dataStore:dataStore];
+    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope];
     FTEnrichedResource *resource = [[FTEnrichedResource alloc] init];
     resource.identifier = @"resource-id";
     resource.appId = @"app-id";
@@ -1022,62 +1022,8 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     dispatch_sync(queue, ^{
     });
 
-    NSSet *knownIdentifiers = [writer valueForKey:@"knownIdentifiers"];
-    XCTAssertFalse([knownIdentifiers containsObject:resource.identifier]);
-    XCTAssertFalse([dataStore.setKeys containsObject:@"ft-known-resources"]);
+    XCTAssertEqual([[storage valueForKey:@"scheduledIdentifiers"] count], 0u);
     XCTAssertEqual(grantedDirectory.files.count, 0);
-}
-
-- (void)testExternalErrorSampledImageUsesNormalDirectoryWithoutGrantingUnsampledWrites{
-    dispatch_queue_t queue = dispatch_queue_create("com.ft.sr.external-resource-consent.test", DISPATCH_QUEUE_SERIAL);
-    NSString *basePath = [NSString stringWithFormat:@"ft-session-replay-external-resource-test/%@", NSUUID.UUID.UUIDString];
-    FTDirectory *normalDirectory = [[FTDirectory alloc] initWithSubdirectoryPath:[basePath stringByAppendingPathComponent:@"normal"]];
-    FTDirectory *errorDirectory = [[FTDirectory alloc] initWithSubdirectoryPath:[basePath stringByAppendingPathComponent:@"error"]];
-    FTFeatureDirectories *directories = [[FTFeatureDirectories alloc] initWithGranted:normalDirectory
-                                                                             pending:nil
-                                                                        errorSampled:errorDirectory];
-    FTFeatureStorage *storage = [[FTFeatureStorage alloc] initWithFeatureName:@"session-replay-resources"
-                                                                        queue:queue
-                                                                  directories:directories
-                                                                  performance:[[FTPerformancePreset alloc] init]];
-    __block FTTrackingConsent consent = FTTrackingConsentErrorSampled;
-    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage trackingConsentProvider:^FTTrackingConsent{
-        return consent;
-    }];
-    FTMockDataStore *dataStore = [FTMockDataStore new];
-    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope dataStore:dataStore];
-    FTEnrichedResource *sampled = [FTEnrichedResource new];
-    sampled.identifier = @"sampled-image";
-    sampled.appId = @"app-id";
-    sampled.data = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
-    sampled.mimeType = @"image/png";
-    sampled.bindInfo = @{@"view": @"one"};
-
-    [writer writeExternalResourcesToNormalDirectory:@[sampled]];
-    [writer writeExternalResourcesToNormalDirectory:@[sampled]];
-    dispatch_sync(queue, ^{});
-    XCTAssertEqual(normalDirectory.files.count, 1);
-    XCTAssertEqual(errorDirectory.files.count, 0);
-    XCTAssertTrue([[writer valueForKey:@"knownIdentifiers"] containsObject:sampled.deduplicationIdentifier]);
-
-    FTEnrichedResource *blocked = [FTEnrichedResource new];
-    blocked.identifier = @"blocked-image";
-    blocked.appId = @"app-id";
-    blocked.data = [@"def" dataUsingEncoding:NSUTF8StringEncoding];
-    blocked.mimeType = @"image/png";
-    consent = FTTrackingConsentNotGranted;
-    [writer writeExternalResourcesToNormalDirectory:@[blocked]];
-    dispatch_sync(queue, ^{});
-    XCTAssertEqual(normalDirectory.files.count, 1);
-    XCTAssertEqual(errorDirectory.files.count, 0);
-    XCTAssertFalse([[writer valueForKey:@"knownIdentifiers"] containsObject:blocked.deduplicationIdentifier]);
-
-    consent = FTTrackingConsentPending;
-    [writer writeExternalResourcesToNormalDirectory:@[blocked]];
-    dispatch_sync(queue, ^{});
-    XCTAssertEqual(normalDirectory.files.count, 1);
-    XCTAssertEqual(errorDirectory.files.count, 0);
-    XCTAssertFalse([[writer valueForKey:@"knownIdentifiers"] containsObject:blocked.deduplicationIdentifier]);
 }
 
 - (void)testUploadConditionsIncludesUploadURLNotConfigured{
@@ -1208,6 +1154,19 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     XCTAssertNil(body[@"tags"]);
 }
 
+- (void)testImageFeatureUploadSeparatesBooleanAndNumericTags {
+    FTMockHTTPClient *client = [FTMockHTTPClient new];
+    client.contentMap = @{@"x": @YES};
+    FTImageFeatureUpload *upload = [self createImageUploadWithHTTPClient:client];
+    FTUploadStatus *status = [upload flushWithEvent:@[
+        [self resourceDataWithIdentifier:@"x" bindInfo:@{@"flag": @YES}],
+        [self resourceDataWithIdentifier:@"x" bindInfo:@{@"flag": @1}]
+    ] parameters:@{}];
+    [upload cancelSynchronously];
+    XCTAssertTrue(status.success);
+    XCTAssertEqual(client.checkBodies.count, 2u);
+}
+
 - (void)testImageFeatureUploadGroupsByLinkedTagsBeforeCheckAndWrite{
     FTMockHTTPClient *httpClient = [[FTMockHTTPClient alloc] init];
     httpClient.contentMap = @{
@@ -1308,6 +1267,238 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     XCTAssertEqualObjects(status.responseCode, @200);
     XCTAssertEqual(httpClient.checkBodies.count, 1);
     XCTAssertEqual(httpClient.writeBodies.count, 0);
+}
+
+- (void)testImageFeatureUploadRetriesIncompleteResourceCheckResponse {
+    FTMockHTTPClient *httpClient = [FTMockHTTPClient new];
+    httpClient.checkResponseData = [@"{\"content\":{\"resource-a\":true}}" dataUsingEncoding:NSUTF8StringEncoding];
+    FTTestResourceAvailabilityStore *store = [FTTestResourceAvailabilityStore new];
+    store.testCheckURL = [NSURL URLWithString:@"https://example.com"];
+    FTImageFeatureUpload *upload = [self createImageUploadWithHTTPClient:httpClient availabilityStore:store];
+    NSArray *event = @[
+        [self resourceDataWithIdentifier:@"resource-a" bindInfo:@{}],
+        [self resourceDataWithIdentifier:@"resource-b" bindInfo:@{}]
+    ];
+
+    FTUploadStatus *status = [upload flushWithEvent:event parameters:@{}];
+
+    XCTAssertFalse(status.success);
+    XCTAssertTrue(status.needsRetry);
+    XCTAssertEqualObjects(status.responseCode, @200);
+    XCTAssertEqual(httpClient.checkBodies.count, 1u);
+    XCTAssertEqual(httpClient.writeBodies.count, 0u);
+    NSString *first = [[[FTEnrichedResource alloc] initWithData:event.firstObject] availabilityIdentifier];
+    NSString *second = [[[FTEnrichedResource alloc] initWithData:event.lastObject] availabilityIdentifier];
+    XCTAssertFalse([store containsResource:first]);
+    XCTAssertFalse([store containsResource:second]);
+
+    httpClient.checkResponseData = nil;
+    httpClient.contentMap = @{@"resource-a": @YES, @"resource-b": @NO};
+    XCTAssertTrue([upload flushWithEvent:event parameters:@{}].success);
+    XCTAssertEqual(httpClient.checkBodies.count, 2u);
+    XCTAssertEqual(httpClient.writeBodies.count, 1u);
+    XCTAssertFalse([httpClient.writeBodies.firstObject containsString:@"resource-a"]);
+    XCTAssertTrue([httpClient.writeBodies.firstObject containsString:@"resource-b"]);
+    XCTAssertTrue([store containsResource:first]);
+    XCTAssertFalse([store containsResource:second]);
+    [upload cancelSynchronously];
+}
+
+- (void)testImageFeatureUploadSharesOnlyExplicitResourceAvailability {
+    FTTestResourceAvailabilityStore *store = [FTTestResourceAvailabilityStore new];
+    NSURL *checkURL = [NSURL URLWithString:@"https://example.com"];
+    store.testCheckURL = checkURL;
+    FTMockHTTPClient *httpClient = [FTMockHTTPClient new];
+    FTImageFeatureUpload *upload = [self createImageUploadWithHTTPClient:httpClient availabilityStore:store];
+    NSData *encoded = [self resourceDataWithIdentifier:@"resource-a" bindInfo:@{@"user_id": NSNull.null}];
+    FTEnrichedResource *resource = [[FTEnrichedResource alloc] initWithData:encoded];
+    NSString *identifier = resource.availabilityIdentifier;
+    XCTAssertNotNil(identifier);
+    if (!identifier) return;
+    httpClient.checkResponseData = [@"{\"content\":{\"resource-a\":true,\"unsolicited\":true}}" dataUsingEncoding:NSUTF8StringEncoding];
+
+    XCTAssertTrue([upload flushWithEvent:@[encoded] parameters:@{}].success);
+    XCTAssertTrue([store containsResource:identifier]);
+    XCTAssertEqual(httpClient.writeBodies.count, 0u);
+
+    resource.identifier = @"unsolicited";
+    XCTAssertFalse([store containsResource:resource.availabilityIdentifier]);
+    resource.identifier = @"resource-a";
+    resource.appId = @"another-app";
+    XCTAssertFalse([store containsResource:resource.availabilityIdentifier]);
+    resource.appId = @"app-id";
+    resource.bindInfo = @{@"user_id": NSNull.null.description};
+    XCTAssertFalse([store containsResource:resource.availabilityIdentifier]);
+
+    store.testCheckURL = [NSURL URLWithString:@"https://example.com?token=another-token"];
+    XCTAssertFalse([store containsResource:identifier]);
+    [store recordCheckResults:@{identifier: @NO} checkURL:store.testCheckURL];
+    store.testCheckURL = checkURL;
+    XCTAssertTrue([store containsResource:identifier]);
+
+    httpClient.checkResponseData = [@"{\"content\":{\"resource-a\":\"false\"}}" dataUsingEncoding:NSUTF8StringEncoding];
+    XCTAssertTrue([upload flushWithEvent:@[encoded] parameters:@{}].needsRetry);
+    XCTAssertTrue([store containsResource:identifier]);
+    XCTAssertEqual(httpClient.writeBodies.count, 0u);
+
+    httpClient.checkResponseData = nil;
+    httpClient.contentMap = @{@"resource-a": @NO};
+    XCTAssertTrue([upload flushWithEvent:@[encoded] parameters:@{}].success);
+    XCTAssertFalse([store containsResource:identifier]);
+    XCTAssertEqual(httpClient.writeBodies.count, 1u);
+
+    httpClient.contentMap = @{@"resource-a": @YES};
+    XCTAssertTrue([upload flushWithEvent:@[encoded] parameters:@{}].success);
+    XCTAssertTrue([store containsResource:identifier]);
+    XCTAssertEqual(httpClient.writeBodies.count, 1u);
+}
+
+- (void)testResourceAvailabilityKeepsMoreThan2048Confirmations {
+    FTTestResourceAvailabilityStore *store = [FTTestResourceAvailabilityStore new];
+    NSURL *checkURL = [NSURL URLWithString:@"https://example.com"];
+    store.testCheckURL = checkURL;
+    [store recordCheckResults:@{@"first": @YES} checkURL:checkURL];
+    [store recordCheckResults:@{@"second": @YES} checkURL:checkURL];
+    NSMutableDictionary<NSString *, NSNumber *> *remaining = [NSMutableDictionary new];
+    for (NSUInteger index = 2; index < 2048; index++) {
+        remaining[[NSString stringWithFormat:@"resource-%lu", (unsigned long)index]] = @YES;
+    }
+    [store recordCheckResults:remaining checkURL:checkURL];
+
+    [store recordCheckResults:@{@"first": @YES} checkURL:checkURL];
+    XCTAssertTrue([store containsResource:@"second"]);
+    [store recordCheckResults:@{@"new": @YES} checkURL:checkURL];
+
+    XCTAssertTrue([store containsResource:@"second"]);
+    XCTAssertTrue([store containsResource:@"first"]);
+    XCTAssertTrue([store containsResource:@"new"]);
+    NSUInteger remainingCount = 0;
+    for (NSString *identifier in remaining) {
+        if ([store containsResource:identifier]) remainingCount++;
+    }
+    XCTAssertEqual(remainingCount, 2046u);
+
+    [store recordCheckResults:@{@"new": @NO, @"replacement": @YES} checkURL:checkURL];
+    XCTAssertFalse([store containsResource:@"new"]);
+    XCTAssertTrue([store containsResource:@"replacement"]);
+    remainingCount = 0;
+    for (NSString *identifier in remaining) {
+        if ([store containsResource:identifier]) remainingCount++;
+    }
+    XCTAssertEqual(remainingCount, 2046u);
+}
+
+- (NSURL *)temporaryResourceAvailabilitySnapshotURL {
+    FTDirectory *directory = [[FTDirectory alloc] initWithSubdirectoryPath:NSUUID.UUID.UUIDString];
+    [self addTeardownBlock:^{ [NSFileManager.defaultManager removeItemAtURL:directory.url error:nil]; }];
+    return [directory.url URLByAppendingPathComponent:@"ft-resource-availability.json"];
+}
+
+- (FTTestResourceAvailabilityStore *)openResourceAvailabilityAtURL:(NSURL *)url
+                                                             queue:(dispatch_queue_t)queue
+                                                              time:(NSTimeInterval)time {
+    dispatch_suspend(queue);
+    FTTestResourceAvailabilityStore *store;
+    @try {
+        store = [[FTTestResourceAvailabilityStore alloc] initWithSnapshotURL:url queue:queue];
+        store.testCheckURL = [NSURL URLWithString:@"https://replay-availability.invalid/v1/check"];
+        store.testTime = time;
+    } @finally {
+        dispatch_resume(queue);
+    }
+    dispatch_sync(queue, ^{});
+    return store;
+}
+
+- (void)testResourceAvailabilityRestoresSnapshotAndAppliesChecksReceivedDuringLoad {
+    NSURL *url = [self temporaryResourceAvailabilitySnapshotURL];
+    dispatch_queue_t queue = dispatch_queue_create("test.replay.availability", DISPATCH_QUEUE_SERIAL);
+    NSTimeInterval start = 1700000000;
+    FTTestResourceAvailabilityStore *first = [self openResourceAvailabilityAtURL:url queue:queue time:start];
+    [first recordCheckResults:@{@"keep": @YES, @"remove": @YES} checkURL:first.testCheckURL];
+    dispatch_sync(queue, ^{});
+
+    FTTestResourceAvailabilityStore *reopened;
+    dispatch_suspend(queue);
+    @try {
+        reopened = [[FTTestResourceAvailabilityStore alloc] initWithSnapshotURL:url queue:queue];
+        reopened.testCheckURL = first.testCheckURL;
+        reopened.testTime = start + 1;
+        [reopened recordCheckResults:@{@"remove": @NO, @"new": @YES} checkURL:reopened.testCheckURL];
+    } @finally {
+        dispatch_resume(queue);
+    }
+    dispatch_sync(queue, ^{});
+    dispatch_sync(queue, ^{});
+    XCTAssertTrue([reopened containsResource:@"keep"]);
+    XCTAssertFalse([reopened containsResource:@"remove"]);
+    XCTAssertTrue([reopened containsResource:@"new"]);
+
+    FTTestResourceAvailabilityStore *restored = [self openResourceAvailabilityAtURL:url queue:queue time:start + 2];
+    XCTAssertTrue([restored containsResource:@"keep"]);
+    XCTAssertFalse([restored containsResource:@"remove"]);
+    XCTAssertTrue([restored containsResource:@"new"]);
+    restored.testCheckURL = [NSURL URLWithString:@"https://another-destination.invalid/v1/check"];
+    XCTAssertFalse([restored containsResource:@"keep"]);
+}
+
+- (void)testResourceAvailabilitySnapshotExpiresThirtyDaysAfterCreation {
+    NSURL *url = [self temporaryResourceAvailabilitySnapshotURL];
+    dispatch_queue_t queue = dispatch_queue_create("test.replay.availability", DISPATCH_QUEUE_SERIAL);
+    NSTimeInterval start = 1700000000;
+    NSTimeInterval expiresAt = start + 30 * 24 * 60 * 60;
+    FTTestResourceAvailabilityStore *store = [self openResourceAvailabilityAtURL:url queue:queue time:start];
+    [store recordCheckResults:@{@"early": @YES} checkURL:store.testCheckURL];
+    store.testTime = start + 29 * 24 * 60 * 60;
+    [store recordCheckResults:@{@"late": @YES} checkURL:store.testCheckURL];
+    dispatch_sync(queue, ^{});
+
+    FTTestResourceAvailabilityStore *beforeExpiry = [self openResourceAvailabilityAtURL:url queue:queue time:expiresAt - 1];
+    XCTAssertTrue([beforeExpiry containsResource:@"early"]);
+    XCTAssertTrue([beforeExpiry containsResource:@"late"]);
+    beforeExpiry.testTime = expiresAt;
+    XCTAssertFalse([beforeExpiry containsResource:@"early"]);
+    XCTAssertFalse([beforeExpiry containsResource:@"late"]);
+
+    FTTestResourceAvailabilityStore *afterExpiry = [self openResourceAvailabilityAtURL:url queue:queue time:expiresAt + 1];
+    XCTAssertFalse([afterExpiry containsResource:@"early"]);
+    XCTAssertFalse([afterExpiry containsResource:@"late"]);
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:url.path]);
+    [afterExpiry recordCheckResults:@{@"fresh": @YES} checkURL:afterExpiry.testCheckURL];
+    dispatch_sync(queue, ^{});
+    FTTestResourceAvailabilityStore *fresh = [self openResourceAvailabilityAtURL:url queue:queue time:expiresAt + 1];
+    XCTAssertTrue([fresh containsResource:@"fresh"]);
+}
+
+- (void)testResourceAvailabilityPreservesLastSnapshotAboveTenMiB {
+    NSURL *url = [self temporaryResourceAvailabilitySnapshotURL];
+    dispatch_queue_t queue = dispatch_queue_create("test.replay.availability", DISPATCH_QUEUE_SERIAL);
+    NSTimeInterval start = 1700000000;
+    FTTestResourceAvailabilityStore *store = [self openResourceAvailabilityAtURL:url queue:queue time:start];
+    [store recordCheckResults:@{@"base": @YES} checkURL:store.testCheckURL];
+    dispatch_sync(queue, ^{});
+    NSData *base = [NSData dataWithContentsOfURL:url];
+    XCTAssertGreaterThan(base.length, 0u);
+    if (!base.length) return;
+
+    // Replace a single ASCII key with another one that consumes the remaining byte budget.
+    NSUInteger sizeLimit = 10 * 1024 * 1024;
+    NSString *fitting = [@"fit-" stringByPaddingToLength:sizeLimit - base.length + @"base".length
+                                                      withString:@"x" startingAtIndex:0];
+    [store recordCheckResults:@{@"base": @NO, fitting: @YES} checkURL:store.testCheckURL];
+    dispatch_sync(queue, ^{});
+    NSData *lastSnapshot = [NSData dataWithContentsOfURL:url];
+    XCTAssertEqual(lastSnapshot.length, sizeLimit);
+
+    NSString *over = [fitting stringByAppendingString:@"x"];
+    [store recordCheckResults:@{fitting: @NO, over: @YES} checkURL:store.testCheckURL];
+    dispatch_sync(queue, ^{});
+    XCTAssertTrue([store containsResource:over]);
+    XCTAssertEqualObjects([NSData dataWithContentsOfURL:url], lastSnapshot);
+
+    FTTestResourceAvailabilityStore *restored = [self openResourceAvailabilityAtURL:url queue:queue time:start + 1];
+    XCTAssertTrue([restored containsResource:fitting]);
+    XCTAssertFalse([restored containsResource:over]);
 }
 
 - (void)testImageFeatureUploadMergesSameBindInfoIntoSingleBatch{

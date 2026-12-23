@@ -22,7 +22,6 @@
 #import <ImageIO/ImageIO.h>
 #import <WebKit/WebKit.h>
 #import "FTCoreDirectory.h"
-#import "FTModuleManager.h"
 #import "FTDirectory.h"
 #import "FTFeatureUpload.h"
 #import "FTFileWriter.h"
@@ -164,15 +163,15 @@
     FTRumSessionReplay *replay = [FTRumSessionReplay new];
     [replay setValue:[[FTCoreDirectory alloc] initWithDirectory:directory] forKey:@"coreDirectory"];
     [self addTeardownBlock:^{
-        [(id<FTSessionReplayLifecycle>)replay shutDown];
-        dispatch_queue_t filesQueue = [replay valueForKey:@"readWriteQueue"];
+        [replay shutDown];
+        dispatch_queue_t filesQueue = [replay valueForKeyPath:@"replayStorage.filesQueue"];
         if (filesQueue) dispatch_sync(filesQueue, ^{});
         [NSFileManager.defaultManager removeItemAtURL:directory.url error:NULL];
     }];
     return replay;
 }
 
-- (void)testMacOSBackgroundReplayStartupReturnsWhileMainThreadIsBusy {
+- (void)testMacOSBackgroundReplayStartupCanProceedWhileMainThreadIsReadyToClear {
     XCTAssertTrue(NSThread.isMainThread);
     FTRumSessionReplay *replay = [self makeIsolatedReplay];
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
@@ -185,10 +184,11 @@
         [startupReturned fulfill];
     });
 
-    // Keep the main queue busy during startup. A timeout lets the old
+    // Hold the main queue at the clear entry point. A timeout lets the old
     // synchronous installer run later, so a regression fails without hanging the suite.
     long startupWait = dispatch_semaphore_wait(initialized, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     XCTAssertEqual(startupWait, 0L, @"Background startup must be able to release the lifecycle lock while main is busy.");
+    if (startupWait == 0) [replay clearAllSessionReplayData];
     [self waitForExpectations:@[startupReturned] timeout:5];
 
     XCTestExpectation *mainQueueDrained = [self expectationWithDescription:@"Main queue reached event monitor check"];
@@ -218,7 +218,7 @@
     // The check above runs ahead of shutdown's asynchronous main-thread cleanup.
     dispatch_semaphore_t closed = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [(id<FTSessionReplayLifecycle>)replay shutDown];
+        [replay shutDown];
         dispatch_semaphore_signal(closed);
     });
     long shutdownWait = dispatch_semaphore_wait(closed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));

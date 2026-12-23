@@ -21,28 +21,31 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef FTTrackingConsent (^FTTrackingConsentProvider)(void);
+typedef FTRecordingSampleState (^FTRecordingSampleStateProvider)(void);
 
 @interface FTFeatureContext : NSObject
-@property (nonatomic, assign, readonly) FTTrackingConsent trackingConsent;
+@property (nonatomic, assign, readonly) FTRecordingSampleState sampleState;
+@property (nonatomic, readonly) BOOL canWrite;
 
-- (instancetype)initWithTrackingConsent:(FTTrackingConsent)trackingConsent;
+- (instancetype)initWithSampleState:(FTRecordingSampleState)sampleState collectionAllowed:(BOOL)collectionAllowed;
 
 @end
 
 typedef void (^FTFeatureWriteContext)(FTFeatureContext *context, id<FTWriter> writer);
 
 @interface FTFeatureScope : NSObject
-@property (nonatomic, assign, readonly) FTTrackingConsent trackingConsent;
+@property (nonatomic, strong, readonly) FTFeatureStorage *storage;
+@property (nonatomic, assign, readonly) FTRecordingSampleState sampleState;
+@property (nonatomic, readonly) BOOL canWrite;
 @property (nonatomic, assign, readonly) BOOL isErrorSampled;
+@property (nonatomic, readonly) BOOL managedByReplayStorage;
 
 - (instancetype)initWithStorage:(FTFeatureStorage *)storage
-        trackingConsentProvider:(FTTrackingConsentProvider)trackingConsentProvider;
-- (void)updateTrackingConsent;
+        sampleStateProvider:(FTRecordingSampleStateProvider)sampleStateProvider;
+- (void)updateSampleState;
 - (void)eventWriteContext:(FTFeatureWriteContext)block;
-/// Uses the current sampling consent, routing only sampled external images to
-/// the normal resource writer. Pending and unsampled writes stay blocked.
-- (void)normalResourceWriteContext:(FTFeatureWriteContext)block;
+/// Async bookkeeping only; does not select or submit another writer.
+- (void)enqueueContextOperation:(void (^)(FTFeatureContext *context))operation;
 - (void)webViewEventWriteContext:(FTFeatureWriteContext)block;
 
 @end

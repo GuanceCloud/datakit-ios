@@ -19,6 +19,27 @@
 //
 
 #import <XCTest/XCTest.h>
+#import "FTSDKAgent.h"
+#import "FTDateUtil.h"
+#import "FTFeatureScope.h"
+#import "FTFeatureDataStore.h"
+#import "FTResourcesWriter.h"
+#import "FTDataStore.h"
+#import "FTFileWriter.h"
+#import "FTRecordWriter.h"
+#import "FTResourceProcessor.h"
+#import "FTSnapshotProcessor.h"
+#import "FTViewTreeSnapshot.h"
+#import "FTSRWireframe.h"
+#import "FTCoreDirectory.h"
+#import "FTReplayStorage.h"
+#import "FTDirectory.h"
+#import "FTFeatureDirectories.h"
+#import "FTFile.h"
+#import "FTSRRecord.h"
+#import "FTTLV.h"
+#import "FTTLVReader.h"
+#import "FTUploadProtocol.h"
 #import <JavaScriptCore/JavaScriptCore.h>
 #import "FTWKWebViewHandler.h"
 #import "FTRUMManager.h"
@@ -939,6 +960,40 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 #endif
 
+- (void)testPublicReplayShutdownPreservesRUMAndAllowsRestart {
+    FTRumSessionReplay *replay = [FTRumSessionReplay new];
+    [replay shutDown];
+    [self.rum startViewWithName:@"before"];
+    [self drainRUM];
+    NSDictionary *before = [self coreContext];
+    XCTAssertEqualObjects(before[FT_APP_ID], @"app-A");
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    [replay startWithSessionReplayConfig:config];
+    FTSessionReplayFeature *first = [replay valueForKey:@"features"][@"session-replay"];
+    FTRecordingCoordinator *original = [first valueForKey:@"recordingCoordinator"];
+    XCTAssertNotNil(original);
+    [replay shutDown];
+    [replay shutDown];
+    XCTAssertTrue(original.invalidated);
+    XCTAssertEqual([[replay valueForKey:@"features"] count], 0u);
+    XCTAssertEqual([[replay valueForKey:@"stores"] count], 0u);
+    [self.rum startViewWithName:@"after"];
+    [self drainRUM];
+    NSDictionary *after = [self coreContext];
+    XCTAssertEqualObjects(after[FT_APP_ID], @"app-A");
+    XCTAssertEqualObjects(after[FT_RUM_KEY_SESSION_ID], before[FT_RUM_KEY_SESSION_ID]);
+    XCTAssertEqualObjects(after[FT_KEY_VIEW_NAME], @"after");
+    [replay startWithSessionReplayConfig:config];
+    FTSessionReplayFeature *second = [replay valueForKey:@"features"][@"session-replay"];
+    FTRecordingCoordinator *current = [second valueForKey:@"recordingCoordinator"];
+    XCTAssertNotNil(current);
+    XCTAssertNotEqual(current, original);
+    XCTAssertFalse(current.invalidated);
+    XCTAssertEqual([[replay valueForKey:@"stores"] count], 2u);
+    [replay shutDown];
+    XCTAssertTrue(current.invalidated);
+}
+
 - (void)testDelayedReplayCapturesExistingViewWithoutAnotherRUMEvent {
     [self.rum startViewWithName:@"existing" property:@{@"team":@"ios"}];
     [self drainRUM]; // No receiver exists when the original View notification is delivered.
@@ -1233,6 +1288,48 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     XCTAssertEqual(self.recorder.captures.count, 1);
 }
 
+- (void)testLateResourceKeepsOriginalViewsReplayActivityAndCount {
+    FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
+    FTRUMDependencies *deps = [self.rum valueForKey:@"rumDependencies"];
+    deps.writer = writer;
+    [self makeReplay];
+    void (^settle)(void) = ^{
+        [self drainRUM];
+        [self.scheduler.queue drain];
+        [self drainRUM];
+    };
+    [self.rum startViewWithName:@"original"];
+    settle();
+    NSString *original = self.coordinator.currentRUMContext[FT_KEY_VIEW_ID];
+    [self.feature setExternalRecordCountForViewID:original count:3];
+    [self.rum startResourceWithKey:@"pending"];
+    settle();
+    [self.rum startViewWithName:@"replacement"];
+    settle();
+    NSString *replacement = self.coordinator.currentRUMContext[FT_KEY_VIEW_ID];
+    XCTAssertNotEqualObjects(original, replacement);
+    [self.feature setExternalRecordCountForViewID:replacement count:7];
+    settle();
+    FTRUMWriteData *closed = writer.views[@"original"];
+    XCTAssertEqualObjects(closed.fields[FT_SESSION_REPLAY_STATS][FT_RECORDS_COUNT], @3);
+    NSURL *url = [NSURL URLWithString:@"https://example.invalid/late"];
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+    FTResourceContentModel *content = [[FTResourceContentModel alloc] initWithRequest:[NSURLRequest requestWithURL:url]
+                                                                            response:response data:nil error:nil];
+    [self.rum stopResourceWithKey:@"pending"];
+    [self.rum addResourceWithKey:@"pending" metrics:nil content:content];
+    settle();
+    FTRUMWriteData *updated = writer.views[@"original"];
+    XCTAssertNotEqual(updated, closed);
+    XCTAssertEqualObjects(updated.tags[FT_KEY_VIEW_ID], original);
+    XCTAssertEqualObjects(updated.fields[FT_KEY_IS_ACTIVE], @NO);
+    XCTAssertEqualObjects(updated.fields[FT_SESSION_HAS_REPLAY], @YES);
+    XCTAssertEqualObjects(updated.fields[FT_SESSION_REPLAY_STATS][FT_RECORDS_COUNT], @3);
+    [self.rum stopView];
+    settle();
+    XCTAssertEqualObjects(writer.views[@"replacement"].fields[FT_SESSION_REPLAY_STATS][FT_RECORDS_COUNT], @7);
+}
+
 - (void)testStartupWithZeroSamplingCannotCaptureExistingView {
     [self.rum startViewWithName:@"existing"];
     [self drainRUM];
@@ -1374,5 +1471,1269 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     XCTAssertEqualObjects([self contextFromModule:modules], second);
     [modules unregisterRUMContextSource:replacement];
     XCTAssertEqualObjects([self contextFromModule:modules], @{});
+}
+@end
+
+#import "FTWKWebViewHandler+Private.h"
+#import "FTWKWebViewJavascriptBridge.h"
+
+@interface FTReplayWebHandler : FTWKWebViewHandler
+@property (nonatomic, strong) FTRUMManager *rum;
+@property (nonatomic, assign) long long receivedAt;
+@property (nonatomic, assign) long long webTime;
+@end
+@implementation FTReplayWebHandler
+- (long long)replayErrorTimestamp { return self.receivedAt; }
+- (void)dealRUMWebViewData:(NSString *)measurement tags:(NSDictionary *)tags fields:(NSDictionary *)fields tm:(long long)tm {
+    self.webTime = tm;
+    [self.rum addWebViewData:measurement tags:tags fields:fields tm:tm];
+}
+@end
+
+@class FTFeatureStores;
+@interface FTRumSessionReplay (FTReplayStartupTestSeam)
+- (FTFeatureStores *)registerFeature:(id<FTRemoteFeature>)feature;
+@end
+
+@interface FTReplayStartupTestRuntime : FTRumSessionReplay
+@property (nonatomic, copy) dispatch_block_t beforeFirstFeatureRegistration;
+@property (nonatomic, strong) id<FTSessionOnErrorDataHandler> errorHistory;
+@end
+
+@implementation FTReplayStartupTestRuntime
+- (id<FTSessionOnErrorDataHandler>)previousProcessErrorHandler { return self.errorHistory; }
+- (FTFeatureStores *)registerFeature:(id<FTRemoteFeature>)feature {
+    dispatch_block_t checkpoint = self.beforeFirstFeatureRegistration;
+    self.beforeFirstFeatureRegistration = nil;
+    if (checkpoint) checkpoint();
+    return [super registerFeature:feature];
+}
+@end
+
+// Leave persisted markers untouched even if the restart is delayed by a regression.
+@interface FTReplayOfflineTestRuntime : FTReplayStartupTestRuntime
+@end
+
+@implementation FTReplayOfflineTestRuntime
+- (FTFeatureUpload *)makeUploadForFeature:(id<FTRemoteFeature>)feature storage:(FTFeatureStorage *)storage {
+    return [[FTReplayTestCycleUploader alloc] initWithFeatureName:feature.name fileReader:storage.reader
+        cacheWriter:storage.cacheWriter requestBuilder:feature.requestBuilder maxBatchesPerUpload:1
+        performance:[FTPerformancePreset new] context:@{}];
+}
+@end
+
+@interface FTReplayTestErrorHistory : NSObject<FTSessionOnErrorDataHandler>
+@property (atomic, assign) long long persistedError;
+@property (atomic, assign) long long fatalError;
+@end
+
+@implementation FTReplayTestErrorHistory
+- (void)checkRUMSessionOnErrorDatasExpired {}
+- (long long)getErrorTimeLineFromFileCache { return self.persistedError; }
+- (long long)getLastProcessFatalErrorTime { return self.fatalError; }
+@end
+
+@interface FTReplayFailingIndex : FTFeatureDataStore
+@end
+@implementation FTReplayFailingIndex
+- (BOOL)clearAllDataOnFileQueue { return NO; }
+@end
+
+@interface FTCountingReplayStorage : FTReplayStorage
+@property (nonatomic, assign) BOOL failIndexRemoval;
+@property (atomic, assign) NSUInteger storageCreations;
+@property (atomic, assign) NSTimeInterval recoveryUptime;
+@end
+
+@implementation FTCountingReplayStorage
+- (id<FTDataStore>)dataStoreForFeature:(NSString *)name {
+    if (self.failIndexRemoval) return [FTReplayFailingIndex new];
+    return [super dataStoreForFeature:name];
+}
+- (NSTimeInterval)previousErrorRecoveryUptime { return self.recoveryUptime; }
+- (FTFeatureStorage *)storageForFeature:(NSString *)name performance:(FTPerformancePreset *)performance {
+    self.storageCreations++;
+    return [super storageForFeature:name performance:performance];
+}
+@end
+
+// Record the concrete destination before delegating to the actual disk writer.
+@interface FTReplayWriterProbe : FTFileWriter
+@property (nonatomic, strong) FTFileWriter *target;
+@property (nonatomic, copy) NSData *lastPayload;
+@property (nonatomic, assign) NSUInteger selections;
+@property (nonatomic, assign) NSUInteger appends;
+@end
+
+@implementation FTReplayWriterProbe
+- (BOOL)appendData:(NSData *)data forceNewFile:(BOOL)force admission:(BOOL (^)(void))admission {
+    self.lastPayload = data;
+    self.selections++;
+    BOOL appended = [self.target appendData:data forceNewFile:force admission:admission];
+    if (appended) self.appends++;
+    return appended;
+}
+@end
+
+@interface FTReplayStorageTests : XCTestCase
+@property (nonatomic, strong) FTRumSessionReplay *replay;
+@property (nonatomic, strong) FTDirectory *root;
+@property (nonatomic, strong) FTFeatureDirectories *records;
+@property (nonatomic, strong) FTFeatureDirectories *resources;
+@property (nonatomic, strong) FTPerformancePreset *performance;
+@property (nonatomic, strong) FTCountingReplayStorage *sharedStorage;
+@property (nonatomic, strong) FTFeatureStorage *storage;
+@property (nonatomic, strong) FTFeatureStorage *resourceStorage;
+@property (nonatomic, strong) dispatch_queue_t files;
+@end
+
+@implementation FTReplayStorageTests
+- (void)setUp {
+    [super setUp];
+    self.replay = [FTReplayStartupTestRuntime new];
+    self.root = [[FTDirectory alloc] initWithSubdirectoryPath:NSUUID.UUID.UUIDString];
+    FTCoreDirectory *core = [[FTCoreDirectory alloc] initWithDirectory:self.root];
+    [self.replay setValue:core forKey:@"coreDirectory"];
+    self.performance = [FTPerformancePreset new];
+    [self installProcessStorage:core];
+    [self drainFiles];
+    self.records = [core featureDirectoriesForFeatureName:@"session-replay"];
+    self.resources = [core featureDirectoriesForFeatureName:@"session-replay-resources"];
+}
+
+// A new process owns a fresh storage queue over the same directories.
+- (void)installProcessStorage:(FTCoreDirectory *)core {
+    self.sharedStorage = [[FTCountingReplayStorage alloc] initWithDirectory:core
+                                                               performance:self.performance];
+    [self.replay setValue:self.sharedStorage forKey:@"replayStorage"];
+    self.files = [self.sharedStorage valueForKey:@"filesQueue"];
+    self.storage = [self.sharedStorage storageForFeature:@"session-replay" performance:self.performance];
+    self.resourceStorage = [self.sharedStorage storageForFeature:@"session-replay-resources" performance:self.performance];
+}
+- (void)tearDown {
+    [self.replay shutDown];
+    [self.replay clearAllSessionReplayData];
+    [self drainFiles];
+    [self drainMainQueue];
+    [NSFileManager.defaultManager removeItemAtURL:self.root.url error:nil];
+    [super tearDown];
+}
+- (void)drainFiles { dispatch_sync(self.files, ^{}); }
+
+- (void)drainMainQueue {
+    XCTestExpectation *drained = [[XCTestExpectation alloc] initWithDescription:@"Replay main queue drained"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drained fulfill]; });
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[drained] timeout:2], XCTWaiterResultCompleted);
+}
+
+- (void)stagePayload:(NSData *)payload inDirectory:(FTDirectory *)directory epochMillis:(long long)timestamp {
+    NSTimeInterval fileTime = [NSDate dateWithTimeIntervalSince1970:timestamp / 1000.0].timeIntervalSinceReferenceDate;
+    NSString *name = [NSString stringWithFormat:@"%.0f-%@", fileTime * 1000, NSUUID.UUID.UUIDString];
+    NSData *encoded = [[[FTTLV alloc] initWithType:1 value:payload] serialize:FT_MAX_DATA_LENGTH];
+    dispatch_sync(self.files, ^{
+        XCTAssertTrue([encoded writeToURL:[directory.url URLByAppendingPathComponent:name] atomically:YES]);
+    });
+}
+
+- (void)testStartupRestoresPersistedAndDelayedFatalErrorsBeforeExpiringCache {
+    long long start = [[FTDateUtil processStartTimestamp] ft_nanosecondTimeStamp] / NSEC_PER_MSEC;
+    long long persisted = start - 180000;
+    long long fatal = start - 90000;
+    NSData *persistedPayload = [@"persisted RUM error" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *fatalPayload = [@"previous fatal error" dataUsingEncoding:NSUTF8StringEncoding];
+    [self installProcessStorage:[[FTCoreDirectory alloc] initWithDirectory:self.root]];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        [self stagePayload:persistedPayload inDirectory:dirs.errorSampled epochMillis:persisted - 1000];
+        [self stagePayload:fatalPayload inDirectory:dirs.errorSampled epochMillis:fatal - 1000];
+        [self stagePayload:persistedPayload inDirectory:dirs.errorSampled epochMillis:fatal + 1000];
+    }
+    FTReplayTestErrorHistory *history = [FTReplayTestErrorHistory new];
+    history.persistedError = persisted * NSEC_PER_MSEC;
+    history.fatalError = -1;
+    ((FTReplayStartupTestRuntime *)self.replay).errorHistory = history;
+    [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
+    [self.sharedStorage enqueueMaintenanceForFeature:@"session-replay"];
+    [self drainFiles];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        XCTAssertEqualObjects([self payloads:dirs.granted], @[persistedPayload]);
+        XCTAssertEqual(dirs.errorSampled.files.count, 2u);
+    }
+
+    self.sharedStorage.recoveryUptime = 1;
+    history.fatalError = fatal * NSEC_PER_MSEC;
+    [self.sharedStorage enqueueMaintenanceForFeature:@"session-replay"];
+    [self drainFiles];
+    XCTAssertEqual(self.records.granted.files.count, 2u);
+    XCTAssertEqual(self.records.errorSampled.files.count, 0u);
+
+    self.sharedStorage.recoveryUptime = 4;
+    [self.sharedStorage enqueueMaintenanceForFeature:@"session-replay"];
+    [self.sharedStorage enqueueMaintenanceForFeature:@"session-replay-resources"];
+    [self drainFiles];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        XCTAssertEqual(dirs.pending.files.count + dirs.errorSampled.files.count, 0u);
+        NSMutableArray<NSData *> *promoted = [NSMutableArray new];
+        for (FTFile *file in dirs.granted.files) {
+            FTTLVReader *reader = [[FTTLVReader alloc] initWithStream:file.stream];
+            NSData *payload = reader.all.firstObject.value;
+            if (payload) [promoted addObject:payload];
+        }
+        XCTAssertEqual(promoted.count, 2u);
+        XCTAssertEqualObjects([NSSet setWithArray:promoted], ([NSSet setWithArray:@[persistedPayload, fatalPayload]]));
+    }
+}
+
+- (void)testStartupDeliversErrorWithoutPromotingBeforeSampling {
+    FTReplayStartupTestRuntime *runtime = (FTReplayStartupTestRuntime *)self.replay;
+    FTModuleManager *modules = FTModuleManager.sharedInstance;
+    const long long timestamp = [FTDateUtil.processStartTimestamp ft_nanosecondTimeStamp] / NSEC_PER_MSEC + 2000;
+    [self stagePayload:[@"startup record" dataUsingEncoding:NSUTF8StringEncoding]
+           inDirectory:self.records.errorSampled epochMillis:timestamp - 1000];
+    dispatch_semaphore_t delivered = dispatch_semaphore_create(0);
+    NSString *timeoutException = @"FTReplayStartupBusTimeout";
+    runtime.beforeFirstFeatureRegistration = ^{
+        // Startup holds its lifecycle lock, and Replay has not selected a sample state yet.
+        [modules postMessageWithKey:FTMessageKeyRumError message:@{@"error_date":@(timestamp * NSEC_PER_MSEC)}];
+        [modules rumContextWithCompletion:^(NSDictionary *context) {
+            dispatch_semaphore_signal(delivered);
+        }];
+        if (dispatch_semaphore_wait(delivered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
+            // Unwind startup on failure so the bus can resume and other tests can run.
+            @throw [NSException exceptionWithName:timeoutException reason:nil userInfo:nil];
+        }
+    };
+
+    @try {
+        [runtime startWithSessionReplayConfig:[FTSessionReplayConfig new]];
+        XCTAssertNotNil([runtime valueForKey:@"sessionReplayFeature"]);
+        [self drainFiles];
+        XCTAssertEqual(self.records.errorSampled.files.count, 1u);
+        XCTAssertEqual(self.records.granted.files.count, 0u);
+    } @catch (NSException *exception) {
+        if (![exception.name isEqualToString:timeoutException]) @throw;
+        XCTFail(@"The RUM error blocked Core's message queue while Replay was starting.");
+    } @finally {
+        [modules syncProcess];
+        [runtime shutDown];
+    }
+}
+
+- (FTRecordingCoordinator *)startErrorSampledReplay {
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.startRecordingImmediately = NO;
+    config.sessionReplaySamplingRate = 0;
+    config.sessionReplayOnErrorSamplingRate = 100;
+    [self.replay startWithSessionReplayConfig:config];
+    [FTModuleManager.sharedInstance syncProcess];
+    [self drainMainQueue];
+    FTRecordingCoordinator *coordinator = [self.replay valueForKeyPath:@"sessionReplayFeature.recordingCoordinator"];
+    [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"B", FT_KEY_VIEW_ID:@"view-B"}];
+    [self drainMainQueue];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateError);
+    [self drainFiles];
+    return coordinator;
+}
+
+- (void)verifyLiveErrorAtDispatch:(FTRecordingSampleState)atDispatch
+                  beforeFileWork:(FTRecordingSampleState)beforeFileWork
+                   shouldPromote:(BOOL)promote {
+    FTRecordingCoordinator *coordinator = [self startErrorSampledReplay];
+    [self writeErrorPair:@"A"];
+    [coordinator setSampleState:atDispatch];
+    long long timestamp = llround(NSDate.date.timeIntervalSince1970 * 1000) + 1000;
+    dispatch_suspend(self.files);
+    @try {
+        [FTModuleManager.sharedInstance postMessageWithKey:FTMessageKeyRumError message:@{@"error_date":@(timestamp * NSEC_PER_MSEC)}];
+        [FTModuleManager.sharedInstance syncProcess];
+        [coordinator setSampleState:beforeFileWork];
+    } @finally {
+        dispatch_resume(self.files);
+    }
+    [self drainFiles];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        XCTAssertEqualObjects([self markers:dirs.errorSampled], (promote ? @[] : @[@"A"]));
+        XCTAssertEqualObjects([self markers:dirs.granted], (promote ? @[@"A"] : @[]));
+    }
+}
+
+- (void)testNormalSampleAtDispatchIgnoresErrorEvenWhenRearmed {
+    [self verifyLiveErrorAtDispatch:FTRecordingSampleStateNormal beforeFileWork:FTRecordingSampleStateError shouldPromote:NO];
+}
+
+- (void)testNoSampleAtDispatchIgnoresErrorEvenWhenRearmed {
+    [self verifyLiveErrorAtDispatch:FTRecordingSampleStateNone beforeFileWork:FTRecordingSampleStateError shouldPromote:NO];
+}
+
+- (void)testErrorSampleAtDispatchSurvivesSwitchToNormal {
+    [self verifyLiveErrorAtDispatch:FTRecordingSampleStateError beforeFileWork:FTRecordingSampleStateNormal shouldPromote:YES];
+}
+
+- (void)testQueuedErrorFinishesAfterShutdownButStoppedNotificationIsNotReplayed {
+    FTModuleManager *modules = FTModuleManager.sharedInstance;
+    long long timestamp = (long long)(NSDate.date.timeIntervalSince1970 * 1000) - 5000;
+    [self startErrorSampledReplay];
+    @try {
+        [self stagePayload:[@"before first error" dataUsingEncoding:NSUTF8StringEncoding]
+               inDirectory:self.records.errorSampled epochMillis:timestamp - 1000];
+        [self stagePayload:[@"between errors" dataUsingEncoding:NSUTF8StringEncoding]
+               inDirectory:self.records.errorSampled epochMillis:timestamp + 1000];
+        dispatch_suspend(self.files);
+        @try {
+            [modules postMessageWithKey:FTMessageKeyRumError message:@{@"error_date":@(timestamp * NSEC_PER_MSEC)}];
+            [modules syncProcess];
+            [self.replay shutDown];
+            [modules postMessageWithKey:FTMessageKeyRumError message:@{@"error_date":@((timestamp + 2000) * NSEC_PER_MSEC)}];
+            [modules syncProcess];
+        } @finally {
+            dispatch_resume(self.files);
+        }
+        [self drainFiles];
+        XCTAssertEqual(self.records.granted.files.count, 1u);
+        XCTAssertEqual(self.records.errorSampled.files.count, 1u);
+
+        [self startErrorSampledReplay];
+        XCTAssertEqual(self.records.granted.files.count, 1u);
+        XCTAssertEqual(self.records.errorSampled.files.count, 1u);
+        [modules postMessageWithKey:FTMessageKeyRumError message:@{@"error_date":@((timestamp + 3000) * NSEC_PER_MSEC)}];
+        [modules syncProcess];
+        [self drainFiles];
+        XCTAssertEqual(self.records.granted.files.count, 2u);
+        XCTAssertEqual(self.records.errorSampled.files.count, 0u);
+    } @finally {
+        [self.replay shutDown];
+        [modules syncProcess];
+    }
+}
+
+- (NSArray<NSData *> *)payloads:(FTDirectory *)directory {
+    NSMutableArray *result = [NSMutableArray new];
+    for (FTFile *file in directory.files) {
+        FTTLVReader *reader = [[FTTLVReader alloc] initWithStream:file.stream];
+        for (FTTLV *entry in reader.all) [result addObject:entry.value];
+    }
+    return result;
+}
+
+- (void)verifyGeneratedRecordsWithFirstAppendFailure:(BOOL)failFirst {
+    FTReplayTestRUMWriter *output = [FTReplayTestRUMWriter new];
+    FTRUMDependencies *deps = [FTRUMDependencies new];
+    deps.writer = output;
+    deps.appId = @"native-fixture";
+    deps.sampleRate = 100;
+    FTRUMManager *rum = [[FTRUMManager alloc] initWithRumDependencies:deps];
+    FTModuleManager *bus = FTModuleManager.sharedInstance;
+    [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
+    FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
+    FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+    // Finish the initial context on its original scheduler before installing the controlled queue.
+    [bus syncProcess];
+    [self drainMainQueue];
+    FTReplayTestScheduler *scheduler = [FTReplayTestScheduler new];
+    [coordinator.scheduler stop];
+    coordinator.scheduler = scheduler;
+    NSDictionary *stores = [self.replay valueForKey:@"stores"];
+    for (id store in stores.allValues) [[store valueForKey:@"upload"] cancel];
+    dispatch_queue_t processors = [feature valueForKey:@"processorsQueue"];
+    void (^drain)(void) = ^{
+        [rum syncProcess];
+        [bus syncProcess];
+        [scheduler.queue drain];
+        dispatch_sync(processors, ^{});
+        [self drainFiles];
+        [bus syncProcess];
+        [rum syncProcess];
+    };
+    @try {
+        [rum startViewWithName:@"first"];
+        drain();
+        NSDictionary *context = coordinator.currentRUMContext;
+        NSString *view = context[FT_KEY_VIEW_ID];
+        XCTAssertTrue(scheduler.running);
+        XCTAssertEqualObjects(deps.sessionHasReplay, @YES);
+        XCTAssertNotNil(view);
+        if (!view) return;
+        FTFeatureScope *scope = [feature valueForKey:@"recordScope"];
+        FTReplayWriterProbe *probe = [self observe:scope.storage key:@"authorizedWriter"];
+        FTFileWriter *destination = probe.target;
+        if (failFirst) probe.target = nil;
+        FTViewTreeSnapshot *frame = [FTViewTreeSnapshot new];
+        FTSRContext *identity = [FTSRContext new];
+        identity.applicationID = deps.appId;
+        identity.sessionID = context[FT_RUM_KEY_SESSION_ID];
+        identity.viewID = view;
+        identity.date = [NSDate dateWithTimeIntervalSince1970:1];
+        frame.context = identity;
+        frame.date = identity.date;
+        frame.viewportSize = CGSizeMake(300, 600);
+        frame.nodes = @[];
+        FTSnapshotProcessor *processor = coordinator.recorder.snapshotProcessor;
+        [processor process:frame touchSnapshot:nil];
+        FTResourcesWriter *images = [[FTResourcesWriter alloc] initWithFeatureScope:[feature valueForKey:@"resourceScope"]];
+        [images write:@[[self resourceForApp:deps.appId]]];
+        drain();
+        XCTAssertEqual(probe.selections, 1u);
+        XCTAssertEqual(probe.appends, !failFirst ? 1u : 0u);
+        XCTAssertEqual([self payloads:self.records.granted].count, !failFirst ? 1u : 0u);
+        XCTAssertEqual([self payloads:self.resources.granted].count, 1u);
+        XCTAssertEqualObjects(deps.sessionReplayStats[view][FT_RECORDS_COUNT], @3);
+        XCTAssertEqualObjects(deps.sessionHasReplay, @YES);
+        if (failFirst) {
+            XCTAssertTrue(scope.storage.nativeBaselineMissing);
+            probe.target = destination;
+            [[processor valueForKey:@"recordWriter"] write:probe.lastPayload forceNewFile:YES];
+            drain();
+            XCTAssertEqual(probe.appends, 1u);
+            XCTAssertFalse(scope.storage.nativeBaselineMissing);
+            XCTAssertEqualObjects(deps.sessionReplayStats[view][FT_RECORDS_COUNT], @3);
+        }
+        {
+            NSArray *rows = [self payloads:self.records.granted];
+            XCTAssertEqual(rows.count, 1u);
+            if (!rows.count) return;
+            NSDictionary *segment = [NSJSONSerialization JSONObjectWithData:rows.firstObject options:0 error:nil];
+            XCTAssertEqualObjects([segment[@"records"] valueForKey:@"type"], (@[@4, @6, @10]));
+            XCTAssertEqualObjects(segment[@"applicationID"], deps.appId);
+            XCTAssertEqualObjects(segment[@"sessionID"], identity.sessionID);
+            XCTAssertEqualObjects(segment[@"viewID"], view);
+        }
+        if (failFirst) {
+            [self clearRuntime:self.replay expecting:YES];
+            drain();
+            XCTAssertEqualObjects(coordinator.currentRUMContext[FT_KEY_VIEW_ID], view);
+            XCTAssertTrue(scheduler.running);
+            XCTAssertEqualObjects(deps.sessionHasReplay, @YES);
+            XCTAssertEqualObjects(deps.sessionReplayStats[view][FT_RECORDS_COUNT], @3);
+            FTTouchCircle *touch = [FTTouchCircle new];
+            touch.phase = TouchMoved;
+            touch.timestamp = 2000;
+            [processor process:frame touchSnapshot:[[FTTouchSnapshot alloc] initWithTouches:@[touch]]];
+            drain();
+            NSArray *rows = [self payloads:self.records.granted];
+            NSArray<FTSegmentJSON *> *groups = [[FTSegmentRequest new] mergedSegmentsFromEvents:rows];
+            XCTAssertEqual(groups.firstObject.recordsCount, 4u);
+        }
+        NSNumber *expected = failFirst ? @4 : @3;
+        XCTAssertEqualObjects(deps.sessionReplayStats[view][FT_RECORDS_COUNT], expected);
+        [rum stopView];
+        drain();
+        FTRUMWriteData *final = output.views[@"first"];
+        XCTAssertEqualObjects(final.tags[FT_APP_ID], deps.appId);
+        XCTAssertEqualObjects(final.tags[FT_RUM_KEY_SESSION_ID], identity.sessionID);
+        XCTAssertEqualObjects(final.tags[FT_KEY_VIEW_ID], view);
+        XCTAssertEqualObjects(final.fields[FT_KEY_IS_ACTIVE], @NO);
+        XCTAssertEqualObjects(final.fields[FT_SESSION_HAS_REPLAY], @YES);
+        XCTAssertEqualObjects(final.fields[FT_SESSION_REPLAY_STATS][FT_RECORDS_COUNT], expected);
+        [rum startViewWithName:@"next"];
+        drain();
+        NSString *next = coordinator.currentRUMContext[FT_KEY_VIEW_ID];
+        XCTAssertNotEqualObjects(next, view);
+        XCTAssertNil(deps.sessionReplayStats[next]);
+    } @finally {
+        [self.replay shutDown];
+        [scheduler.queue drain];
+        [rum shutDown];
+        [bus syncProcess];
+    }
+}
+
+- (void)testNativeViewCountsGeneratedRecords {
+    [self verifyGeneratedRecordsWithFirstAppendFailure:NO];
+}
+- (void)testViewCountSurvivesAppendFailureRetryAndClear {
+    [self verifyGeneratedRecordsWithFirstAppendFailure:YES];
+}
+- (void)testStationaryFrameCanRestoreMissingBaselineOnlyOnce {
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:self.storage
+        sampleStateProvider:^{ return FTRecordingSampleStateNormal; }];
+    FTRecordWriter *writer = [[FTRecordWriter alloc] initWithFeatureScope:scope];
+    dispatch_queue_t queue = dispatch_queue_create("replay.test.stationary", DISPATCH_QUEUE_SERIAL);
+    FTSnapshotProcessor *processor = [[FTSnapshotProcessor alloc] initWithQueue:queue recordWriter:writer
+        resourceProcessor:[[FTResourceProcessor alloc] initWithQueue:queue
+            resourceWriter:[[FTResourcesWriter alloc] initWithFeatureScope:scope]]];
+    void (^render)(NSInteger) = ^(NSInteger second) {
+        FTSRContext *context = [FTSRContext new];
+        context.applicationID = @"app";
+        context.sessionID = @"A";
+        context.viewID = @"view-A";
+        context.date = [NSDate dateWithTimeIntervalSince1970:second];
+        FTViewTreeSnapshot *frame = [FTViewTreeSnapshot new];
+        frame.context = context;
+        frame.date = context.date;
+        frame.viewportSize = CGSizeMake(300, 600);
+        frame.nodes = @[];
+        [processor process:frame touchSnapshot:nil];
+        dispatch_sync(queue, ^{});
+    };
+    render(1);
+    [self drainFiles];
+    XCTAssertEqual([self payloads:self.records.granted].count, 1u);
+    [self.storage clearAllData];
+    [self drainFiles];
+    XCTAssertTrue(writer.nativeBaselineMissing);
+    dispatch_suspend(self.files);
+    @try {
+        render(2);
+        render(3);
+    } @finally {
+        dispatch_resume(self.files);
+    }
+    [self drainFiles];
+    XCTAssertFalse(writer.nativeBaselineMissing);
+    NSArray *payloads = [self payloads:self.records.granted];
+    XCTAssertEqual(payloads.count, 1u);
+    if (!payloads.count) return;
+    NSArray *records = [NSJSONSerialization JSONObjectWithData:payloads.firstObject options:0 error:nil][@"records"];
+    XCTAssertEqualObjects([records valueForKey:@"type"], (@[@4, @6, @10]));
+    XCTAssertEqualObjects([records valueForKey:@"timestamp"], (@[@2000, @2000, @2000]));
+}
+
+- (FTReplayWriterProbe *)observe:(FTFeatureStorage *)store key:(NSString *)key {
+    FTReplayWriterProbe *probe = [FTReplayWriterProbe new];
+    probe.target = [store valueForKey:key];
+    [store setValue:probe forKey:key];
+    return probe;
+}
+
+- (void)writeErrorPair:(NSString *)marker {
+    [[self.storage writerForSampleState:FTRecordingSampleStateError] write:[self segment:marker timestamps:@[@1234]]];
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:self.resourceStorage
+        sampleStateProvider:^FTRecordingSampleState{ return FTRecordingSampleStateError; }];
+    FTEnrichedResource *image = [self resourceForApp:@"app"];
+    image.identifier = marker;
+    image.data = [marker dataUsingEncoding:NSUTF8StringEncoding];
+    [[[FTResourcesWriter alloc] initWithFeatureScope:scope] write:@[image]];
+    [self drainFiles];
+}
+
+- (NSArray<NSString *> *)markers:(FTDirectory *)directory {
+    NSMutableArray *markers = [NSMutableArray new];
+    for (NSData *payload in [self payloads:directory]) {
+        if ([directory.url.lastPathComponent containsString:@"resources"]) {
+            FTEnrichedResource *asset = [[FTEnrichedResource alloc] initWithData:payload];
+            XCTAssertEqualObjects(asset.data, [asset.identifier dataUsingEncoding:NSUTF8StringEncoding]);
+            [markers addObject:asset.identifier];
+        } else {
+            NSDictionary *segment = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
+            XCTAssertEqualObjects(segment[@"viewID"], @"view-A");
+            XCTAssertEqualObjects(segment[@"records"][0][@"timestamp"], @1234);
+            [markers addObject:segment[@"sessionID"]];
+        }
+    }
+    return [markers sortedArrayUsingSelector:@selector(compare:)];
+}
+
+- (NSURL *)temporarilyBlockOpeningDirectory:(FTDirectory *)directory {
+    NSURL *saved = [self.root.url URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    NSFileManager *files = NSFileManager.defaultManager;
+    XCTAssertTrue([files moveItemAtURL:directory.url toURL:saved error:NULL]);
+    XCTAssertTrue([[NSData data] writeToURL:directory.url atomically:YES]);
+    XCTAssertNil([self.root createSubdirectoryWithPath:directory.url.lastPathComponent]);
+    return saved;
+}
+
+- (void)restoreDirectory:(FTDirectory *)directory from:(NSURL *)saved {
+    NSFileManager *files = NSFileManager.defaultManager;
+    XCTAssertTrue([files removeItemAtURL:directory.url error:NULL]);
+    XCTAssertTrue([files moveItemAtURL:saved toURL:directory.url error:NULL]);
+}
+
+- (NSData *)segment:(NSString *)session timestamps:(NSArray<NSNumber *> *)timestamps {
+    NSMutableArray *records = [NSMutableArray new];
+    for (NSNumber *time in timestamps) {
+        [records addObject:@{@"type":@10, @"timestamp":time, @"slotId":@"flutter",
+            @"data":@{@"wireframes":@[@{@"type":@"image", @"resourceId":@"image-content-id"}]}}];
+    }
+    return [NSJSONSerialization dataWithJSONObject:@{@"applicationID":@"app", @"sessionID":session,
+        @"viewID":@"view-A", @"records":records} options:0 error:nil];
+}
+- (NSDictionary *)errorAt:(long long)milliseconds {
+    return @{@"error_date":@(milliseconds * NSEC_PER_MSEC)};
+}
+- (FTEnrichedResource *)resourceForApp:(NSString *)app {
+    FTEnrichedResource *asset = [FTEnrichedResource new];
+    asset.identifier = @"image-content-id";
+    asset.appId = app;
+    asset.mimeType = @"image/png";
+    asset.data = [@"image data" dataUsingEncoding:NSUTF8StringEncoding];
+    return asset;
+}
+- (NSData *)encodedResourceForApp:(NSString *)app {
+    return [[self resourceForApp:app] toJSONData];
+}
+- (void)testBrowserRUMErrorPublishesCachedReplayAtBridgeReceipt {
+    FTRUMDependencies *dependencies = [FTRUMDependencies new];
+    dependencies.appId = @"app";
+    dependencies.sampleRate = 100;
+    FTRUMManager *rum = [[FTRUMManager alloc] initWithRumDependencies:dependencies];
+    FTModuleManager *modules = FTModuleManager.sharedInstance;
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.sessionReplaySamplingRate = 0;
+    config.sessionReplayOnErrorSamplingRate = 100;
+    [self.replay startWithSessionReplayConfig:config];
+    @try {
+        [rum startViewWithName:@"parent view"];
+        __block NSString *sessionID;
+        [rum getLinkRUMDataWithCompletion:^(NSDictionary *context) {
+            sessionID = context[FT_RUM_KEY_SESSION_ID];
+        }];
+        [rum syncProcess];
+        XCTAssertGreaterThan(sessionID.length, 0u);
+        if (!sessionID.length) return;
+        [modules syncProcess];
+        [self drainMainQueue];
+        FTRecordingCoordinator *coordinator = [self.replay valueForKeyPath:@"sessionReplayFeature.recordingCoordinator"];
+        XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateError);
+
+        long long origin = llround(NSDate.date.timeIntervalSince1970 * 1000) - 104000;
+        [self stagePayload:[self segment:sessionID timestamps:@[@(origin + 102000)]]
+               inDirectory:self.records.errorSampled epochMillis:origin + 102000];
+        FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
+        [modules addMessageReceiver:writer];
+        FTReplayWebHandler *handler = [FTReplayWebHandler new];
+        handler.rum = rum;
+        handler.receivedAt = (origin + 104000) * NSEC_PER_MSEC;
+        [handler startWithEnableTraceWebView:YES rumDelegate:(id)handler];
+        [handler processWebViewBridgeEvent:@{@"name":@"rum", @"data":@{
+            FT_MEASUREMENT:FT_RUM_SOURCE_ERROR, FT_TAGS:@{FT_KEY_VIEW_ID:@"web"},
+            FT_FIELDS:@{FT_KEY_ERROR_MESSAGE:@"Synthetic Browser error"}, @"time":@(origin + 100000)
+        }} slotId:17 bindInfo:[FTBindInfo new]];
+        [rum syncProcess];
+        [modules syncProcess];
+        [self drainFiles];
+        XCTAssertEqual(handler.webTime, (origin + 100000) * NSEC_PER_MSEC);
+        XCTAssertEqualObjects(writer.notices, (@[@{@"error_date":@(handler.receivedAt), @"error_crash":@NO}]));
+        [modules removeMessageReceiver:writer];
+        XCTAssertEqual(self.records.errorSampled.files.count, 0u);
+        XCTAssertEqual(self.records.granted.files.count, 1u);
+    } @finally {
+        [self.replay shutDown];
+        [rum shutDown];
+        [modules syncProcess];
+    }
+}
+
+- (void)testErrorUsesHalfOpenCreationWindowForBothStreams {
+    const long long origin = 1700000000000LL;
+    NSArray *streams = @[self.records, self.resources];
+    for (FTFeatureDirectories *dirs in streams) {
+        for (NSNumber *offset in @[@39000, @40000, @99999, @100000, @101000]) {
+            [self stagePayload:[offset.stringValue dataUsingEncoding:NSUTF8StringEncoding]
+                   inDirectory:dirs.errorSampled epochMillis:origin + offset.longLongValue];
+        }
+    }
+    dispatch_suspend(self.files);
+    [self.sharedStorage enqueueError:[self errorAt:origin + 100000]];
+    [self.sharedStorage enqueueError:[self errorAt:origin + 100000]];
+    dispatch_resume(self.files);
+    [self drainFiles];
+    for (FTFeatureDirectories *dirs in streams) {
+        for (FTDirectory *directory in @[dirs.granted, dirs.errorSampled]) {
+            NSMutableArray *offsets = [NSMutableArray new];
+            for (FTFile *file in directory.files) {
+                [offsets addObject:@(llround(file.fileCreationDate.timeIntervalSince1970 * 1000) - origin)];
+            }
+            NSArray *expected = directory == dirs.granted ? @[@40000, @99999] : @[@100000, @101000];
+            XCTAssertEqualObjects([offsets sortedArrayUsingSelector:@selector(compare:)], expected);
+        }
+    }
+}
+
+- (void)testErrorWindowKeepsMillisecondFileBoundariesAtNanosecondPrecision {
+    const long long time = 1797575170011LL;
+    NSData *lower = [@"lower" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *upper = [@"upper" dataUsingEncoding:NSUTF8StringEncoding];
+    [self stagePayload:lower inDirectory:self.records.errorSampled epochMillis:time - 60000];
+    [self stagePayload:upper inDirectory:self.records.errorSampled epochMillis:time];
+    [self.sharedStorage enqueueError:[self errorAt:time]];
+    [self drainFiles];
+    XCTAssertEqualObjects([self payloads:self.records.granted], @[lower]);
+    XCTAssertEqualObjects([self payloads:self.records.errorSampled], @[upper]);
+    [self.sharedStorage enqueueError:@{@"error_date":@(time * NSEC_PER_MSEC + 1)}];
+    [self drainFiles];
+    XCTAssertEqual([self payloads:self.records.granted].count, 2u);
+    XCTAssertEqual(self.records.errorSampled.files.count, 0u);
+}
+
+- (void)testErrorStartsNewBatchEvenWhenPreviousBatchRemainsReusable {
+    id<FTWriter> writer = [self.storage writerForSampleState:FTRecordingSampleStateError];
+    [writer write:[self segment:@"A" timestamps:@[@1000]]];
+    [self drainFiles];
+    FTFile *atError = self.records.errorSampled.files.firstObject;
+    XCTAssertNotNil(atError);
+    long long time = llround(atError.fileCreationDate.timeIntervalSince1970 * 1000);
+    [self.sharedStorage enqueueError:[self errorAt:time]];
+    [writer write:[self segment:@"A" timestamps:@[@1100]]];
+    [self drainFiles];
+    XCTAssertEqual(self.records.granted.files.count, 0u);
+    XCTAssertEqual(self.records.errorSampled.files.count, 2u);
+    XCTAssertEqual([self payloads:self.records.errorSampled].count, 2u);
+}
+
+- (void)testOverlapBetweenPersistedFatalAndLiveErrorDoesNotPromotePriorFilesTwice {
+    long long start = [FTDateUtil.processStartTimestamp ft_nanosecondTimeStamp] / NSEC_PER_MSEC;
+    FTReplayTestErrorHistory *history = [FTReplayTestErrorHistory new];
+    history.persistedError = (start - 1000) * NSEC_PER_MSEC;
+    history.fatalError = -1;
+    NSData *prior = [@"prior" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *expired = [@"expired" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *fresh = [@"current" dataUsingEncoding:NSUTF8StringEncoding];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        [self stagePayload:prior inDirectory:dirs.errorSampled epochMillis:start - 5000];
+        [self stagePayload:expired inDirectory:dirs.errorSampled epochMillis:start - 500];
+        [self stagePayload:fresh inDirectory:dirs.errorSampled epochMillis:start + 500];
+    }
+    [self.sharedStorage restoreCachedDataWithErrorHandler:history];
+    [self.sharedStorage enqueueError:[self errorAt:start + 1000]];
+    [self drainFiles];
+    XCTAssertEqualObjects([self payloads:self.records.granted], @[prior]);
+    history.fatalError = history.persistedError;
+    self.sharedStorage.recoveryUptime = 1;
+    [self.sharedStorage enqueueMaintenanceForFeature:@"session-replay"];
+    [self drainFiles];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        NSArray *payloads = [self payloads:dirs.granted];
+        XCTAssertEqual(payloads.count, 2u);
+        XCTAssertEqualObjects([NSSet setWithArray:payloads], ([NSSet setWithObjects:prior, fresh, nil]));
+        XCTAssertEqual(dirs.errorSampled.files.count, 0u);
+    }
+}
+
+- (void)testRecoveryExpiresPriorFilesBeforeANewProcessError {
+    long long start = [FTDateUtil.processStartTimestamp ft_nanosecondTimeStamp] / NSEC_PER_MSEC;
+    FTReplayTestErrorHistory *history = [FTReplayTestErrorHistory new];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        [self stagePayload:[@"old" dataUsingEncoding:NSUTF8StringEncoding] inDirectory:dirs.errorSampled epochMillis:start - 5000];
+    }
+    [self.sharedStorage restoreCachedDataWithErrorHandler:history];
+    [self.sharedStorage enqueueError:[self errorAt:start + 1000]];
+    [self drainFiles];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        XCTAssertEqual(dirs.errorSampled.files.count + dirs.granted.files.count, 0u);
+    }
+}
+
+- (void)testRestartReadsNewlyPersistedTimelineWithoutReplayingEveryNotice {
+    long long time = [FTDateUtil.processStartTimestamp ft_nanosecondTimeStamp] / NSEC_PER_MSEC + 10000;
+    FTReplayTestErrorHistory *history = [FTReplayTestErrorHistory new];
+    [self.sharedStorage restoreCachedDataWithErrorHandler:history];
+    [self drainFiles];
+    NSData *payload = [self segment:@"A" timestamps:@[@(time - 5000)]];
+    [self stagePayload:payload inDirectory:self.records.errorSampled epochMillis:time - 5000];
+    history.persistedError = time * NSEC_PER_MSEC;
+    [self.sharedStorage restoreCachedDataWithErrorHandler:history];
+    [self drainFiles];
+    XCTAssertEqualObjects([self payloads:self.records.granted], @[payload]);
+}
+
+- (void)testExternalImageUsesOrdinaryDirectoryDuringErrorSampling {
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.sessionReplaySamplingRate = 0;
+    config.sessionReplayOnErrorSamplingRate = 100;
+    config.startRecordingImmediately = NO;
+    [self.replay startWithSessionReplayConfig:config];
+    [FTModuleManager.sharedInstance syncProcess];
+    [self drainMainQueue];
+    FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
+    FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+    [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"A", FT_KEY_VIEW_ID:@"view-A"}];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateError);
+    dispatch_queue_t processors = [feature valueForKey:@"processorsQueue"];
+    XCTAssertTrue([coordinator.currentSamplingContext[@"sampled"] boolValue]);
+    XCTAssertTrue([coordinator.currentSamplingContext[FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY] boolValue]);
+    XCTAssertEqualObjects(self.replay.currentExternalRUMContext[FTSessionReplayRUMContextViewIDKey], @"view-A");
+    NSData *bytes = [@"image" dataUsingEncoding:NSUTF8StringEncoding];
+    [self.replay saveExternalImageResourceData:bytes mimeType:@"image/png"];
+    dispatch_sync(processors, ^{});
+    [self drainFiles];
+    XCTAssertEqual(self.resources.errorSampled.files.count, 0u);
+    NSArray *entries = [self payloads:self.resources.granted];
+    XCTAssertEqual(entries.count, 1u);
+    if (entries.count) XCTAssertEqualObjects([[FTEnrichedResource alloc] initWithData:entries.firstObject].data, bytes);
+}
+
+- (void)testErrorSamplingPromotesResourcesIndependentlyOfSegments {
+    long long now = (long long)(NSDate.date.timeIntervalSince1970 * 1000);
+    [self stagePayload:[self encodedResourceForApp:@"expired"]
+           inDirectory:self.resources.errorSampled epochMillis:now - 61000];
+    [self stagePayload:[self encodedResourceForApp:@"in-window"]
+           inDirectory:self.resources.errorSampled epochMillis:now - 1000];
+    [self stagePayload:[self encodedResourceForApp:@"after-error"]
+           inDirectory:self.resources.errorSampled epochMillis:now + 1000];
+    [self.sharedStorage enqueueError:[self errorAt:now]];
+    [self.sharedStorage enqueueError:[self errorAt:now]];
+    [self drainFiles];
+
+    XCTAssertEqual(self.records.granted.files.count, 0u);
+    XCTAssertEqual(self.resources.errorSampled.files.count, 1u);
+    XCTAssertEqual(self.resources.granted.files.count, 1u);
+    FTTLVReader *reader = [[FTTLVReader alloc] initWithStream:self.resources.granted.files.firstObject.stream];
+    NSData *payload = reader.all.firstObject.value;
+    XCTAssertNotNil(payload);
+    if (payload) XCTAssertEqualObjects([[FTEnrichedResource alloc] initWithData:payload].appId, @"in-window");
+}
+
+- (void)testFeatureStorageClearOrdersDeletionWithWritesOnItsFileQueue {
+    id<FTWriter> writer = [self.storage writerForSampleState:FTRecordingSampleStateNormal];
+    [writer write:[@"before cleanup" dataUsingEncoding:NSUTF8StringEncoding]];
+    [self drainFiles];
+    XCTAssertEqual(self.records.granted.files.count, 1u);
+
+    NSData *nextPayload = [@"after cleanup" dataUsingEncoding:NSUTF8StringEncoding];
+    dispatch_suspend(self.files);
+    @try {
+        XCTestExpectation *returned = [[XCTestExpectation alloc] initWithDescription:@"Feature storage clear returned"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            [self.storage clearAllData];
+            [returned fulfill];
+        });
+        XCTAssertEqual([XCTWaiter waitForExpectations:@[returned] timeout:2], XCTWaiterResultCompleted);
+        XCTAssertEqual(self.records.granted.files.count, 1u);
+        [writer write:nextPayload];
+    } @finally {
+        dispatch_resume(self.files);
+    }
+
+    [self drainFiles];
+    NSArray<FTFile *> *files = self.records.granted.files;
+    XCTAssertEqual(files.count, 1u);
+    if (files.count != 1) return;
+    FTTLVReader *reader = [[FTTLVReader alloc] initWithStream:files.firstObject.stream];
+    NSArray<FTTLV *> *entries = reader.all;
+    XCTAssertEqual(entries.count, 1u);
+    XCTAssertEqualObjects(entries.firstObject.value, nextPayload);
+}
+
+- (void)testActiveClearResetsScheduledImagesAndPreservesRecording {
+    [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
+    [self drainFiles];
+    [FTModuleManager.sharedInstance syncProcess];
+    [self drainMainQueue];
+
+    NSDictionary *features = [self.replay valueForKey:@"features"];
+    FTSessionReplayFeature *feature = features[@"session-replay"];
+    FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+    FTReplayTestScheduler *scheduler = [FTReplayTestScheduler new];
+    FTReplayContextRecorder *recorder = [FTReplayContextRecorder new];
+    [coordinator.scheduler stop];
+    coordinator.scheduler = scheduler;
+    coordinator.recorder = recorder;
+    [coordinator handleRUMContextMessage:@{
+        FT_APP_ID: @"app", FT_RUM_KEY_SESSION_ID: @"session", FT_KEY_VIEW_ID: @"view"
+    }];
+    [scheduler.queue drain];
+    XCTAssertTrue(scheduler.running);
+
+    NSDictionary *stores = [self.replay valueForKey:@"stores"];
+    id recordStore = stores[@"session-replay"];
+    id resourceStore = stores[@"session-replay-resources"];
+    FTFeatureUpload *recordsUploader = [recordStore valueForKey:@"upload"];
+    FTFeatureUpload *resourcesUploader = [resourceStore valueForKey:@"upload"];
+    XCTAssertNotNil(recordsUploader);
+    XCTAssertNotNil(resourcesUploader);
+    FTFeatureStorage *registeredResourceStorage = [resourceStore valueForKey:@"storage"];
+    XCTAssertEqual(registeredResourceStorage.resourceAvailabilityStore, self.sharedStorage.resourceAvailabilityStore);
+    XCTAssertEqual([resourcesUploader valueForKey:@"resourceAvailabilityStore"], self.sharedStorage.resourceAvailabilityStore);
+
+    FTSessionReplayTouches *touches = [coordinator valueForKey:@"touches"];
+    NSMutableArray *bufferedTouches = [touches valueForKey:@"touches"];
+    [bufferedTouches addObject:[FTTouchCircle new]];
+    dispatch_sync(self.files, ^{
+        [[registeredResourceStorage valueForKey:@"scheduledIdentifiers"] addObject:@"old-resource"];
+    });
+    FTFeatureStorage *registeredStorage = [recordStore valueForKey:@"storage"];
+    id<FTWriter> activeWriter = [registeredStorage writerForSampleState:FTRecordingSampleStateNormal];
+    NSData *oldPayload = [@"old" dataUsingEncoding:NSUTF8StringEncoding];
+    [activeWriter write:oldPayload];
+    [self drainFiles];
+    XCTAssertEqual(self.records.granted.files.count, 1u);
+
+    NSUInteger storageCreations = self.sharedStorage.storageCreations;
+    NSData *newPayload = [@"written after cleanup" dataUsingEncoding:NSUTF8StringEncoding];
+    [self.replay clearAllSessionReplayData];
+    [activeWriter write:newPayload];
+    [self drainFiles];
+    XCTAssertEqual(self.sharedStorage.storageCreations, storageCreations);
+    XCTAssertEqual([recordStore valueForKey:@"upload"], recordsUploader);
+    XCTAssertEqual([resourceStore valueForKey:@"upload"], resourcesUploader);
+    [self drainMainQueue];
+    [scheduler.queue drain];
+
+    XCTAssertEqual([recordStore valueForKey:@"upload"], recordsUploader);
+    XCTAssertEqual([resourceStore valueForKey:@"upload"], resourcesUploader);
+    XCTAssertEqualObjects([recordsUploader valueForKey:@"cancelled"], @NO);
+    XCTAssertEqualObjects([resourcesUploader valueForKey:@"cancelled"], @NO);
+    XCTAssertEqualObjects([registeredResourceStorage valueForKey:@"scheduledIdentifiers"], [NSSet set]);
+    XCTAssertEqual(bufferedTouches.count, 1u);
+    XCTAssertEqual(recorder.fullSnapshotRequests, 0u);
+    XCTAssertTrue(scheduler.running);
+    XCTAssertEqual(recorder.captures.count, 0u);
+
+    XCTAssertEqual(self.records.granted.files.count, 1u);
+    FTTLVReader *reader = [[FTTLVReader alloc] initWithStream:self.records.granted.files.firstObject.stream];
+    NSArray<FTTLV *> *entries = reader.all;
+    XCTAssertEqual(entries.count, 1u);
+    XCTAssertEqualObjects(entries.firstObject.value, newPayload);
+
+    scheduler.capture();
+    XCTAssertEqual(recorder.captures.count, 1u);
+    [self.replay shutDown];
+    [scheduler.queue drain];
+}
+
+- (void)testLocalImageWritesAreNotRestoredAsServerConfirmations {
+    FTEnrichedResource *asset = [self resourceForApp:@"app"];
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:self.resourceStorage
+        sampleStateProvider:^{ return FTRecordingSampleStateNormal; }];
+    [self drainFiles];
+    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope];
+    dispatch_apply(10, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t index) {
+        [writer write:@[asset]];
+    });
+    [self drainFiles];
+    XCTAssertEqual([[[FTTLVReader alloc] initWithStream:self.resources.granted.files.firstObject.stream] all].count, 1u);
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:
+        [self.root.url URLByAppendingPathComponent:@"ft-resource-availability.json"].path]);
+    NSString *legacy = [NSString stringWithFormat:@"%d/session-replay-resources/ft-known-resources", DataStoreDefaultKeyVersion];
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:[self.root.url URLByAppendingPathComponent:legacy].path]);
+
+    FTFeatureStorage *fresh = [self.sharedStorage storageForFeature:@"session-replay-resources" performance:self.performance];
+    FTFeatureScope *nextScope = [[FTFeatureScope alloc] initWithStorage:fresh
+        sampleStateProvider:^{ return FTRecordingSampleStateNormal; }];
+    FTResourcesWriter *restarted = [[FTResourcesWriter alloc] initWithFeatureScope:nextScope];
+    [restarted write:@[asset]];
+    [self drainFiles];
+    NSUInteger total = 0;
+    for (FTFile *file in self.resources.granted.files) {
+        total += [[FTTLVReader alloc] initWithStream:file.stream].all.count;
+    }
+    XCTAssertEqual(total, 2u);
+}
+
+- (void)testFailedResourceAppendCanRetryWithoutWaitingForReceipt {
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:self.resourceStorage
+        sampleStateProvider:^{ return FTRecordingSampleStateNormal; }];
+    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope];
+    FTEnrichedResource *asset = [self resourceForApp:@"app"];
+    NSMutableArray *receipts = [NSMutableArray new];
+    void (^submit)(void) = ^{
+        [writer writeAdmittedResource:asset admission:^BOOL{ return YES; }
+            completion:^(BOOL ok) { [receipts addObject:@(ok)]; }];
+    };
+    // Hold receipts until both the failure and the new registration have completed.
+    [self.resourceStorage performContextOperation:^{
+        asset.data = [NSMutableData dataWithLength:FT_MAX_DATA_LENGTH + 1];
+        submit();
+        [self.resourceStorage updateSampleState:FTRecordingSampleStateError];
+        [self.resourceStorage updateSampleState:FTRecordingSampleStateNormal];
+        asset.data = [@"retry" dataUsingEncoding:NSUTF8StringEncoding];
+        submit();
+        [self drainFiles];
+        XCTAssertEqual(receipts.count, 0u);
+    }];
+    [self.resourceStorage performContextOperation:^{}];
+    submit();
+    [self drainFiles];
+    [self.resourceStorage performContextOperation:^{}];
+    XCTAssertEqualObjects(receipts, (@[@NO, @YES, @YES]));
+    XCTAssertEqual([[[FTTLVReader alloc] initWithStream:self.resources.granted.files.firstObject.stream] all].count, 1u);
+}
+
+- (void)clearRuntime:(FTRumSessionReplay *)runtime expecting:(BOOL)expected {
+    if (![runtime respondsToSelector:@selector(clearAllSessionReplayDataWithCompletion:)]) {
+        XCTFail(@"Missing clear completion");
+        return;
+    }
+    XCTestExpectation *finished = [self expectationWithDescription:@"Ordered deletion"];
+    finished.assertForOverFulfill = YES;
+    __block NSUInteger callbacks = 0;
+    [runtime clearAllSessionReplayDataWithCompletion:^(BOOL success) {
+        XCTAssertTrue(NSThread.isMainThread);
+        XCTAssertEqual(success, expected);
+        callbacks++;
+        [finished fulfill];
+    }];
+    XCTAssertEqual(callbacks, 0u);
+    [self waitForExpectations:@[finished] timeout:3];
+    [self drainMainQueue];
+    XCTAssertEqual(callbacks, 1u);
+}
+
+- (void)testClearFailureAttemptsRemainingPathsAndAllowsAccountSwitchAfterRetry {
+    [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
+    [self writeErrorPair:@"A"];
+    FTSessionReplayFeature *old = [self.replay valueForKey:@"sessionReplayFeature"];
+    dispatch_queue_t processors = [old valueForKey:@"processorsQueue"];
+    [self.sharedStorage.resourceAvailabilityStore recordCheckResults:@{@"confirmed":@YES}
+        checkURL:[NSURL URLWithString:@"https://example.invalid/check"]];
+    [self drainFiles];
+    NSURL *snapshot = [self.root.url URLByAppendingPathComponent:@"ft-resource-availability.json"];
+    XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:snapshot.path]);
+    NSURL *saved = [self temporarilyBlockOpeningDirectory:self.records.pending];
+    dispatch_suspend(processors);
+    @try {
+        FTRecordingCoordinator *coordinator = [old valueForKey:@"recordingCoordinator"];
+        [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"A", FT_KEY_VIEW_ID:@"view-A"}];
+        [old writeExternalSegment:@"retired" viewID:@"view-A"];
+        NSString *identifier = [old saveExternalImageResourceData:[@"image" dataUsingEncoding:NSUTF8StringEncoding] mimeType:@"image/png"];
+        XCTAssertEqualObjects(identifier, @"78805a221a988e79ef3f42d7c5bfd418");
+        [self.replay shutDown];
+        [self clearRuntime:self.replay expecting:NO];
+        XCTAssertNil([self.replay valueForKey:@"sessionReplayFeature"]);
+        XCTAssertEqual(self.records.errorSampled.files.count, 0u);
+        XCTAssertEqual(self.resources.errorSampled.files.count, 0u);
+        XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:snapshot.path]);
+        [self restoreDirectory:self.records.pending from:saved];
+        [self clearRuntime:self.replay expecting:YES];
+        [self clearRuntime:self.replay expecting:YES];
+        [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
+    } @finally {
+        dispatch_resume(processors);
+    }
+    dispatch_sync(processors, ^{});
+    [self drainFiles];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        XCTAssertEqual(dirs.granted.files.count + dirs.pending.files.count, 0u);
+        XCTAssertEqual(dirs.errorSampled.files.count, 0u);
+    }
+}
+
+- (void)testFailedIndexDoesNotSkipConfirmationCleanupOrDisturbRUM {
+    FTRUMDependencies *dependencies = [FTRUMDependencies new];
+    dependencies.appId = @"app";
+    dependencies.sampleRate = 100;
+    FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
+    dependencies.writer = writer;
+    FTRUMManager *rum = [[FTRUMManager alloc] initWithRumDependencies:dependencies];
+    [rum startViewWithName:@"ordinary"];
+    [rum syncProcess];
+    [self.sharedStorage.resourceAvailabilityStore recordCheckResults:@{@"asset":@YES}
+        checkURL:[NSURL URLWithString:@"https://example.invalid/check"]];
+    [self drainFiles];
+    NSURL *index = [self.root.url URLByAppendingPathComponent:@"ft-resource-availability.json"];
+    XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:index.path]);
+    self.sharedStorage.failIndexRemoval = YES;
+    [self clearRuntime:self.replay expecting:NO];
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:index.path]);
+    self.sharedStorage.failIndexRemoval = NO;
+    [self clearRuntime:self.replay expecting:YES];
+    long long time = [NSDate.date ft_nanosecondTimeStamp];
+    [rum addErrorWithType:@"test" stateStr:@"run" message:@"After clear" stack:@"stack" property:nil time:time];
+    [rum syncProcess];
+    XCTAssertEqual(writer.lastError.time, time);
+    XCTAssertEqualObjects(writer.lastError.tags[FT_KEY_VIEW_NAME], @"ordinary");
+    [rum shutDown];
+}
+
+- (void)testClearContinuesWhenGrantedDirectoryCannotOpen {
+    [self writeErrorPair:@"A"];
+    NSURL *saved = [self temporarilyBlockOpeningDirectory:self.records.granted];
+    [self clearRuntime:self.replay expecting:NO];
+    XCTAssertEqual(self.records.errorSampled.files.count, 0u);
+    XCTAssertEqual(self.resources.errorSampled.files.count, 0u);
+    [self restoreDirectory:self.records.granted from:saved];
+    [self clearRuntime:self.replay expecting:YES];
+}
+
+- (void)testClearAllowsOneFreshImageAppendForEachSelector {
+    [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
+    FTFeatureStorage *storage = [[self.replay valueForKey:@"stores"][@"session-replay-resources"] valueForKey:@"storage"];
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage
+        sampleStateProvider:^FTRecordingSampleState{ return FTRecordingSampleStateNormal; }];
+    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope];
+    FTEnrichedResource *image = [self resourceForApp:@"app"];
+    [writer write:@[image]];
+    [self drainFiles];
+    XCTAssertEqual([self payloads:self.resources.granted].count, 1u);
+    for (NSUInteger pass = 0; pass < 3; pass++) {
+        if (pass == 0) [self.replay clearAllSessionReplayData];
+        if (pass == 1) [self clearRuntime:self.replay expecting:YES];
+        if (pass == 2) [self.replay clearAllSessionReplayDataWithCompletion:nil];
+        [self drainFiles];
+        XCTAssertEqual([self payloads:self.resources.granted].count, 0u);
+        XCTAssertFalse([writer canSkipEncodingResource:image]);
+        [writer write:@[image, image]];
+        [self drainFiles];
+        XCTAssertEqual([self payloads:self.resources.granted].count, 1u);
+    }
+}
+
+- (void)testClearWorksBeforeInitializingReplay {
+    FTDirectory *coldRoot = [self.root createSubdirectoryWithPath:@"cold"];
+    FTCoreDirectory *core = [[FTCoreDirectory alloc] initWithDirectory:coldRoot];
+    FTFeatureDirectories *records = [core featureDirectoriesForFeatureName:@"session-replay"];
+    FTFeatureDirectories *resources = [core featureDirectoriesForFeatureName:@"session-replay-resources"];
+    FTDirectory *resourceIndexParent = [coldRoot createSubdirectoryWithPath:[NSString stringWithFormat:@"%d", DataStoreDefaultKeyVersion]];
+    NSURL *resourceIndex = [resourceIndexParent.url URLByAppendingPathComponent:@"session-replay-resources"];
+    NSData *payload = [@"cached" dataUsingEncoding:NSUTF8StringEncoding];
+    for (FTDirectory *directory in @[records.pending, records.granted, records.errorSampled,
+                                     resources.pending, resources.granted, resources.errorSampled]) {
+        XCTAssertTrue([payload writeToURL:[directory.url URLByAppendingPathComponent:@"cached"] atomically:YES]);
+        XCTAssertEqual(directory.files.count, 1u);
+    }
+    XCTAssertTrue([payload writeToURL:resourceIndex atomically:YES]);
+
+    FTRumSessionReplay *runtime = [FTReplayStartupTestRuntime new];
+    [runtime setValue:core forKey:@"coreDirectory"];
+    XCTAssertNil([runtime valueForKey:@"replayStorage"]);
+    [self clearRuntime:runtime expecting:YES];
+    FTReplayStorage *storage = [runtime valueForKey:@"replayStorage"];
+    dispatch_queue_t files = [storage valueForKey:@"filesQueue"];
+    XCTAssertNotNil(files);
+    if (!files) return;
+    dispatch_sync(files, ^{});
+    [self drainMainQueue];
+    for (FTDirectory *directory in @[records.pending, records.granted, records.errorSampled,
+                                     resources.pending, resources.granted, resources.errorSampled]) {
+        XCTAssertEqual(directory.files.count, 0u);
+    }
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:resourceIndex.path]);
+}
+
+// Keep the context queue occupied until the lifecycle call returns. The timeout
+// releases a regressed synchronous caller so both shutdown and restart are tested.
+- (void)checkBusyContextDuring:(NSString *)phase action:(dispatch_block_t)action beforeRelease:(dispatch_block_t)beforeRelease {
+    dispatch_queue_t context = [self.sharedStorage valueForKey:@"contextQueue"];
+    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+    dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+    __block BOOL completedWhileBusy = NO;
+    dispatch_async(context, ^{
+        dispatch_semaphore_signal(entered);
+        completedWhileBusy = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0;
+        if (beforeRelease) beforeRelease();
+    });
+    XCTAssertEqual(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)), 0L);
+    action();
+    dispatch_semaphore_signal(returned);
+    dispatch_sync(context, ^{});
+    XCTAssertTrue(completedWhileBusy, @"%@ waited for the Replay context queue", phase);
+}
+
+- (void)writePair:(NSString *)marker feature:(FTSessionReplayFeature *)feature {
+    FTRecordWriter *records = [[FTRecordWriter alloc] initWithFeatureScope:[feature valueForKey:@"recordScope"]];
+    FTResourcesWriter *images = [[FTResourcesWriter alloc] initWithFeatureScope:[feature valueForKey:@"resourceScope"]];
+    FTEnrichedResource *asset = [self resourceForApp:@"app"];
+    asset.identifier = marker;
+    asset.data = [marker dataUsingEncoding:NSUTF8StringEncoding];
+    [records write:[self segment:marker timestamps:@[@1234]] forceNewFile:YES];
+    [images write:@[asset]];
+}
+
+- (void)checkShutdownAndRestartWithBusyContext:(BOOL)throughCore {
+    FTSDKConfig *sdk = [[FTSDKConfig alloc] initWithDatakitUrl:@"http://127.0.0.1:9529"];
+    sdk.autoSync = NO;
+    sdk.enableDataFilter = NO;
+    self.replay = [FTReplayOfflineTestRuntime new];
+    [self.replay setValue:self.sharedStorage forKey:@"replayStorage"];
+    if (throughCore) [FTSDKAgent startWithConfigOptions:sdk];
+    @try {
+        FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+        config.startRecordingImmediately = NO;
+        config.sessionReplaySamplingRate = 100;
+        NSDictionary *view = @{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"session", FT_KEY_VIEW_ID:@"view-A"};
+        FTSessionReplayFeature *(^start)(void) = ^{
+            [self.replay startWithSessionReplayConfig:config];
+            FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
+            FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+            [coordinator handleRUMContextMessage:view];
+            XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNormal);
+            return feature;
+        };
+        FTSessionReplayFeature *old = start();
+        FTFeatureStorage *records = [old valueForKeyPath:@"recordScope.storage"];
+        FTFeatureStorage *images = [old valueForKeyPath:@"resourceScope.storage"];
+        id<FTWriter> recordProxy = [records writerForSampleState:FTRecordingSampleStateNormal];
+        id<FTWriter> imageProxy = [images writerForSampleState:FTRecordingSampleStateNormal];
+        [self writePair:@"before" feature:old];
+        [self drainFiles];
+        dispatch_semaphore_t releaseFiles = dispatch_semaphore_create(0);
+        dispatch_async(self.files, ^{
+            XCTAssertEqual(dispatch_semaphore_wait(releaseFiles, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)), 0L);
+        });
+        [self writePair:@"queued" feature:old];
+        [self checkBusyContextDuring:@"Shutdown" action:^{
+            if (throughCore) [FTSDKAgent shutDown];
+            else [self.replay shutDown];
+        } beforeRelease:^{
+            // Let already submitted work reach real writers before the context queue can drain.
+            dispatch_semaphore_signal(releaseFiles);
+            [self drainFiles];
+        }];
+        XCTAssertNil([self.replay valueForKey:@"sessionReplayFeature"]);
+        XCTAssertTrue(records.invalidated);
+        XCTAssertTrue(images.invalidated);
+        XCTAssertEqualObjects([self markers:self.records.granted], (@[@"before"]));
+        XCTAssertEqualObjects([self markers:self.resources.granted], (@[@"before"]));
+
+        __block FTSessionReplayFeature *fresh;
+        [self checkBusyContextDuring:@"Restart" action:^{
+            if (throughCore) [FTSDKAgent startWithConfigOptions:sdk];
+            fresh = start();
+        } beforeRelease:nil];
+        XCTAssertNotEqual(old, fresh);
+        [self writePair:@"late" feature:old];
+        [recordProxy write:[self segment:@"retired" timestamps:@[@1234]]];
+        [imageProxy write:[self encodedResourceForApp:@"app"]];
+        [self writePair:@"fresh" feature:fresh];
+        [self drainFiles];
+        for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+            XCTAssertEqualObjects([self markers:dirs.granted], (@[@"before", @"fresh"]));
+            XCTAssertEqual(dirs.pending.files.count + dirs.errorSampled.files.count, 0u);
+        }
+    } @finally {
+        if (throughCore) [FTSDKAgent shutDown];
+    }
+}
+
+- (void)testReplayShutdownAndRestartWithBusyContext {
+    [self checkShutdownAndRestartWithBusyContext:NO];
+}
+
+- (void)testCoreShutdownAndRestartWithBusyContext {
+    [self checkShutdownAndRestartWithBusyContext:YES];
+}
+
+- (void)testClearWorksAfterShutdown {
+    [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
+    [self drainFiles];
+    NSDictionary *stores = [self.replay valueForKey:@"stores"];
+    FTFeatureStorage *registeredStorage = [stores[@"session-replay"] valueForKey:@"storage"];
+    id<FTWriter> writer = [registeredStorage writerForSampleState:FTRecordingSampleStateNormal];
+    NSData *data = [@"old" dataUsingEncoding:NSUTF8StringEncoding];
+    [writer write:data];
+    [self drainFiles];
+    XCTAssertEqual(self.records.granted.files.count, 1u);
+    [(id<FTSessionReplayLifecycle>)self.replay shutDown];
+    [self clearRuntime:self.replay expecting:YES];
+    [self drainFiles];
+    [self drainMainQueue];
+    [writer write:data];
+    [self drainFiles];
+    XCTAssertTrue(registeredStorage.invalidated);
+    XCTAssertEqual(self.records.granted.files.count, 0u);
+    XCTAssertEqual(self.records.pending.files.count, 0u);
+    id<FTWriter> newWriter = [self.storage writerForSampleState:FTRecordingSampleStateNormal];
+    [newWriter write:[@"new" dataUsingEncoding:NSUTF8StringEncoding]];
+    [self drainFiles];
+    XCTAssertEqual(self.records.granted.files.count, 1u);
+}
+
+- (void)testErrorSamplingRetainsFileWhenMoveFails {
+    long long now = (long long)(NSDate.date.timeIntervalSince1970 * 1000);
+    NSData *segment = [self segment:@"A" timestamps:@[@(now-1000)]];
+    [self stagePayload:segment inDirectory:self.records.errorSampled epochMillis:now - 1000];
+    NSURL *destination = [NSURL fileURLWithPath:self.records.granted.url.path];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    XCTAssertTrue([manager removeItemAtURL:destination error:nil]);
+    XCTAssertTrue([[NSData data] writeToURL:destination atomically:YES]);
+    [self.sharedStorage enqueueError:[self errorAt:now]];
+    [self drainFiles];
+    XCTAssertEqual(self.records.errorSampled.files.count, 1u);
+
+    XCTAssertTrue([manager removeItemAtURL:destination error:nil]);
+    XCTAssertTrue([manager createDirectoryAtURL:destination withIntermediateDirectories:NO attributes:nil error:nil]);
+    [self.sharedStorage enqueueError:[self errorAt:now]];
+    [self drainFiles];
+    XCTAssertEqual(self.records.errorSampled.files.count, 0u);
+    XCTAssertEqual(self.records.granted.files.count, 1u);
 }
 @end

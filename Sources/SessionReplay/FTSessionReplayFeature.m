@@ -21,6 +21,7 @@
 #import "FTSegmentRequest.h"
 #import "FTPerformancePresetOverride.h"
 #import "FTSessionReplayCoreImports.h"
+
 #import "FTRecorder.h"
 #import "FTSessionReplayTouches.h"
 #import "FTWindowObserver.h"
@@ -34,9 +35,9 @@
 #import "FTSRRecord.h"
 #import "FTFileWriter.h"
 #import "FTFeatureStorage.h"
+#import "FTReplayStorage.h"
 #import "FTFeatureScope.h"
 #import "FTLimitedSizeSet.h"
-#import "FTWKWebViewHandler+SessionReplay.h"
 #import "FTScreenChangeScheduler.h"
 #import <CommonCrypto/CommonDigest.h>
 
@@ -56,7 +57,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
 @property (nonatomic, copy) NSString *lastViewID;
 @property (nonatomic, strong) FTLimitedSizeSet *needCheckSlots;
 @property (nonatomic, strong) FTRecordingCoordinator *recordingCoordinator;
-@property (nonatomic, strong) id<FTResourcesWriting> externalResourceWriter;
+@property (atomic, strong) id<FTResourcesWriting> externalResourceWriter;
 @property (nonatomic, copy) NSString *lastExternalViewID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *externalRecordsCountByViewID;
 
@@ -89,16 +90,15 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
             initWithMinimumInterval:captureInterval];
         __weak typeof(self) weakSelf = self;
         _recordingCoordinator = [[FTRecordingCoordinator alloc]initWithConfig:_config
-                                                               processorsQueue:_processorsQueue
                                                                      scheduler:scheduler
                                                                        touches:touches
-                                                      trackingConsentDidChange:^(FTTrackingConsent trackingConsent) {
+                                                         sampleStateDidChange:^(FTRecordingSampleState sampleState) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) {
                 return;
             }
-            [strongSelf.recordScope updateTrackingConsent];
-            [strongSelf.resourceScope updateTrackingConsent];
+            [strongSelf.recordScope updateSampleState];
+            [strongSelf.resourceScope updateSampleState];
         }];
         [[FTModuleManager sharedInstance] addMessageReceiver:self];
         [[FTModuleManager sharedInstance] registerService:NSProtocolFromString(@"FTSRWebTrackingProtocol") instance:self];
@@ -110,23 +110,23 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
     [registry setEnableHeatmap:self.config.enableHeatmap];
     [registry setHeatmapIdentifiers:@{}];
 }
--(void)startWithRecordStorage:(FTFeatureStorage *)recordStorage resourceStorage:(FTFeatureStorage *)resourceStorage resourceDataStore:(nullable id<FTDataStore>)dataStore{
+-(void)startWithRecordStorage:(FTFeatureStorage *)recordStorage resourceStorage:(FTFeatureStorage *)resourceStorage{
     [self configureHeatmapIdentifierRegistry];
     __weak typeof(self) weakSelf = self;
-    FTTrackingConsentProvider trackingConsentProvider = ^FTTrackingConsent{
+    FTRecordingSampleStateProvider sampleStateProvider = ^FTRecordingSampleState{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) {
-            return FTTrackingConsentNotGranted;
+        if (!strongSelf || strongSelf.recordingCoordinator.invalidated) {
+            return FTRecordingSampleStateNone;
         }
-        return strongSelf.recordingCoordinator.trackingConsent;
+        return strongSelf.recordingCoordinator.sampleState;
     };
-    FTFeatureScope *recordScope = [[FTFeatureScope alloc]initWithStorage:recordStorage trackingConsentProvider:trackingConsentProvider];
+    FTFeatureScope *recordScope = [[FTFeatureScope alloc]initWithStorage:recordStorage sampleStateProvider:sampleStateProvider];
     self.recordScope = recordScope;
-    FTFeatureScope *resourceScope = [[FTFeatureScope alloc]initWithStorage:resourceStorage trackingConsentProvider:trackingConsentProvider];
+    FTFeatureScope *resourceScope = [[FTFeatureScope alloc]initWithStorage:resourceStorage sampleStateProvider:sampleStateProvider];
     self.resourceScope = resourceScope;
 
-    FTResourcesWriter *resource = [[FTResourcesWriter alloc]initWithFeatureScope:resourceScope dataStore:dataStore];
-    self.externalResourceWriter = resource;
+    FTResourcesWriter *resource = [[FTResourcesWriter alloc]initWithFeatureScope:resourceScope];
+    self.externalResourceWriter = [[FTResourcesWriter alloc] initForExternalImagesWithFeatureScope:resourceScope];
     FTResourceProcessor *resourceProcessor = [[FTResourceProcessor alloc]initWithQueue:self.processorsQueue resourceWriter:resource];
     self.resourceProcessor = resourceProcessor;
     FTRecordWriter *recordWriter = [[FTRecordWriter alloc]initWithFeatureScope:recordScope];
@@ -136,8 +136,8 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
         FTRecorder *windowRecorder = [[FTRecorder alloc]initWithWindowObserver:self.windowObserver snapshotProcessor:srProcessor additionalNodeRecorders:self.config.additionalNodeRecorders enableSwiftUI:self.config.enableSwiftUI enableHeatmap:self.config.enableHeatmap];
         self.recordingCoordinator.recorder = windowRecorder;
     }
-    [self.recordScope updateTrackingConsent];
-    [self.resourceScope updateTrackingConsent];
+    [self.recordScope updateSampleState];
+    [self.resourceScope updateSampleState];
     [self.recordingCoordinator evaluateRecordingConditions];
     [self loadInitialRUMContext];
 }
@@ -182,6 +182,12 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
         [self handleWebViewSRMessage:message];
     }else if([key isEqualToString:FTMessageKeySRSampleRateUpdate]){
         [self handleSRSampleRateUpdateMessage];
+    }else if ([key isEqualToString:FTMessageKeyRumError]) {
+        // Decide on the bus. Resampling before the file queue runs must not change this decision.
+        FTRecordingCoordinator *coordinator = self.recordingCoordinator;
+        if (coordinator.sampleState == FTRecordingSampleStateError && !coordinator.invalidated) {
+            [self.replayStorage enqueueError:message];
+        }
     }
 }
 #pragma mark - deal receive message
@@ -207,7 +213,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
                     return;
                 }
                 [strongSelf.recordScope webViewEventWriteContext:^(FTFeatureContext *context, id<FTWriter> writer) {
-                    if (context.trackingConsent == FTTrackingConsentNotGranted) {
+                    if (!context.canWrite) {
                         return;
                     }
                     NSMutableDictionary *newEvent = [event mutableCopy];
@@ -221,7 +227,13 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
                     record.records = @[newEvent];
                     record.bindInfo = bindInfo;
                     NSData *data = [record toJSONData];
-                    [writer write:data forceNewFile:force];
+                    if (strongSelf.recordScope.managedByReplayStorage) {
+                        FTWriteWithAdmission(writer, data, force, ^BOOL{
+                            return strongSelf.recordScope.canWrite;
+                        }, nil);
+                    } else {
+                        [writer write:data forceNewFile:force];
+                    }
                     strongSelf.lastViewID = viewID;
                 }];
             }
@@ -352,7 +364,6 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
     return [object mutableCopy];
 }
 
-#pragma mark =========== External Session Replay ============
 - (void)setExternalRecorderActive:(BOOL)active {
     [self.recordingCoordinator setExternalRecorderActive:active];
 }
@@ -382,7 +393,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
 }
 
 - (NSDictionary *)currentExternalRUMContext {
-    if (self.recordScope.trackingConsent == FTTrackingConsentNotGranted) {
+    if (!self.recordScope.canWrite) {
         return nil;
     }
     return [self externalContextFromRUMContext:[self.recordingCoordinator.currentRUMContext copy]];
@@ -419,7 +430,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
             return;
         }
         [strongSelf.recordScope eventWriteContext:^(FTFeatureContext *context, id<FTWriter> writer) {
-            if (context.trackingConsent == FTTrackingConsentNotGranted) {
+            if (!context.canWrite) {
                 return;
             }
             BOOL force = strongSelf.lastExternalViewID == nil || ![strongSelf.lastExternalViewID isEqualToString:capturedViewID];
@@ -431,22 +442,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
 }
 
 - (NSString *)saveExternalImageResourceData:(NSData *)data mimeType:(NSString *)mimeType {
-    if (data.length == 0 || mimeType.length == 0 || !self.externalResourceWriter) {
-        return nil;
-    }
     NSDictionary *rumContext = [self.recordingCoordinator.currentRUMContext copy];
-    NSString *applicationID = rumContext[FT_APP_ID];
-    if (applicationID.length == 0 || self.resourceScope.trackingConsent == FTTrackingConsentNotGranted) {
-        return nil;
-    }
-    NSString *identifier = [self externalResourceIdentifierForData:data];
-    if (identifier.length == 0) {
-        return nil;
-    }
-    NSData *capturedData = [data copy];
-    NSString *capturedIdentifier = [identifier copy];
-    NSString *capturedApplicationID = [applicationID copy];
-    NSString *capturedMimeType = [mimeType copy];
     NSDictionary *candidateBindInfo = rumContext[FT_LINK_RUM_KEYS];
     NSMutableDictionary *filteredBindInfo = [NSMutableDictionary new];
     if ([candidateBindInfo isKindOfClass:NSDictionary.class]) {
@@ -456,18 +452,36 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
             }
         }
     }
-    NSDictionary *capturedBindInfo = [filteredBindInfo copy];
-    id<FTResourcesWriting> resourceWriter = self.externalResourceWriter;
+    __weak typeof(self) weakSelf = self;
+    return [self enqueueExternalImageData:data mimeType:mimeType applicationID:rumContext[FT_APP_ID]
+                                 bindInfo:filteredBindInfo admission:^BOOL{
+        return weakSelf.resourceScope.canWrite;
+    }];
+}
+
+// The caller needs a content identifier for its wireframe, independent of file I/O.
+- (NSString *)enqueueExternalImageData:(NSData *)data
+                             mimeType:(NSString *)mimeType
+                        applicationID:(NSString *)applicationID
+                             bindInfo:(NSDictionary *)bindInfo
+                            admission:(BOOL (^)(void))admission {
+    id<FTResourcesWriting> writer = self.externalResourceWriter;
+    if (![data isKindOfClass:NSData.class] || !data.length ||
+        ![mimeType isKindOfClass:NSString.class] || !mimeType.length ||
+        !applicationID.length || !admission || !admission() ||
+        ![writer respondsToSelector:@selector(writeAdmittedResource:admission:completion:)]) return nil;
+
+    FTEnrichedResource *resource = [FTEnrichedResource new];
+    resource.data = [data copy];
+    resource.identifier = [self externalResourceIdentifierForData:resource.data];
+    if (!resource.identifier.length) return nil;
+    resource.mimeType = [mimeType copy];
+    resource.appId = [applicationID copy];
+    resource.bindInfo = [bindInfo copy];
     dispatch_async(self.processorsQueue, ^{
-        FTEnrichedResource *resource = [[FTEnrichedResource alloc] init];
-        resource.identifier = capturedIdentifier;
-        resource.data = capturedData;
-        resource.appId = capturedApplicationID;
-        resource.mimeType = capturedMimeType;
-        resource.bindInfo = capturedBindInfo;
-        [resourceWriter writeExternalResourcesToNormalDirectory:@[resource]];
+        [writer writeAdmittedResource:resource admission:admission completion:^(BOOL persisted) {}];
     });
-    return identifier;
+    return resource.identifier;
 }
 
 - (NSString *)externalResourceIdentifierForData:(NSData *)data {

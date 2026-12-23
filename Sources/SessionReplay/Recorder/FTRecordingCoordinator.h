@@ -21,16 +21,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef NS_ENUM(NSInteger, FTRecordingSampleState) {
-    FTRecordingSampleStateNormal,
-    FTRecordingSampleStateError,
-    FTRecordingSampleStateNone
-};
-
 @class FTRecorder, FTSessionReplayConfig, FTSessionReplayTouches;
 @protocol FTScheduler;
 
-typedef void (^FTTrackingConsentChanged)(FTTrackingConsent trackingConsent);
+typedef void (^FTRecordingSampleStateChanged)(FTRecordingSampleState sampleState);
 
 @interface FTRecordingCoordinator : NSObject
 
@@ -38,13 +32,11 @@ typedef void (^FTTrackingConsentChanged)(FTTrackingConsent trackingConsent);
 @property (nonatomic, strong) id<FTScheduler> scheduler;
 @property (atomic, strong, readonly, nullable) NSDictionary *currentRUMContext;
 @property (nonatomic, assign, readonly) FTRecordingSampleState sampleState;
-@property (nonatomic, assign, readonly) FTTrackingConsent trackingConsent;
 
 - (instancetype)initWithConfig:(FTSessionReplayConfig *)config
-               processorsQueue:(dispatch_queue_t)processorsQueue
                      scheduler:(id<FTScheduler>)scheduler
                        touches:(FTSessionReplayTouches *)touches
-      trackingConsentDidChange:(nullable FTTrackingConsentChanged)trackingConsentDidChange;
+      sampleStateDidChange:(nullable FTRecordingSampleStateChanged)sampleStateDidChange;
 
 @property (atomic, assign, readonly) BOOL invalidated;
 - (void)invalidate;

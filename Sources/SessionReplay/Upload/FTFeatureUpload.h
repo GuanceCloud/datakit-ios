@@ -26,8 +26,9 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @protocol FTReader,FTFeatureRequestBuilder,FTDataStore,FTCacheWriter;
-@class FTPerformancePreset;
+@class FTPerformancePreset, FTResourceAvailabilityStore;
 @interface FTFeatureUpload : NSObject
+@property (atomic, copy, nullable) dispatch_block_t storageMaintenance;
 @property (nonatomic, assign) int maxBatchesPerUpload;
 - (void)cancel;
 
@@ -38,7 +39,8 @@ NS_ASSUME_NONNULL_BEGIN
                            requestBuilder:(id<FTFeatureRequestBuilder>)requestBuilder
                       maxBatchesPerUpload:(int)maxBatchesPerUpload
                               performance:(FTPerformancePreset *)performance
-                                  context:(nonnull NSDictionary *)context;
+                                  context:(NSDictionary *)context
+                resourceAvailabilityStore:(nullable FTResourceAvailabilityStore *)resourceAvailabilityStore;
 
 -(instancetype)initWithFeatureName:(NSString *)featureName
                         fileReader:(id<FTReader>)fileReader
@@ -51,7 +53,14 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface FTImageFeatureUpload : FTFeatureUpload
-
+- (instancetype)initWithFeatureName:(NSString *)featureName
+                         fileReader:(id<FTReader>)fileReader
+                        cacheWriter:(id<FTCacheWriter>)cacheWriter
+                     requestBuilder:(id<FTFeatureRequestBuilder>)requestBuilder
+                maxBatchesPerUpload:(int)maxBatchesPerUpload
+                        performance:(FTPerformancePreset *)performance
+                            context:(NSDictionary *)context
+          resourceAvailabilityStore:(nullable FTResourceAvailabilityStore *)resourceAvailabilityStore;
 @end
 NS_ASSUME_NONNULL_END
 

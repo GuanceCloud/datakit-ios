@@ -82,10 +82,9 @@
     FTSessionReplayTouches *touches = [[FTSessionReplayTouches alloc]initWithWindowObserver:[FTWindowObserver new]];
     FTRecordingCoordinator *coordinator = [[FTRecordingCoordinator alloc]
         initWithConfig:config
-        processorsQueue:dispatch_queue_create("com.ft.test.recording-coordinator", DISPATCH_QUEUE_SERIAL)
         scheduler:scheduler
         touches:touches
-        trackingConsentDidChange:nil];
+        sampleStateDidChange:nil];
     coordinator.recorder = [FTRecordingCoordinatorTestRecorder new];
     return coordinator;
 }

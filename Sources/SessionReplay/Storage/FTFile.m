@@ -36,14 +36,21 @@
     NSDate *date = [[[NSFileManager defaultManager] attributesOfItemAtPath:self.url.path error:&error] fileCreationDate];
     return date;
 }
-- (void)append:(NSData *)data{
-    NSError *error;
+- (void)append:(NSData *)data {
+    [self appendWithResult:data];
+}
+- (BOOL)appendWithResult:(NSData *)data {
+    NSError *error = nil;
     NSFileHandle *fileHandle = [NSFileHandle fileHandleForWritingToURL:self.url error:&error];
-    [fileHandle seekToEndReturningOffset:nil error:&error];
-    [fileHandle writeData:data error:&error];
-    [fileHandle closeAndReturnError:&error];
-    [FTDiagnosticsBridge record:(fileHandle && !error) ? @"storage_write" : @"discard" channel:@"replay"
-                          count:-1 bytes:(fileHandle && !error) ? data.length : -1 reason:@"file_append"];
+    BOOL written = fileHandle && !error;
+    if (written) written = [fileHandle seekToEndReturningOffset:nil error:&error];
+    if (written) written = [fileHandle writeData:data error:&error];
+    NSError *closeError = nil;
+    if (fileHandle) written = [fileHandle closeAndReturnError:&closeError] && written;
+    written = written && !error && !closeError;
+    [FTDiagnosticsBridge record:written ? @"storage_write" : @"discard" channel:@"replay"
+                          count:-1 bytes:written ? data.length : -1 reason:@"file_append"];
+    return written;
 }
 - (void)write:(NSData *)data{
     NSError *error;

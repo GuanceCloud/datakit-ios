@@ -300,6 +300,10 @@ allowedWebViewHostsString:(NSString *)hostsString
         FTInnerLogError(@"exception: %@",exception);
     }
 }
+- (long long)replayErrorTimestamp {
+    return [NSDate ft_currentNanosecondTimeStamp];
+}
+
 - (void)processWebViewBridgeEvent:(id)message
                            slotId:(int64_t)slotID
                          bindInfo:(FTBindInfo *)info{
@@ -399,7 +403,7 @@ allowedWebViewHostsString:(NSString *)hostsString
                     }
                 }else if ([measurement isEqualToString:FT_RUM_SOURCE_ERROR]){
                     [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeyRumError message:@{
-                        @"error_date":@([NSDate ft_currentNanosecondTimeStamp]),
+                        @"error_date":@([self replayErrorTimestamp]),
                         @"error_crash":@(NO)
                     } sync:NO];
                 }

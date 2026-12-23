@@ -35,6 +35,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (long long)size;
 - (void)append:(NSData *)data;
+@optional
+- (BOOL)appendWithResult:(NSData *)data;
 
 @end
 

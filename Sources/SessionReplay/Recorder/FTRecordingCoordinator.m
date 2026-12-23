@@ -26,17 +26,6 @@
 
 static NSString * const FTDefaultExternalRecorderOwner = @"external";
 
-static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState sampleState) {
-    switch (sampleState) {
-        case FTRecordingSampleStateNormal:
-            return FTTrackingConsentGranted;
-        case FTRecordingSampleStateError:
-            return FTTrackingConsentErrorSampled;
-        case FTRecordingSampleStateNone:
-            return FTTrackingConsentNotGranted;
-    }
-}
-
 @interface FTRecordingCoordinator()
 @property (nonatomic, strong) FTSessionReplayConfig *config;
 @property (nonatomic, strong) FTSessionReplayTouches *touches;
@@ -46,8 +35,7 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
 @property (atomic, assign) BOOL recordingEnabled;
 @property (nonatomic, copy, nullable) NSString *externalReplayViewID;
 @property (atomic, assign) BOOL invalidated;
-@property (nonatomic, copy, nullable) FTTrackingConsentChanged trackingConsentDidChange;
-@property (nonatomic, strong) dispatch_queue_t processorsQueue;
+@property (nonatomic, copy, nullable) FTRecordingSampleStateChanged sampleStateDidChange;
 @property (nonatomic, strong) NSMutableSet<NSString *> *activeExternalRecorderOwners;
 #if TARGET_OS_IOS
 // A claim can end before main observes it. Keep admission closed until main resets both monitors.
@@ -59,18 +47,16 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
 @synthesize sampleState = _sampleState;
 
 - (instancetype)initWithConfig:(FTSessionReplayConfig *)config
-               processorsQueue:(dispatch_queue_t)processorsQueue
                      scheduler:(id<FTScheduler>)scheduler
                        touches:(FTSessionReplayTouches *)touches
-      trackingConsentDidChange:(nullable FTTrackingConsentChanged)trackingConsentDidChange{
+      sampleStateDidChange:(nullable FTRecordingSampleStateChanged)sampleStateDidChange{
     self = [super init];
     if (self) {
         _config = config;
-        _processorsQueue = processorsQueue;
         _touches = touches;
         _recordingEnabled = config.startRecordingImmediately;
         _sampleState = FTRecordingSampleStateNone;
-        _trackingConsentDidChange = [trackingConsentDidChange copy];
+        _sampleStateDidChange = [sampleStateDidChange copy];
         _activeExternalRecorderOwners = [NSMutableSet set];
         __weak typeof(self) weakSelf = self;
         _touches.collectionAllowed = ^BOOL{
@@ -107,23 +93,17 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
     }
 }
 
-- (FTTrackingConsent)trackingConsent{
-    return self.invalidated ? FTTrackingConsentNotGranted : FTTrackingConsentFromSampleState(self.sampleState);
-}
-
 - (void)setSampleState:(FTRecordingSampleState)sampleState{
-    FTTrackingConsentChanged trackingConsentDidChange = nil;
-    FTTrackingConsent trackingConsent = FTTrackingConsentNotGranted;
+    FTRecordingSampleStateChanged sampleStateDidChange = nil;
     @synchronized (self) {
         if (self.invalidated || _sampleState == sampleState) {
             return;
         }
         _sampleState = sampleState;
-        trackingConsent = FTTrackingConsentFromSampleState(sampleState);
-        trackingConsentDidChange = [self.trackingConsentDidChange copy];
+        sampleStateDidChange = [self.sampleStateDidChange copy];
     }
-    if (trackingConsentDidChange) {
-        trackingConsentDidChange(trackingConsent);
+    if (sampleStateDidChange) {
+        sampleStateDidChange(sampleState);
     }
 }
 

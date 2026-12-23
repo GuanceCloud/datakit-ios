@@ -43,6 +43,11 @@
     }
     return self;
 }
+- (BOOL)clearAllDataOnFileQueue {
+    NSURL *index = [self.directory.url URLByAppendingPathComponent:self.directoryPath];
+    return [FTDirectory removeIndexAtURL:index];
+}
+
 - (void)removeValueForKey:(NSString *)key{
     __weak typeof(self) weakSelf = self;
     [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.queue operation:^{

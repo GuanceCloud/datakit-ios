@@ -19,6 +19,12 @@
 #import "FTDirectory.h"
 #import "FTFile.h"
 #import "FTSessionReplayCoreImports.h"
+
+static BOOL FTDirectoryIsMissing(NSError *error) {
+    return [error.domain isEqualToString:NSCocoaErrorDomain] &&
+           (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError);
+}
+
 @interface FTDirectory()
 @property (nonatomic, strong, readwrite) NSURL *url;
 
@@ -90,17 +96,59 @@
     }
     return array;
 }
-- (void)deleteAllFiles{
-    FTDirectory *temporaryDirectory = [[FTDirectory alloc]initWithSubdirectoryPath:[[NSUUID UUID] UUIDString]];
-    [self retry:3 delay:0.001 block:^(NSError **error) {
-        NSError *fileError;
-        [[NSFileManager defaultManager] replaceItemAtURL:self.url withItemAtURL:temporaryDirectory.url backupItemName:nil options:0 resultingItemURL:nil error:&fileError];
-        *error = fileError;
-    }];
-    if([[NSFileManager defaultManager] fileExistsAtPath:temporaryDirectory.url.path]){
-        NSError *error;
-        [[NSFileManager defaultManager] removeItemAtURL:temporaryDirectory.url error:&error];
++ (BOOL)removeIndexAtURL:(NSURL *)url {
+    if (!url) return NO;
+    NSError *error = nil;
+    return [NSFileManager.defaultManager removeItemAtURL:url error:&error] || FTDirectoryIsMissing(error);
+}
+
+- (BOOL)deleteAllFiles {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSError *attributesError = nil;
+    NSDictionary *attributes = [files attributesOfItemAtPath:self.url.path error:&attributesError];
+    if (!attributes) return FTDirectoryIsMissing(attributesError);
+    if (![attributes.fileType isEqualToString:NSFileTypeDirectory]) return NO;
+
+    FTDirectory *temporaryDirectory = [[FTDirectory alloc] initWithSubdirectoryPath:NSUUID.UUID.UUIDString];
+    if (temporaryDirectory) {
+        __block BOOL replaced = NO;
+        [self retry:3 delay:0.001 block:^(NSError **error) {
+            NSError *replaceError = nil;
+            replaced = [files replaceItemAtURL:self.url
+                                 withItemAtURL:temporaryDirectory.url
+                                backupItemName:nil
+                                       options:0
+                              resultingItemURL:nil
+                                         error:&replaceError];
+            *error = replaceError;
+        }];
+        [files removeItemAtURL:temporaryDirectory.url error:nil];
+        if (replaced) return YES;
     }
+
+    // A failed replacement can still leave an empty or already absent directory.
+    NSError *readError = nil;
+    NSArray<NSURL *> *entries = [files contentsOfDirectoryAtURL:self.url
+                                     includingPropertiesForKeys:nil
+                                                        options:0
+                                                          error:&readError];
+    if (entries) return entries.count == 0;
+    return FTDirectoryIsMissing(readError);
+}
+- (void)moveFile:(FTFile *)file admission:(BOOL (^)(void))admission {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *name = file.url.lastPathComponent;
+    NSURL *destination = [self.url URLByAppendingPathComponent:name];
+    if ([self hasFileWithName:name]) {
+        if ([files contentsEqualAtPath:file.url.path andPath:destination.path]) {
+            if (!admission || admission()) [file deleteFile];
+            return;
+        }
+        // Existing SDK versions could reuse a timestamp-only filename.
+        destination = [self.url URLByAppendingPathComponent:
+            [name stringByAppendingFormat:@"-%@", NSUUID.UUID.UUIDString]];
+    }
+    if (!admission || admission()) [files moveItemAtURL:file.url toURL:destination error:nil];
 }
 - (void)moveAllFilesToDestinationDirectory:(FTDirectory *)directory{
     [[self files] enumerateObjectsUsingBlock:^(FTFile * _Nonnull obj, NSUInteger idx, BOOL * _Nonnull stop) {

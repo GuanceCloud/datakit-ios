@@ -1,0 +1,429 @@
+//
+//  FTReplayStorage.m
+//  SessionReplay
+//
+/*
+ * This file is licensed under the Apache License Version 2.0.
+ * This file contains software derived from software developed at Datadog (https://www.datadoghq.com/).
+ * Copyright 2019-Present Datadog, Inc.
+ *
+ * Modifications Copyright 2021 Shanghai Guance Information Technology Co., Ltd.
+ * This file has been translated/adapted to Objective-C with project-specific changes.
+ */
+
+#import "FTReplayStorage.h"
+#if TARGET_OS_IOS || TARGET_OS_OSX
+
+#import "FTCoreDirectory.h"
+#import "FTDirectory.h"
+#import "FTFeatureDataStore.h"
+#import "FTFeatureDirectories.h"
+#import "FTFeatureStorage.h"
+#import "FTFile.h"
+#import "FTPerformancePreset.h"
+#import "FTSessionReplayCoreImports.h"
+#import "FTProcessSuddenTerminationControl.h"
+#import "FTResourceCheckRequest.h"
+#import "FTTLV.h"
+#import <CommonCrypto/CommonDigest.h>
+
+static const NSTimeInterval FTReplayErrorSamplingWindow = 60;
+static const NSTimeInterval FTReplayPreviousFatalRecoveryInterval = 3;
+static NSString * const FTReplayRecordsFeature = @"session-replay";
+static NSString * const FTReplayResourcesFeature = @"session-replay-resources";
+static const NSTimeInterval FTResourceConfirmationLifetime = 30 * 24 * 60 * 60;
+static const NSUInteger FTResourceCheckDestinationLength = 44; // SHA-256 encoded as base64.
+static NSString * const FTReplayResourceAvailabilityFile = @"ft-resource-availability.json";
+
+static NSString *FTResourceCheckDestination(NSURL *checkURL) {
+    NSData *urlData = [checkURL.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+    if (!urlData.length) return nil;
+    // The URL includes the Dataway token. Keep only its digest in the cache.
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(urlData.bytes, (CC_LONG)urlData.length, digest);
+    return [[NSData dataWithBytes:digest length:sizeof(digest)] base64EncodedStringWithOptions:0];
+}
+
+static BOOL FTResourceAvailabilityIsFresh(NSTimeInterval createdAt, NSTimeInterval now) {
+    return createdAt > 0 && createdAt <= now && now - createdAt < FTResourceConfirmationLifetime;
+}
+
+typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store);
+
+@interface FTResourceAvailabilityStore ()
+- (BOOL)clearSnapshotOnFileQueue;
+@end
+
+@implementation FTResourceAvailabilityStore {
+    // The file queue owns disk I/O. The confirmation lock protects memory shared with the uploader.
+    NSMutableDictionary<NSString *, NSString *> *_confirmations;
+    NSTimeInterval _createdAt;
+    NSMutableArray<FTResourceConfirmationUpdate> *_updatesWhileLoading;
+    BOOL _saveScheduled;
+    dispatch_queue_t _fileQueue;
+    FTFile *_snapshotFile;
+    FTResourceCheckRequest *_destinationRequest;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _confirmations = [NSMutableDictionary new];
+        _destinationRequest = [FTResourceCheckRequest new];
+    }
+    return self;
+}
+
+- (instancetype)initWithSnapshotURL:(NSURL *)snapshotURL queue:(dispatch_queue_t)queue {
+    self = [self init];
+    if (self) {
+        _snapshotFile = [[FTFile alloc] initWithUrl:snapshotURL];
+        _fileQueue = queue;
+        _updatesWhileLoading = [NSMutableArray new];
+        dispatch_async(queue, ^{ [self restoreSnapshotOnFileQueue]; });
+    }
+    return self;
+}
+
+- (NSURL *)currentCheckURL {
+    return _destinationRequest.absoluteURL;
+}
+
+- (NSTimeInterval)currentTime {
+    return NSDate.date.timeIntervalSince1970;
+}
+
+- (NSString *)currentDestination {
+    return FTResourceCheckDestination([self currentCheckURL]);
+}
+
+- (BOOL)containsResource:(NSString *)identifier {
+    return [self containsResource:identifier destination:self.currentDestination];
+}
+
+- (BOOL)containsResource:(NSString *)identifier destination:(NSString *)destination {
+    if (!destination) return NO;
+    @synchronized (_confirmations) {
+        return [_confirmations[identifier] isEqualToString:destination] &&
+            FTResourceAvailabilityIsFresh(_createdAt, [self currentTime]);
+    }
+}
+
+- (void)recordCheckResults:(NSDictionary<NSString *, NSNumber *> *)results checkURL:(NSURL *)checkURL {
+    if (!results.count) return;
+    NSString *destination = FTResourceCheckDestination(checkURL);
+    if (!destination) return;
+    @synchronized (_confirmations) {
+        if (_updatesWhileLoading) {
+            // Replay results in order after restore, including negatives for entries not yet loaded.
+            NSDictionary *capturedResults = [results copy];
+            [_updatesWhileLoading addObject:^BOOL(FTResourceAvailabilityStore *store) {
+                return [store applyCheckResults:capturedResults destination:destination];
+            }];
+            return;
+        }
+        if ([self applyCheckResults:results destination:destination]) [self scheduleSave];
+    }
+}
+
+// Called under the confirmation lock.
+- (BOOL)applyCheckResults:(NSDictionary<NSString *, NSNumber *> *)results destination:(NSString *)destination {
+    NSTimeInterval now = [self currentTime];
+    BOOL changed = _createdAt > 0 && !FTResourceAvailabilityIsFresh(_createdAt, now);
+    if (changed) {
+        [_confirmations removeAllObjects];
+        _createdAt = 0;
+    }
+    // Each entry describes the most recent positive for one resource. A response from a
+    // previous destination may cause a cache miss but cannot satisfy a different destination.
+    for (NSString *identifier in results) {
+        BOOL matches = [_confirmations[identifier] isEqualToString:destination];
+        if ([results[identifier] boolValue]) {
+            if (matches) continue;
+            if (!_createdAt) _createdAt = now;
+            _confirmations[identifier] = destination;
+            changed = YES;
+        } else if (matches) {
+            [_confirmations removeObjectForKey:identifier];
+            changed = YES;
+        }
+    }
+    return changed;
+}
+
+- (void)restoreSnapshotOnFileQueue {
+    long long size = _snapshotFile.size;
+    NSData *data = nil;
+    NSDictionary *entries = nil;
+    NSTimeInterval createdAt = 0;
+    if (size > 0 && (unsigned long long)size <= FT_MAX_DATA_LENGTH) {
+        data = [NSData dataWithContentsOfURL:_snapshotFile.url];
+        id stored = data.length && data.length <= FT_MAX_DATA_LENGTH ?
+            [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if ([stored isKindOfClass:NSDictionary.class] && [stored[@"version"] isEqual:@1] &&
+            [stored[@"createdAt"] isKindOfClass:NSNumber.class] && [stored[@"confirmations"] isKindOfClass:NSDictionary.class]) {
+            createdAt = [stored[@"createdAt"] doubleValue];
+            if (FTResourceAvailabilityIsFresh(createdAt, [self currentTime])) {
+                entries = stored[@"confirmations"];
+                for (NSString *identifier in entries) {
+                    id destination = entries[identifier];
+                    if (!identifier.length || ![destination isKindOfClass:NSString.class] ||
+                        [destination length] != FTResourceCheckDestinationLength) {
+                        entries = nil;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (data && !entries) [_snapshotFile deleteFile];
+
+    @synchronized (_confirmations) {
+        if (entries) {
+            _createdAt = createdAt;
+            [_confirmations addEntriesFromDictionary:entries];
+        }
+        BOOL changed = NO;
+        for (FTResourceConfirmationUpdate update in _updatesWhileLoading) {
+            if (update(self)) changed = YES;
+        }
+        _updatesWhileLoading = nil;
+        if (changed) [self scheduleSave];
+    }
+}
+
+// Called under the confirmation lock. Coalesce updates queued before the file queue takes its snapshot.
+- (void)scheduleSave {
+    if (!_snapshotFile || _saveScheduled) return;
+    _saveScheduled = YES;
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:_fileQueue operation:^{
+        NSDictionary *snapshot = nil;
+        @synchronized (self->_confirmations) {
+            self->_saveScheduled = NO;
+            if (FTResourceAvailabilityIsFresh(self->_createdAt, [self currentTime])) {
+                snapshot = @{@"version": @1, @"createdAt": @(self->_createdAt),
+                    @"confirmations": [self->_confirmations copy]};
+            }
+        }
+        if (!snapshot) return;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:snapshot options:0 error:nil];
+        if (data.length && data.length <= FT_MAX_DATA_LENGTH) [self->_snapshotFile write:data];
+    }];
+}
+
+- (BOOL)clearSnapshotOnFileQueue {
+    @synchronized (_confirmations) {
+        [_confirmations removeAllObjects];
+        _createdAt = 0;
+    }
+    return [FTDirectory removeIndexAtURL:_snapshotFile.url];
+}
+
+@end
+
+@interface FTReplayStorage ()
+@property (nonatomic, strong, readonly) FTCoreDirectory *directory;
+@property (nonatomic, strong, readonly) FTPerformancePreset *performance;
+@property (nonatomic, strong, readonly) dispatch_queue_t filesQueue;
+@property (nonatomic, strong, readonly) dispatch_queue_t contextQueue;
+// Recovery state is owned by filesQueue and lasts across recorder restarts.
+@property (nonatomic, assign) NSUInteger errorRevision;
+@property (nonatomic, assign) long long restoredTimeline;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *errorsDuringRecovery;
+@property (nonatomic, strong, nullable) id<FTSessionOnErrorDataHandler> previousFatalErrorHandler;
+@property (nonatomic, assign) NSTimeInterval previousFatalRecoveryDeadline;
+@property (nonatomic, assign) long long processStartNanoseconds;
+@end
+
+@implementation FTReplayStorage
+
+- (instancetype)initWithDirectory:(FTCoreDirectory *)directory
+                      performance:(FTPerformancePreset *)performance {
+    self = [super init];
+    if (self) {
+        _directory = directory;
+        _performance = performance;
+        _filesQueue = dispatch_queue_create("com.ft.file.readwrite", DISPATCH_QUEUE_SERIAL);
+        _contextQueue = dispatch_queue_create("com.ft.replay.context", DISPATCH_QUEUE_SERIAL);
+        NSURL *snapshotURL = [directory.directory.url URLByAppendingPathComponent:FTReplayResourceAvailabilityFile isDirectory:NO];
+        _resourceAvailabilityStore = snapshotURL ? [[FTResourceAvailabilityStore alloc] initWithSnapshotURL:snapshotURL queue:_filesQueue] :
+            [FTResourceAvailabilityStore new];
+    }
+    return self;
+}
+
+- (FTFeatureStorage *)storageForFeature:(NSString *)name performance:(FTPerformancePreset *)performance {
+    FTFeatureDirectories *directories = [self.directory featureDirectoriesForFeatureName:name];
+    if (!directories) return nil;
+    FTResourceAvailabilityStore *availability = [name isEqualToString:FTReplayResourcesFeature] ? self.resourceAvailabilityStore : nil;
+    FTFeatureStorage *store = [[FTFeatureStorage alloc] initWithFeatureName:name
+                                                  queue:self.filesQueue
+                                           contextQueue:self.contextQueue
+                                            directories:directories
+                                            performance:performance
+                               managedByReplayStorage:YES
+                               resourceAvailabilityStore:availability];
+    __weak typeof(self) weakSelf = self;
+    store.errorRevision = ^NSUInteger{ return weakSelf.errorRevision; };
+    return store;
+}
+
+- (id<FTDataStore>)dataStoreForFeature:(NSString *)name {
+    return [[FTFeatureDataStore alloc] initWithFeature:name queue:self.filesQueue directory:self.directory.directory];
+}
+
+- (void)enqueueError:(NSDictionary *)error {
+    NSNumber *errorTimestamp = error[@"error_date"];
+    if (![errorTimestamp isKindOfClass:NSNumber.class] || errorTimestamp.longLongValue <= 0) return;
+    long long timestamp = errorTimestamp.longLongValue;
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
+        self.errorRevision++;
+        // A fresh error must not claim old files before fatal recovery and startup cleanup.
+        [self recoverPreviousFatalErrorIfReady];
+        if (self.previousFatalErrorHandler) {
+            [self.errorsDuringRecovery addObject:@(timestamp)];
+        } else {
+            [self promoteErrorSampledFilesAt:timestamp];
+        }
+    }];
+}
+
+- (void)promoteErrorSampledFilesAt:(long long)timestamp {
+    for (NSString *name in @[FTReplayRecordsFeature, FTReplayResourcesFeature]) {
+        FTFeatureDirectories *directories = [self.directory featureDirectoriesForFeatureName:name];
+        [self promoteFrom:directories.errorSampled to:directories.granted atNanoseconds:timestamp];
+    }
+}
+
+- (void)promoteFrom:(FTDirectory *)cache to:(FTDirectory *)destination atNanoseconds:(long long)timestamp {
+    // File names carry whole milliseconds. Round back to that precision before
+    // comparing with the original nanosecond event to avoid shifting either endpoint.
+    long long end = timestamp / NSEC_PER_MSEC + (timestamp % NSEC_PER_MSEC != 0);
+    long long start = end - (long long)(FTReplayErrorSamplingWindow * 1000);
+    for (FTFile *file in cache.files) {
+        long long created = llround(file.fileCreationDate.timeIntervalSince1970 * 1000);
+        if (created < start) {
+            [file deleteFile];
+        } else if (created < end) {
+            [destination moveFile:file admission:nil];
+        }
+    }
+}
+
+- (void)restoreCachedDataWithErrorHandler:(id<FTSessionOnErrorDataHandler>)errorHandler {
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
+        long long persisted = [errorHandler getErrorTimeLineFromFileCache];
+        if (persisted > 0 && persisted != self.restoredTimeline) {
+            [self promoteErrorSampledFilesAt:persisted];
+            self.restoredTimeline = persisted;
+        }
+        if (!self.processStartNanoseconds) {
+            self.processStartNanoseconds = [[FTDateUtil processStartTimestamp] ft_nanosecondTimeStamp];
+            self.previousFatalErrorHandler = errorHandler;
+            self.previousFatalRecoveryDeadline = [self previousErrorRecoveryUptime] + FTReplayPreviousFatalRecoveryInterval;
+            if (errorHandler) {
+                [self recoverPreviousFatalErrorIfReady];
+                if (self.previousFatalErrorHandler) {
+                    self.errorsDuringRecovery = [NSMutableArray new];
+                    [self scheduleFatalRecovery];
+                }
+            } else {
+                [self finishPreviousProcessRecovery];
+            }
+        }
+    }];
+}
+
+- (NSTimeInterval)previousErrorRecoveryUptime {
+    return [FTDateUtil systemUptime];
+}
+
+// Poll at the baseline one-second intervals without holding the shared file queue.
+- (void)scheduleFatalRecovery {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), self.filesQueue, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf.previousFatalErrorHandler) return;
+        [FTProcessSuddenTerminationControl.sharedControl performProtectedOperation:^{
+            [strongSelf recoverPreviousFatalErrorIfReady];
+            if (strongSelf.previousFatalErrorHandler) [strongSelf scheduleFatalRecovery];
+        }];
+    });
+}
+
+- (void)recoverPreviousFatalErrorIfReady {
+    id<FTSessionOnErrorDataHandler> handler = self.previousFatalErrorHandler;
+    if (!handler) return;
+    long long fatal = [handler getLastProcessFatalErrorTime];
+    if (fatal == -1 && [self previousErrorRecoveryUptime] < self.previousFatalRecoveryDeadline) return;
+    if (fatal > 0 && fatal != self.restoredTimeline) [self promoteErrorSampledFilesAt:fatal];
+    self.previousFatalErrorHandler = nil;
+    [self finishPreviousProcessRecovery];
+}
+
+- (void)finishPreviousProcessRecovery {
+    NSDate *start = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)self.processStartNanoseconds / NSEC_PER_SEC];
+    for (NSString *name in @[FTReplayRecordsFeature, FTReplayResourcesFeature]) {
+        FTFeatureDirectories *dirs = [self.directory featureDirectoriesForFeatureName:name];
+        [self discardFilesInDirectory:dirs.errorSampled before:start];
+    }
+    for (NSNumber *timestamp in self.errorsDuringRecovery) {
+        [self promoteErrorSampledFilesAt:timestamp.longLongValue];
+    }
+    self.errorsDuringRecovery = nil;
+}
+
+- (void)enqueueMaintenanceForFeature:(NSString *)name {
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
+        [self recoverPreviousFatalErrorIfReady];
+        FTFeatureDirectories *directories = [self.directory featureDirectoriesForFeatureName:name];
+        if (!self.previousFatalErrorHandler) {
+            NSDate *errorCutoff = [NSDate dateWithTimeIntervalSinceNow:-FTReplayErrorSamplingWindow];
+            [self discardFilesInDirectory:directories.errorSampled before:errorCutoff];
+        }
+    }];
+}
+
+- (void)discardFilesInDirectory:(FTDirectory *)directory before:(NSDate *)cutoff {
+    for (FTFile *file in directory.files) {
+        if ([file.fileCreationDate compare:cutoff] == NSOrderedAscending) [file deleteFile];
+    }
+}
+
+- (void)clearAllData:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages
+          completion:(void (^)(BOOL))completion {
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
+        BOOL success = YES;
+        [self.errorsDuringRecovery removeAllObjects];
+        for (NSString *name in @[FTReplayRecordsFeature, FTReplayResourcesFeature]) {
+            @try {
+                FTFeatureStorage *storage = registeredStorages[name];
+                if (storage) {
+                    success &= [storage clearAllDataOnFileQueue];
+                } else {
+                    NSURL *url = [self.directory.directory.url URLByAppendingPathComponent:name isDirectory:YES];
+                    success &= [FTFeatureStorage clearReplayFilesAtURL:url];
+                }
+            } @catch (NSException *exception) {
+                success = NO;
+            }
+        }
+        @try {
+            FTFeatureDataStore *index = (FTFeatureDataStore *)[self dataStoreForFeature:FTReplayResourcesFeature];
+            success &= [index clearAllDataOnFileQueue];
+        } @catch (NSException *exception) {
+            success = NO;
+        }
+        @try {
+            success &= [self.resourceAvailabilityStore clearSnapshotOnFileQueue];
+        } @catch (NSException *exception) {
+            success = NO;
+        }
+        if (!success) FTInnerLogError(@"[Session Replay] Failed to clear local data.");
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(success); });
+    }];
+}
+
+@end
+
+#endif

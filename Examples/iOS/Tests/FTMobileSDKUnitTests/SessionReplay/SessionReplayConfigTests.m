@@ -209,7 +209,7 @@ static FTFeatureStorage *FTMakeSessionReplayFeatureStorage(NSString *name) {
     FTFeatureStorage *recordStorage = FTMakeSessionReplayFeatureStorage(@"session-replay-records");
     FTFeatureStorage *resourceStorage = FTMakeSessionReplayFeatureStorage(@"session-replay-resources");
 
-    [feature startWithRecordStorage:recordStorage resourceStorage:resourceStorage resourceDataStore:nil];
+    [feature startWithRecordStorage:recordStorage resourceStorage:resourceStorage];
 
     XCTAssertTrue(registry.enableHeatmap);
     XCTAssertEqual(registry.identifiers.count, 0);

@@ -32,7 +32,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable FTFile *)fileWithName:(NSString *)fileName;
 - (nullable FTDirectory *)createSubdirectoryWithPath:(NSString *)path;
 - (void)moveAllFilesToDestinationDirectory:(FTDirectory *)directory;
-- (void)deleteAllFiles;
+/// Moves a file into this directory, preserving distinct same-name files.
+- (void)moveFile:(FTFile *)file admission:(nullable BOOL (^)(void))admission;
+/// Returns whether the directory is empty or absent after the operation.
+- (BOOL)deleteAllFiles;
+/// Missing index files are already clear. Other access failures must be reported.
++ (BOOL)removeIndexAtURL:(NSURL *)url;
 @end
 
 NS_ASSUME_NONNULL_END

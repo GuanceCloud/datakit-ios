@@ -39,9 +39,32 @@ static long long const FTErrorSampledCacheWindowNanoseconds = 60LL * 1000LL * 10
 @property (nonatomic, copy) NSString *currentFileID;
 // Force change file for writing
 @property (atomic, assign) BOOL hasErrorForceUpdate;
+@property (nonatomic, assign) NSUInteger forceUpdateRevision;
 @property (nonatomic, weak, nullable) id<FTSessionOnErrorDataHandler> sessionOnErrorHandler;
 @end
 @implementation FTTmpCacheManager
+@synthesize hasErrorForceUpdate = _hasErrorForceUpdate;
+- (BOOL)hasErrorForceUpdate { @synchronized (self) { return _hasErrorForceUpdate; } }
+- (void)setHasErrorForceUpdate:(BOOL)value {
+    @synchronized (self) { _hasErrorForceUpdate = value; self.forceUpdateRevision++; }
+}
+- (void)writeAdmittedData:(NSData *)data forceNewFile:(BOOL)force
+               admission:(BOOL (^)(void))admission completion:(void (^)(BOOL))completion {
+    BOOL forceWrite;
+    NSUInteger revision;
+    @synchronized (self) { forceWrite = _hasErrorForceUpdate || force; revision = self.forceUpdateRevision; }
+    __weak typeof(self) weakSelf = self;
+    FTWriteWithAdmission(self.cacheWriter, data, forceWrite, admission, ^(BOOL appended) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (appended && strongSelf) {
+            @synchronized (strongSelf) {
+                // A newer error must keep its own force-file boundary.
+                if (strongSelf.forceUpdateRevision == revision) strongSelf.hasErrorForceUpdate = NO;
+            }
+        }
+        if (completion) completion(appended);
+    });
+}
 - (instancetype)initWithCacheFileWriter:(id<FTWriter>)cacheWriter cacheDirectory:(FTDirectory *)cacheDirectory directory:(FTDirectory *)directory queue:(dispatch_queue_t)queue{
     self = [super init];
     if (self) {

@@ -20,15 +20,23 @@
 
 NS_ASSUME_NONNULL_BEGIN
 @class FTEnrichedResource,FTFeatureScope;
-@protocol FTWriter,FTDataStore;
 @protocol FTResourcesWriting <NSObject>
 
 - (void)write:(NSArray<FTEnrichedResource*>*)resources;
-- (void)writeExternalResourcesToNormalDirectory:(NSArray<FTEnrichedResource*>*)resources;
 
+@optional
+/// Native fast path. No reservation is made until the file queue admits a write.
+- (BOOL)canSkipEncodingResource:(FTEnrichedResource *)resource;
+/// Shared resource route. Completion acknowledges admitted local append
+/// (or a deduplication hit for the same upload context).
+- (void)writeAdmittedResource:(FTEnrichedResource *)resource
+                   admission:(BOOL (^)(void))admission
+                  completion:(void (^)(BOOL persisted))completion;
 @end
 @interface FTResourcesWriter : NSObject<FTResourcesWriting>
-- (instancetype)initWithFeatureScope:(FTFeatureScope *)featureScope dataStore:(nullable id<FTDataStore>)dataStore;
+- (instancetype)initWithFeatureScope:(FTFeatureScope *)featureScope;
+/// External images share deduplication and consent but never wait for a Replay error.
+- (instancetype)initForExternalImagesWithFeatureScope:(FTFeatureScope *)featureScope;
 @end
 
 NS_ASSUME_NONNULL_END

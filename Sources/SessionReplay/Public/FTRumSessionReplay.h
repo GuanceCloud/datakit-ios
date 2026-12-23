@@ -23,11 +23,19 @@ NS_ASSUME_NONNULL_BEGIN
 @interface FTRumSessionReplay : NSObject
 
 /// Singleton
-+ (instancetype)sharedInstance NS_SWIFT_NAME(shared());;
++ (instancetype)sharedInstance NS_SWIFT_NAME(shared());
 
 /// Configure Config to enable Session Replay
 /// - Parameter config: Session Replay configuration items
 - (void)startWithSessionReplayConfig:(FTSessionReplayConfig *)config;
+
+/// Deletes local Replay files asynchronously. Available even before initialization or after shutdown.
+- (void)clearAllSessionReplayData;
+
+/// Deletes local Replay files and resource indexes in file queue order.
+/// The optional completion runs once on the main thread. Empty storage succeeds.
+/// Recording and uploads continue. Later writes can create new files.
+- (void)clearAllSessionReplayDataWithCompletion:(void (^ _Nullable)(BOOL success))completion;
 
 /// Resumes native view capture for an initialized Session Replay instance.
 /// Capture remains subject to sampling and framework recorder ownership.
@@ -39,6 +47,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Pauses native view capture. External recordings and uploads continue.
 /// Call on the main thread for immediate effect. Calls before initialization have no effect.
 - (void)stopRecording;
+
+/// Shuts down Session Replay without shutting down the main SDK or deleting local files.
+/// Calling this more than once is safe. To restart, call `startWithSessionReplayConfig:`.
+- (void)shutDown;
 
 @end
 

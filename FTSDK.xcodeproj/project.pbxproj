@@ -95,6 +95,7 @@
 		17018D4C2F50253200688324 /* FTSessionReplayPrivacyOverrides.m in Sources */ = {isa = PBXBuildFile; fileRef = 17018D0E2F50253200688324 /* FTSessionReplayPrivacyOverrides.m */; };
 		17018D4D2F50253200688324 /* FTUILabelRecorder.m in Sources */ = {isa = PBXBuildFile; fileRef = 17018C7B2F50253200688324 /* FTUILabelRecorder.m */; };
 		17018D4E2F50253200688324 /* FTFeatureStorage.m in Sources */ = {isa = PBXBuildFile; fileRef = 17018CE22F50253200688324 /* FTFeatureStorage.m */; };
+		6222FE5FB24F4B6AB6DBE04A /* FTReplayStorage.m in Sources */ = {isa = PBXBuildFile; fileRef = E25370BDAA4E4733A072FC00 /* FTReplayStorage.m */; };
 		17018D4F2F50253200688324 /* FTSRViewID.m in Sources */ = {isa = PBXBuildFile; fileRef = 17018CAE2F50253200688324 /* FTSRViewID.m */; };
 		17018D502F50253200688324 /* FTUITabBarRecorder.m in Sources */ = {isa = PBXBuildFile; fileRef = 17018C8B2F50253200688324 /* FTUITabBarRecorder.m */; };
 		17018D512F50253200688324 /* UITouch+FTIdentifier.m in Sources */ = {isa = PBXBuildFile; fileRef = 17018CC12F50253200688324 /* UITouch+FTIdentifier.m */; };
@@ -1196,6 +1197,8 @@
 		17018CE02F50253200688324 /* FTDirectory.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTDirectory.m; sourceTree = "<group>"; };
 		17018CE12F50253200688324 /* FTFeatureStorage.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTFeatureStorage.h; sourceTree = "<group>"; };
 		17018CE22F50253200688324 /* FTFeatureStorage.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTFeatureStorage.m; sourceTree = "<group>"; };
+		B59CE123BD1D4C08BF32800D /* FTReplayStorage.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTReplayStorage.h; sourceTree = "<group>"; };
+		E25370BDAA4E4733A072FC00 /* FTReplayStorage.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTReplayStorage.m; sourceTree = "<group>"; };
 		17018CE32F50253200688324 /* FTFile.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTFile.h; sourceTree = "<group>"; };
 		17018CE42F50253200688324 /* FTFile.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FTFile.m; sourceTree = "<group>"; };
 		17018CE52F50253200688324 /* FTFilesOrchestrator.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FTFilesOrchestrator.h; sourceTree = "<group>"; };
@@ -2051,6 +2054,8 @@
 				A1F0D1042FAB000100A0A001 /* FTFeatureScope.m */,
 				17018CE12F50253200688324 /* FTFeatureStorage.h */,
 				17018CE22F50253200688324 /* FTFeatureStorage.m */,
+				B59CE123BD1D4C08BF32800D /* FTReplayStorage.h */,
+				E25370BDAA4E4733A072FC00 /* FTReplayStorage.m */,
 				17018CE32F50253200688324 /* FTFile.h */,
 				17018CE42F50253200688324 /* FTFile.m */,
 				17018CE52F50253200688324 /* FTFilesOrchestrator.h */,
@@ -4205,6 +4210,7 @@
 				A1F0B2002FA9000100A0A001 /* FTFeatureDirectories.m in Sources */,
 				A1F0D1022FAB000100A0A001 /* FTFeatureScope.m in Sources */,
 				17018D4E2F50253200688324 /* FTFeatureStorage.m in Sources */,
+				6222FE5FB24F4B6AB6DBE04A /* FTReplayStorage.m in Sources */,
 				17018D2A2F50253200688324 /* FTFeatureUpload.m in Sources */,
 				17018D382F50253200688324 /* FTFile.m in Sources */,
 				17018D452F50253200688324 /* FTFileReader.m in Sources */,
@@ -4739,6 +4745,7 @@
 				HEADER_SEARCH_PATHS = (
 					"$(PROJECT_DIR)",
 					"$(PROJECT_DIR)/Sources/SessionReplay/Recorder/SRWireframe/ViewTreeSnapshot/AppKitViewsRecorder",
+					"$(PROJECT_DIR)/Sources/SessionReplay/Utilities",
 				);
 				INFOPLIST_FILE = Sources/Info.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2021 Guance. All rights reserved.";
@@ -4782,6 +4789,7 @@
 				HEADER_SEARCH_PATHS = (
 					"$(PROJECT_DIR)",
 					"$(PROJECT_DIR)/Sources/SessionReplay/Recorder/SRWireframe/ViewTreeSnapshot/AppKitViewsRecorder",
+					"$(PROJECT_DIR)/Sources/SessionReplay/Utilities",
 				);
 				INFOPLIST_FILE = Sources/Info.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2021 Guance. All rights reserved.";

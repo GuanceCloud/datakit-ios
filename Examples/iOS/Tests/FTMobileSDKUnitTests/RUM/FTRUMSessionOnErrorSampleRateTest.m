@@ -866,7 +866,7 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
 
     long long activeErrorTime = [NSDate ft_currentNanosecondTimeStamp];
     NSString *activeWindowFile = [self createErrorWindowCacheFileInContext:context errorTime:activeErrorTime offsetSeconds:-30];
-    [context.storage updateTrackingConsent:FTTrackingConsentErrorSampled];
+    [context.storage updateSampleState:FTRecordingSampleStateError];
     [self waitForStorageQueueDrain:context.storage];
     [self sendRumErrorAtTime:activeErrorTime storages:@[context.storage]];
     XCTAssertFalse([context.errorSampledDirectory hasFileWithName:activeWindowFile]);
@@ -874,7 +874,7 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
 
     long long inactiveErrorTime = activeErrorTime + 2LL * 1000LL * 1000LL * 1000LL;
     NSString *inactiveWindowFile = [self createErrorWindowCacheFileInContext:context errorTime:inactiveErrorTime offsetSeconds:-30];
-    [context.storage updateTrackingConsent:FTTrackingConsentGranted];
+    [context.storage updateSampleState:FTRecordingSampleStateNormal];
     [self waitForStorageQueueDrain:context.storage];
     [self sendRumErrorAtTime:inactiveErrorTime storages:@[context.storage]];
     XCTAssertTrue([context.errorSampledDirectory hasFileWithName:inactiveWindowFile]);
@@ -887,7 +887,7 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
     NSString *windowFile = [self createErrorWindowCacheFileInContext:context errorTime:errorTime offsetSeconds:-30];
 
     dispatch_suspend(context.storage.queue);
-    id<FTWriter> writer = [context.storage writerForTrackingConsent:FTTrackingConsentErrorSampled];
+    id<FTWriter> writer = [context.storage writerForSampleState:FTRecordingSampleStateError];
     XCTAssertNotNil(writer);
     [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeyRumError message:@{@"error_date":@(errorTime)} sync:YES];
     dispatch_resume(context.storage.queue);
@@ -895,12 +895,12 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
 
     XCTAssertFalse([context.errorSampledDirectory hasFileWithName:windowFile]);
     XCTAssertTrue([context.grantedDirectory hasFileWithName:windowFile]);
-    [context.storage updateTrackingConsent:FTTrackingConsentGranted];
+    [context.storage updateSampleState:FTRecordingSampleStateNormal];
 }
 
 - (void)testFeatureStorageWebViewGrantedWriterUsesWebPrefix{
     FTTestFeatureStorageContext *context = [self sessionReplayStorageContextWithName:@"session-replay-web-granted-prefix"];
-    id<FTWriter> writer = [context.storage webViewWriterForTrackingConsent:FTTrackingConsentGranted];
+    id<FTWriter> writer = [context.storage webViewWriterForSampleState:FTRecordingSampleStateNormal];
 
     [writer write:[@"web-granted" dataUsingEncoding:NSUTF8StringEncoding] forceNewFile:YES];
     [self waitForStorageQueueDrain:context.storage];
@@ -913,7 +913,7 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
 
 - (void)testFeatureStorageWebViewErrorSampledWriterUsesWebPrefix{
     FTTestFeatureStorageContext *context = [self sessionReplayStorageContextWithName:@"session-replay-web-cache-prefix"];
-    id<FTWriter> writer = [context.storage webViewWriterForTrackingConsent:FTTrackingConsentErrorSampled];
+    id<FTWriter> writer = [context.storage webViewWriterForSampleState:FTRecordingSampleStateError];
 
     [writer write:[@"web-error-sampled" dataUsingEncoding:NSUTF8StringEncoding] forceNewFile:YES];
     [self waitForStorageQueueDrain:context.storage];
@@ -922,17 +922,21 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
     XCTAssertEqual(files.count, 1);
     NSString *fileName = files.firstObject.url.lastPathComponent;
     XCTAssertTrue([fileName hasPrefix:@"w_"], @"fileName:%@", fileName);
-    [context.storage updateTrackingConsent:FTTrackingConsentGranted];
+    [context.storage updateSampleState:FTRecordingSampleStateNormal];
 }
 
 - (void)testSessionReplaySampleRateUpdateTogglesRecordAndResourceCacheWriters{
+    FTRemoteConfigModel *previous = FTRemoteConfigManager.sharedInstance.lastRemoteModel;
+    [self addTeardownBlock:^{
+        [FTRemoteConfigManager.sharedInstance setLastRemoteModel:previous];
+    }];
     FTSessionReplayConfig *config = [[FTSessionReplayConfig alloc] init];
     config.sampleRate = 0;
     config.sessionReplayOnErrorSampleRate = 100;
     FTSessionReplayFeature *feature = [[FTSessionReplayFeature alloc] initWithConfig:config];
     FTTestFeatureStorageContext *recordContext = [self sessionReplayStorageContextWithName:@"session-replay-record"];
     FTTestFeatureStorageContext *resourceContext = [self sessionReplayStorageContextWithName:@"session-replay-resource"];
-    [feature startWithRecordStorage:recordContext.storage resourceStorage:resourceContext.storage resourceDataStore:nil];
+    [feature startWithRecordStorage:recordContext.storage resourceStorage:resourceContext.storage];
 
     [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeyRUMContext message:@{
         FT_RUM_KEY_SESSION_ID:[NSUUID UUID].UUIDString
