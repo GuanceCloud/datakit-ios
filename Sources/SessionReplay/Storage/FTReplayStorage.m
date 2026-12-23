@@ -221,9 +221,16 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
 
 @end
 
+typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
+    FTPendingStorageUnchecked,
+    FTPendingStorageRetrying,
+    FTPendingStorageReady,
+};
+
 @interface FTReplayStorage ()
 @property (nonatomic, strong, readonly) FTCoreDirectory *directory;
 @property (nonatomic, strong, readonly) FTPerformancePreset *performance;
+@property (atomic, strong, readwrite) FTReplayAuthorizationState *authorizationState;
 @property (nonatomic, strong, readonly) dispatch_queue_t filesQueue;
 @property (nonatomic, strong, readonly) dispatch_queue_t contextQueue;
 // Recovery state is owned by filesQueue and lasts across recorder restarts.
@@ -233,16 +240,21 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
 @property (nonatomic, strong, nullable) id<FTSessionOnErrorDataHandler> previousFatalErrorHandler;
 @property (nonatomic, assign) NSTimeInterval previousFatalRecoveryDeadline;
 @property (nonatomic, assign) long long processStartNanoseconds;
+// Owned by filesQueue. Each Replay start resets consent and pending cleanup together.
+@property (nonatomic, assign) FTPendingStorageState pendingStorageState;
+// Owned by filesQueue. Keep writes closed until removal of pending data succeeds.
+@property (nonatomic, assign) BOOL revocationInProgress;
+@property (nonatomic, assign) FTReplayAuthorization authorizationAfterRevocation;
 @end
 
 @implementation FTReplayStorage
 
-- (instancetype)initWithDirectory:(FTCoreDirectory *)directory
-                      performance:(FTPerformancePreset *)performance {
+- (instancetype)initWithDirectory:(FTCoreDirectory *)directory performance:(FTPerformancePreset *)performance {
     self = [super init];
     if (self) {
         _directory = directory;
         _performance = performance;
+        _authorizationState = [FTReplayAuthorizationState new];
         _filesQueue = dispatch_queue_create("com.ft.file.readwrite", DISPATCH_QUEUE_SERIAL);
         _contextQueue = dispatch_queue_create("com.ft.replay.context", DISPATCH_QUEUE_SERIAL);
         NSURL *snapshotURL = [directory.directory.url URLByAppendingPathComponent:FTReplayResourceAvailabilityFile isDirectory:NO];
@@ -264,8 +276,18 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
                                managedByReplayStorage:YES
                                resourceAvailabilityStore:availability];
     __weak typeof(self) weakSelf = self;
+    store.currentAuthorization = ^FTReplayAuthorization{
+        FTReplayAuthorizationState *state = weakSelf.authorizationState;
+        return state ? state.authorization : FTReplayAuthorizationNotGranted;
+    };
+    store.canUsePendingFiles = ^BOOL{ return weakSelf.pendingStorageState == FTPendingStorageReady; };
     store.errorRevision = ^NSUInteger{ return weakSelf.errorRevision; };
     return store;
+}
+
+- (FTFeatureStorage *)storageForFeature:(NSString *)name
+                     registeredStorages:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages {
+    return registeredStorages[name] ?: [self storageForFeature:name performance:self.performance];
 }
 
 - (id<FTDataStore>)dataStoreForFeature:(NSString *)name {
@@ -289,9 +311,14 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
 }
 
 - (void)promoteErrorSampledFilesAt:(long long)timestamp {
+    // Live and recovered errors always apply to previously authorized batches.
+    BOOL includePending = self.pendingStorageState == FTPendingStorageReady && self.authorizationState.collectionAllowed;
     for (NSString *name in @[FTReplayRecordsFeature, FTReplayResourcesFeature]) {
         FTFeatureDirectories *directories = [self.directory featureDirectoriesForFeatureName:name];
         [self promoteFrom:directories.errorSampled to:directories.granted atNanoseconds:timestamp];
+        if (includePending) {
+            [self promoteFrom:directories.pendingErrorSampled to:directories.pending atNanoseconds:timestamp];
+        }
     }
 }
 
@@ -310,8 +337,42 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
     }
 }
 
-- (void)restoreCachedDataWithErrorHandler:(id<FTSessionOnErrorDataHandler>)errorHandler {
+// Run on every new instance before recovery or writer selection.
+// A failed deletion isolates only pending data. Authorized writes and error recovery stay live.
+- (void)preparePendingStorageIfNeeded {
+    if (self.pendingStorageState != FTPendingStorageUnchecked) return;
+    BOOL cleared = YES;
+    for (NSString *name in @[FTReplayRecordsFeature, FTReplayResourcesFeature]) {
+        NSURL *url = [self.directory.directory.url URLByAppendingPathComponent:name isDirectory:YES];
+        cleared &= [FTFeatureStorage clearPendingFilesAtURL:url];
+    }
+    if (cleared) {
+        self.pendingStorageState = FTPendingStorageReady;
+        return;
+    }
+    self.pendingStorageState = FTPendingStorageRetrying;
+    __weak typeof(self) weakSelf = self;
+    FTReplayAuthorizationState *owner = self.authorizationState;
+    [self scheduleRevocationRetry:^{
+        __strong typeof(weakSelf) storage = weakSelf;
+        if (storage.authorizationState != owner) return;
+        // An explicit clear or revocation may already have retired the old files.
+        if (storage.pendingStorageState != FTPendingStorageRetrying) return;
+        storage.pendingStorageState = FTPendingStorageUnchecked;
+        [storage preparePendingStorageIfNeeded];
+    }];
+}
+
+- (void)startWithAuthorization:(FTReplayAuthorization)authorization
+                  errorHandler:(id<FTSessionOnErrorDataHandler>)errorHandler {
     [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
+        // Keep the shared queue and process error timeline, but retire the previous consent and retries.
+        FTReplayAuthorizationState *state = [FTReplayAuthorizationState new];
+        [state setAuthorization:authorization];
+        self.authorizationState = state;
+        self.revocationInProgress = NO;
+        self.pendingStorageState = FTPendingStorageUnchecked;
+        [self preparePendingStorageIfNeeded];
         long long persisted = [errorHandler getErrorTimeLineFromFileCache];
         if (persisted > 0 && persisted != self.restoredTimeline) {
             [self promoteErrorSampledFilesAt:persisted];
@@ -366,6 +427,7 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
     for (NSString *name in @[FTReplayRecordsFeature, FTReplayResourcesFeature]) {
         FTFeatureDirectories *dirs = [self.directory featureDirectoriesForFeatureName:name];
         [self discardFilesInDirectory:dirs.errorSampled before:start];
+        [self discardFilesInDirectory:dirs.pendingErrorSampled before:start];
     }
     for (NSNumber *timestamp in self.errorsDuringRecovery) {
         [self promoteErrorSampledFilesAt:timestamp.longLongValue];
@@ -373,13 +435,52 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
     self.errorsDuringRecovery = nil;
 }
 
-- (void)enqueueMaintenanceForFeature:(NSString *)name {
+- (void)applyAuthorization:(FTReplayAuthorization)authorization
+        registeredStorages:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages {
+    BOOL revoking = authorization == FTReplayAuthorizationNotGranted;
     [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
+        FTReplayAuthorizationState *state = self.authorizationState;
+        // Publish consent in file-queue order so earlier appends use the preceding state.
+        if (revoking) {
+            [state setAuthorization:authorization];
+            // Revocation owns both pending paths and holds consent denied until they are empty.
+            self.pendingStorageState = FTPendingStorageReady;
+        } else {
+            [self preparePendingStorageIfNeeded];
+        }
+        BOOL cleanupInProgress = self.revocationInProgress;
+        if (revoking || cleanupInProgress) {
+            self.authorizationAfterRevocation = authorization;
+            self.revocationInProgress = YES;
+            if (!cleanupInProgress) [self discardRevokedFilesWithStorages:registeredStorages];
+            return;
+        }
+        if (state.authorization == authorization) return;
+        [state setAuthorization:authorization];
+        if (authorization == FTReplayAuthorizationGranted) {
+            [self migrateFilesForAuthorization:authorization registeredStorages:registeredStorages];
+        }
+    }];
+}
+
+- (void)enqueueMaintenanceForFeature:(NSString *)name storage:(FTFeatureStorage *)storage {
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
+        if (storage.invalidated) return;
         [self recoverPreviousFatalErrorIfReady];
+        FTReplayAuthorization authorization = self.authorizationState.authorization;
         FTFeatureDirectories *directories = [self.directory featureDirectoriesForFeatureName:name];
+        if (authorization == FTReplayAuthorizationGranted) {
+            [storage migrateUnauthorizedDataToConsent:authorization];
+        } else if (authorization == FTReplayAuthorizationPending) {
+            NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-self.performance.maxFileAgeForRead];
+            [self discardFilesInDirectory:directories.pending before:cutoff];
+        }
         if (!self.previousFatalErrorHandler) {
             NSDate *errorCutoff = [NSDate dateWithTimeIntervalSinceNow:-FTReplayErrorSamplingWindow];
             [self discardFilesInDirectory:directories.errorSampled before:errorCutoff];
+            if (authorization != FTReplayAuthorizationNotGranted) {
+                [self discardFilesInDirectory:directories.pendingErrorSampled before:errorCutoff];
+            }
         }
     }];
 }
@@ -388,6 +489,53 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
     for (FTFile *file in directory.files) {
         if ([file.fileCreationDate compare:cutoff] == NSOrderedAscending) [file deleteFile];
     }
+}
+
+- (BOOL)migrateFilesForAuthorization:(FTReplayAuthorization)authorization
+                  registeredStorages:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages {
+    BOOL revoking = authorization == FTReplayAuthorizationNotGranted;
+    BOOL migrated = YES;
+    @try {
+        NSArray<NSString *> *names = revoking ? @[FTReplayRecordsFeature, FTReplayResourcesFeature] :
+                                              @[FTReplayResourcesFeature, FTReplayRecordsFeature];
+        for (NSString *name in names) {
+            FTFeatureStorage *storage = [self storageForFeature:name registeredStorages:registeredStorages];
+            if (storage) {
+                migrated &= [storage migrateUnauthorizedDataToConsent:authorization];
+            } else if (revoking) {
+                migrated = NO;
+            }
+        }
+    } @catch (NSException *exception) {
+        migrated = NO;
+    }
+    return migrated;
+}
+
+- (void)discardRevokedFilesWithStorages:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages {
+    if (![self migrateFilesForAuthorization:FTReplayAuthorizationNotGranted registeredStorages:registeredStorages]) {
+        __weak typeof(self) weakSelf = self;
+        FTReplayAuthorizationState *owner = self.authorizationState;
+        [self scheduleRevocationRetry:^{
+            __strong typeof(weakSelf) storage = weakSelf;
+            if (storage.authorizationState != owner || !storage.revocationInProgress) return;
+            [storage discardRevokedFilesWithStorages:registeredStorages];
+        }];
+        return;
+    }
+
+    // Cleanup emptied both pending directories before any new consent can take effect.
+    FTReplayAuthorization authorization = self.authorizationAfterRevocation;
+    if (authorization != FTReplayAuthorizationNotGranted) {
+        [self.authorizationState setAuthorization:authorization];
+    }
+    self.revocationInProgress = NO;
+}
+
+- (void)scheduleRevocationRetry:(dispatch_block_t)retry {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), self.filesQueue, ^{
+        [FTProcessSuddenTerminationControl.sharedControl performProtectedOperation:retry];
+    });
 }
 
 - (void)clearAllData:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages
@@ -408,6 +556,7 @@ typedef BOOL (^FTResourceConfirmationUpdate)(FTResourceAvailabilityStore *store)
                 success = NO;
             }
         }
+        if (success) self.pendingStorageState = FTPendingStorageReady;
         @try {
             FTFeatureDataStore *index = (FTFeatureDataStore *)[self dataStoreForFeature:FTReplayResourcesFeature];
             success &= [index clearAllDataOnFileQueue];

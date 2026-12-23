@@ -25,10 +25,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) FTDirectory *granted;
 @property (nonatomic, strong, readonly, nullable) FTDirectory *pending;
 @property (nonatomic, strong, readonly, nullable) FTDirectory *errorSampled;
+@property (nonatomic, strong, readonly, nullable) FTDirectory *pendingErrorSampled;
 
 - (instancetype)initWithGranted:(FTDirectory *)granted
                         pending:(nullable FTDirectory *)pending
                    errorSampled:(nullable FTDirectory *)errorSampled;
+- (instancetype)initWithGranted:(FTDirectory *)granted
+                        pending:(nullable FTDirectory *)pending
+                   errorSampled:(nullable FTDirectory *)errorSampled
+            pendingErrorSampled:(nullable FTDirectory *)pendingErrorSampled;
 @end
 
 NS_ASSUME_NONNULL_END

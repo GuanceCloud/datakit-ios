@@ -20,6 +20,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(NSInteger, FTSessionReplayTrackingConsent) {
+    /// Allows sampled Replay data to enter the upload queue.
+    FTSessionReplayTrackingConsentGranted,
+    /// Holds sampled Replay data locally until consent is granted or denied.
+    FTSessionReplayTrackingConsentPending,
+    /// Rejects new writes and discards data waiting for authorization. Recording continues.
+    FTSessionReplayTrackingConsentNotGranted,
+};
+
 /// Available privacy levels for content masking in session replay. Deprecated, recommend using fine-grained privacy levels for settings
 typedef NS_ENUM(NSUInteger,FTSRPrivacy){
     /// Mask all content.
@@ -67,6 +76,11 @@ typedef NS_ENUM(NSUInteger,FTTextAndInputPrivacyLevel){
 /// After enabling, unsampled sessions record 1 minute before errors occur.
 /// Values range from 0 to 100 and may contain a fractional part. Default: 0.
 @property (nonatomic, assign) float sessionReplayOnErrorSamplingRate;
+
+/// Initial Replay consent, read once when creating a new instance. Defaults to Granted.
+/// Supply the current choice on every restart. A new instance discards earlier pending data.
+/// Use -[FTRumSessionReplay setTrackingConsent:] for changes while Replay is active.
+@property (nonatomic, assign) FTSessionReplayTrackingConsent trackingConsent;
 
 /// Automatically begins native view capture after initialization when sampled. Default: YES.
 /// Set to NO to wait for `[FTRumSessionReplay.sharedInstance startRecording]`.

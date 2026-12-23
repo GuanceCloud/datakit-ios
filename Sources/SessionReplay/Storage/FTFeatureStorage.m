@@ -46,24 +46,33 @@ static NSString * const FTWebViewFilePrefix = @"w";
 @interface FTFeatureStorage()
 // File queue owns mutations. Native encoding can read the committed set under its lock.
 @property (nonatomic, strong) NSMutableSet<NSString *> *scheduledIdentifiers;
+// File queue only. Subset of scheduledIdentifiers backed by pending appends.
+@property (nonatomic, strong) NSMutableSet<NSString *> *pendingScheduledIdentifiers;
 @property (nonatomic, assign) BOOL wasErrorSampled;
 @property (nonatomic, strong) FTFilesOrchestrator *authorizedFilesOrchestrator;
+@property (nonatomic, strong, nullable) FTFilesOrchestrator *unauthorizedFilesOrchestrator;
 @property (nonatomic, strong, nullable) FTFilesOrchestrator *cacheAuthorizedFilesOrchestrator;
 @property (nonatomic, strong) FTFilesOrchestrator *webAuthorizedFilesOrchestrator;
+@property (nonatomic, strong, nullable) FTFilesOrchestrator *webUnauthorizedFilesOrchestrator;
 @property (nonatomic, strong, nullable) FTFilesOrchestrator *webCacheAuthorizedFilesOrchestrator;
 @property (nonatomic, strong) FTPerformancePreset *performance;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) FTFeatureDirectories *directories;
 @property (nonatomic, strong) id<FTWriter> authorizedWriter;
+@property (nonatomic, strong) id<FTWriter> pendingWriter;
 @property (nonatomic, strong) id<FTWriter> errorSampledWriter;
+@property (nonatomic, strong) id<FTWriter> pendingCacheWriter;
+@property (nonatomic, strong) id<FTWriter> webViewPendingCacheWriter;
 @property (nonatomic, strong, nullable) id<FTCacheWriter> cacheWriter;
 @property (nonatomic, strong) id<FTWriter> webViewAuthorizedWriter;
+@property (nonatomic, strong) id<FTWriter> webViewPendingWriter;
 @property (nonatomic, strong) id<FTWriter> webViewCacheWriter;
 @property (nonatomic, strong) id<FTWriter> noOpWriter;
 @property (nonatomic, assign) BOOL cacheWriterActive;
 @property (atomic, assign) BOOL invalidated;
-// Updated in file queue order. External segments and WebView have their own baselines.
+// Updated in append/migration order. External segments and WebView have their own baselines.
 @property (atomic, assign) BOOL nativeBaselineMissing;
+@property (nonatomic, assign) BOOL hasPendingNativeFrame;
 @property (nonatomic, strong) dispatch_queue_t contextQueue;
 @property (nonatomic, assign) BOOL managedByReplayStorage;
 @end
@@ -83,16 +92,18 @@ static NSString * const FTWebViewFilePrefix = @"w";
 }
 - (void)writeAdmittedData:(NSData *)data forceNewFile:(BOOL)force
                admission:(BOOL (^)(void))admission completion:(void (^)(BOOL))completion {
-    [self enqueueData:data forceNewFile:force admission:admission completion:completion baseline:nil];
+    [self enqueueData:data forceNewFile:force admission:admission completion:^(BOOL appended, BOOL pending) {
+        if (completion) completion(appended);
+    } baseline:nil];
 }
 - (void)writeNativeData:(NSData *)data forceNewFile:(BOOL)force baseline:(NSData *(^)(void))baseline {
     [self enqueueData:data forceNewFile:force admission:nil completion:nil baseline:baseline];
 }
 - (void)enqueueData:(NSData *)data forceNewFile:(BOOL)force admission:(BOOL (^)(void))admission
-         completion:(void (^)(BOOL appended))completion baseline:(NSData *(^)(void))baseline {
+         completion:(void (^)(BOOL appended, BOOL pending))completion baseline:(NSData *(^)(void))baseline {
     FTFeatureStorage *storage = self.storage;
     if ((!data.length && !baseline) || !storage) {
-        if (completion) completion(NO);
+        if (completion) completion(NO, NO);
         return;
     }
     NSData *encoded = [data copy];
@@ -104,11 +115,20 @@ static NSString * const FTWebViewFilePrefix = @"w";
         BOOL recover = baseline && storage.nativeBaselineMissing;
         if (!encoded.length && !recover) return;
         BOOL appended = NO;
+        BOOL pending = NO;
         @try {
-            if (!mayAppend()) return;
-            id<FTWriter> writer = self.errorSampled
-                ? (self.web ? storage.webViewCacheWriter : storage.errorSampledWriter)
-                : (self.web ? storage.webViewAuthorizedWriter : storage.authorizedWriter);
+            FTReplayAuthorization authorization = storage.currentAuthorization ? storage.currentAuthorization() : FTReplayAuthorizationNotGranted;
+            if (authorization == FTReplayAuthorizationNotGranted || !mayAppend()) return;
+            pending = authorization == FTReplayAuthorizationPending;
+            if (pending && storage.canUsePendingFiles && !storage.canUsePendingFiles()) return;
+            id<FTWriter> writer;
+            if (self.errorSampled) {
+                writer = self.web ? (pending ? storage.webViewPendingCacheWriter : storage.webViewCacheWriter) :
+                    (pending ? storage.pendingCacheWriter : storage.errorSampledWriter);
+            } else {
+                writer = self.web ? (pending ? storage.webViewPendingWriter : storage.webViewAuthorizedWriter) :
+                    (pending ? storage.pendingWriter : storage.authorizedWriter);
+            }
             if ([writer isKindOfClass:FTFileWriter.class]) {
                 NSData *payload = recover ? baseline() : encoded;
                 if (!payload.length) return;
@@ -123,8 +143,9 @@ static NSString * const FTWebViewFilePrefix = @"w";
         } @finally {
             if (baseline) {
                 storage.nativeBaselineMissing = !appended;
+                if (appended) storage.hasPendingNativeFrame = pending;
             }
-            if (completion) completion(appended);
+            if (completion) completion(appended, pending);
         }
     }];
 }
@@ -168,21 +189,33 @@ static NSString *FTScheduledKey(NSString *identifier, NSString *destination) {
         _resourceAvailabilityStore = resourceAvailabilityStore;
         if ([featureName isEqualToString:@"session-replay-resources"]) {
             _scheduledIdentifiers = [NSMutableSet new];
+            _pendingScheduledIdentifiers = [NSMutableSet new];
         }
         _noOpWriter = [[FTNoOpWriter alloc]init];
         _authorizedFilesOrchestrator = [self orchestratorForDirectory:directories.granted];
+        _unauthorizedFilesOrchestrator = [self orchestratorForDirectory:directories.pending];
         _cacheAuthorizedFilesOrchestrator = [self orchestratorForDirectory:directories.errorSampled];
         // WebView records share the native record directories. Keep the "w" file prefix
         // to avoid same-millisecond native/web file collisions and preserve web file identity.
         _webAuthorizedFilesOrchestrator = [self orchestratorForDirectory:directories.granted prefix:FTWebViewFilePrefix];
+        _webUnauthorizedFilesOrchestrator = [self orchestratorForDirectory:directories.pending prefix:FTWebViewFilePrefix];
         _webCacheAuthorizedFilesOrchestrator = [self orchestratorForDirectory:directories.errorSampled prefix:FTWebViewFilePrefix];
         if (managedByReplayStorage) {
+            FTFilesOrchestrator *pendingCache = [self orchestratorForDirectory:directories.pendingErrorSampled];
+            FTFilesOrchestrator *webPendingCache = [self orchestratorForDirectory:directories.pendingErrorSampled prefix:FTWebViewFilePrefix];
+            pendingCache.usesUniqueFileNames = YES;
+            webPendingCache.usesUniqueFileNames = YES;
+            _pendingCacheWriter = [self fileWriterForOrchestrator:pendingCache] ?: _noOpWriter;
+            _webViewPendingCacheWriter = [self fileWriterForOrchestrator:webPendingCache] ?: _noOpWriter;
             _cacheAuthorizedFilesOrchestrator.usesUniqueFileNames = YES;
             _webCacheAuthorizedFilesOrchestrator.usesUniqueFileNames = YES;
             _authorizedFilesOrchestrator.usesUniqueFileNames = YES;
+            _unauthorizedFilesOrchestrator.usesUniqueFileNames = YES;
             _webAuthorizedFilesOrchestrator.usesUniqueFileNames = YES;
+            _webUnauthorizedFilesOrchestrator.usesUniqueFileNames = YES;
         }
         _authorizedWriter = [self fileWriterForOrchestrator:_authorizedFilesOrchestrator] ?: _noOpWriter;
+        _pendingWriter = [self fileWriterForOrchestrator:_unauthorizedFilesOrchestrator] ?: _noOpWriter;
         _errorSampledWriter = [self fileWriterForOrchestrator:_cacheAuthorizedFilesOrchestrator] ?: _noOpWriter;
         if (_cacheAuthorizedFilesOrchestrator && !managedByReplayStorage) {
             _cacheWriter = [[FTTmpCacheManager alloc]initWithCacheFileWriter:_errorSampledWriter
@@ -191,6 +224,7 @@ static NSString *FTScheduledKey(NSString *identifier, NSString *destination) {
                                                                         queue:queue];
         }
         _webViewAuthorizedWriter = [self fileWriterForOrchestrator:_webAuthorizedFilesOrchestrator] ?: _noOpWriter;
+        _webViewPendingWriter = [self fileWriterForOrchestrator:_webUnauthorizedFilesOrchestrator] ?: _noOpWriter;
         _webViewCacheWriter = [self fileWriterForOrchestrator:_webCacheAuthorizedFilesOrchestrator] ?: _noOpWriter;
     }
     return self;
@@ -225,16 +259,25 @@ static NSString *FTScheduledKey(NSString *identifier, NSString *destination) {
         }
         return !duplicate;
     };
-    FTWriteWithAdmission(writer, data, NO, reserve, ^(BOOL appended) {
-        if (!appended && key && !duplicate) {
+    void (^finish)(BOOL, BOOL) = ^(BOOL appended, BOOL pending) {
+        if (appended && pending && key) {
+            [self->_pendingScheduledIdentifiers addObject:key];
+        } else if (!appended && key && !duplicate) {
             @synchronized (self->_scheduledIdentifiers) { [self->_scheduledIdentifiers removeObject:key]; }
         }
         completion(duplicate || appended);
-    });
+    };
+    if ([writer isKindOfClass:FTReplayQueuedWriter.class]) {
+        // Use the concrete writer's destination, even if another consent change is already queued.
+        [(FTReplayQueuedWriter *)writer enqueueData:data forceNewFile:NO admission:reserve completion:finish baseline:nil];
+    } else {
+        FTWriteWithAdmission(writer, data, NO, reserve, ^(BOOL appended) { finish(appended, NO); });
+    }
 }
 
 - (void)resetScheduledResources {
     @synchronized (_scheduledIdentifiers) { [_scheduledIdentifiers removeAllObjects]; }
+    [_pendingScheduledIdentifiers removeAllObjects];
 }
 
 - (void)applyResourceSampleState:(FTRecordingSampleState)sampleState {
@@ -242,6 +285,7 @@ static NSString *FTScheduledKey(NSString *identifier, NSString *destination) {
     @synchronized (_scheduledIdentifiers) {
         if (_wasErrorSampled && sampleState == FTRecordingSampleStateNormal) {
             [_scheduledIdentifiers removeAllObjects];
+            [_pendingScheduledIdentifiers removeAllObjects];
         }
         _wasErrorSampled = sampleState == FTRecordingSampleStateError;
     }
@@ -346,6 +390,50 @@ static NSString *FTScheduledKey(NSString *identifier, NSString *destination) {
         [self enqueueContextOperation:^{ [self updateSampleState:FTRecordingSampleStateNone]; }];
     }
 }
+- (BOOL)migrateUnauthorizedDataToConsent:(FTReplayAuthorization)consent {
+    @try {
+        switch (consent) {
+            case FTReplayAuthorizationNotGranted:
+                if (_pendingScheduledIdentifiers.count) {
+                    @synchronized (_scheduledIdentifiers) { [_scheduledIdentifiers minusSet:_pendingScheduledIdentifiers]; }
+                    [_pendingScheduledIdentifiers removeAllObjects];
+                }
+                if (self.hasPendingNativeFrame) self.nativeBaselineMissing = YES;
+                self.hasPendingNativeFrame = NO;
+                return [self clearUnauthorizedData];
+            case FTReplayAuthorizationGranted:
+                if (self.canUsePendingFiles && !self.canUsePendingFiles()) return NO;
+                [self promotePendingFiles];
+                // A failed move leaves the original file in place for a later migration.
+                if ((self.hasPendingNativeFrame || _pendingScheduledIdentifiers.count) &&
+                    !self.directories.pending.files.count && !self.directories.pendingErrorSampled.files.count) {
+                    self.hasPendingNativeFrame = NO;
+                    [_pendingScheduledIdentifiers removeAllObjects];
+                }
+                break;
+            case FTReplayAuthorizationPending:
+                break;
+        }
+        return YES;
+    } @catch (NSException *exception) {
+        FTInnerLogError(@"[Session Replay] Failed to migrate local Replay data.");
+        return NO;
+    }
+}
+- (void)promotePendingFiles {
+    // Keep the creation timestamp in the filename. Only an error can release these batches.
+    for (FTFile *file in self.directories.pendingErrorSampled.files) {
+        [self.directories.errorSampled moveFile:file admission:nil];
+    }
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-self.performance.maxFileAgeForRead];
+    for (FTFile *file in self.directories.pending.files) {
+        if ([file.fileCreationDate compare:cutoff] == NSOrderedAscending) {
+            [file deleteFile];
+        } else {
+            [self.directories.granted moveFile:file admission:nil];
+        }
+    }
+}
 + (BOOL)deleteDirectory:(FTDirectory *)directory {
     @try {
         return !directory || [directory deleteAllFiles];
@@ -354,21 +442,36 @@ static NSString *FTScheduledKey(NSString *identifier, NSString *destination) {
     }
 }
 
++ (BOOL)clearPendingFilesAtURL:(NSURL *)grantedURL {
+    if (!grantedURL) return NO;
+    BOOL cleared = YES;
+    for (NSString *extension in @[@"pending", @"pending.cache"]) {
+        NSURL *url = [grantedURL URLByAppendingPathExtension:extension];
+        cleared &= [self deleteDirectory:[[FTDirectory alloc] initWithUrl:url]];
+    }
+    return cleared;
+}
+
 + (BOOL)clearReplayFilesAtURL:(NSURL *)grantedURL {
     if (!grantedURL) return NO;
-    NSURL *pending = [grantedURL URLByAppendingPathExtension:@"pending"];
-    BOOL cleared = [self deleteDirectory:[[FTDirectory alloc] initWithUrl:pending]];
+    BOOL cleared = [self clearPendingFilesAtURL:grantedURL];
     NSURL *cache = [grantedURL URLByAppendingPathExtension:@"cache"];
     cleared &= [self deleteDirectory:[[FTDirectory alloc] initWithUrl:cache]];
     cleared &= [self deleteDirectory:[[FTDirectory alloc] initWithUrl:grantedURL]];
     return cleared;
 }
 
+- (BOOL)clearUnauthorizedData {
+    if (self.managedByReplayStorage) return [FTFeatureStorage clearPendingFilesAtURL:self.directories.granted.url];
+    return [FTFeatureStorage deleteDirectory:self.directories.pending];
+}
+
 - (BOOL)clearAllDataOnFileQueue {
     self.nativeBaselineMissing = YES;
+    self.hasPendingNativeFrame = NO;
     [self resetScheduledResources];
     if (self.managedByReplayStorage) return [FTFeatureStorage clearReplayFilesAtURL:self.directories.granted.url];
-    BOOL cleared = [FTFeatureStorage deleteDirectory:self.directories.pending];
+    BOOL cleared = [self clearUnauthorizedData];
     cleared &= [FTFeatureStorage deleteDirectory:self.directories.errorSampled];
     cleared &= [FTFeatureStorage deleteDirectory:self.directories.granted];
     return cleared;
@@ -388,8 +491,10 @@ static NSString *FTScheduledKey(NSString *identifier, NSString *destination) {
 - (void)setIgnoreFilesAgeWhenReading:(BOOL)ignore{
     dispatch_sync(self.queue, ^{
         self.authorizedFilesOrchestrator.ignoreFilesAgeWhenReading = ignore;
+        self.unauthorizedFilesOrchestrator.ignoreFilesAgeWhenReading = ignore;
         self.cacheAuthorizedFilesOrchestrator.ignoreFilesAgeWhenReading = ignore;
         self.webAuthorizedFilesOrchestrator.ignoreFilesAgeWhenReading = ignore;
+        self.webUnauthorizedFilesOrchestrator.ignoreFilesAgeWhenReading = ignore;
         self.webCacheAuthorizedFilesOrchestrator.ignoreFilesAgeWhenReading = ignore;
     });
 }

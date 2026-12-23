@@ -29,6 +29,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// - Parameter config: Session Replay configuration items
 - (void)startWithSessionReplayConfig:(FTSessionReplayConfig *)config;
 
+/// Updates consent for the active Replay instance only. Calls outside its lifetime have no effect.
+/// Set FTSessionReplayConfig.trackingConsent for the initial choice on each new instance.
+/// The change takes effect asynchronously, in order with queued Replay writes.
+/// Each record and image uses the consent in effect when its file writer is selected.
+/// To pause native capture, call stopRecording separately.
+/// Previously authorized uploads can finish.
+- (void)setTrackingConsent:(FTSessionReplayTrackingConsent)trackingConsent NS_SWIFT_NAME(set(trackingConsent:));
+
 /// Deletes local Replay files asynchronously. Available even before initialization or after shutdown.
 - (void)clearAllSessionReplayData;
 
@@ -50,6 +58,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Shuts down Session Replay without shutting down the main SDK or deleting local files.
 /// Calling this more than once is safe. To restart, call `startWithSessionReplayConfig:`.
+/// Restarting discards pending records and images but retains authorized data.
 - (void)shutDown;
 
 @end

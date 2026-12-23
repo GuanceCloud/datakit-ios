@@ -19,6 +19,7 @@
 //
 
 #import "FTModuleManager.h"
+#import "FTModuleManager+Replay.h"
 #import "FTMessageReceiver.h"
 NSString *const FTMessageKeyRUMContext = @"rum_context";
 NSString *const FTMessageKeySRProperty = @"sr_property";
@@ -53,6 +54,29 @@ static id FTContextSnapshotValue(id value) {
 }
 
 void *FTMessageBusQueueIdentityKey = &FTMessageBusQueueIdentityKey;
+
+@implementation FTReplayAuthorizationState {
+    FTReplayAuthorization _authorization;
+}
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _authorization = FTReplayAuthorizationGranted;
+    }
+    return self;
+}
+- (FTReplayAuthorization)authorization {
+    @synchronized (self) { return _authorization; }
+}
+- (BOOL)isCollectionAllowed {
+    return self.authorization != FTReplayAuthorizationNotGranted;
+}
+- (void)setAuthorization:(FTReplayAuthorization)authorization {
+    @synchronized (self) {
+        _authorization = authorization;
+    }
+}
+@end
 
 @interface FTModuleManager()
 @property (nonatomic, strong, readonly) NSPointerArray *receiverArray;

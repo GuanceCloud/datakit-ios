@@ -15,6 +15,7 @@
 #if TARGET_OS_IOS || TARGET_OS_OSX
 
 #import <Foundation/Foundation.h>
+#import "FTModuleManager+Replay.h"
 
 @class FTCoreDirectory, FTFeatureStorage, FTPerformancePreset;
 @protocol FTDataStore, FTSessionOnErrorDataHandler;
@@ -34,21 +35,26 @@ NS_ASSUME_NONNULL_BEGIN
 /// Shared storage for Replay records and resources, independent of the recorder lifetime.
 @interface FTReplayStorage : NSObject
 @property (nonatomic, strong, readonly) FTResourceAvailabilityStore *resourceAvailabilityStore;
-- (instancetype)initWithDirectory:(FTCoreDirectory *)directory
-                      performance:(FTPerformancePreset *)performance;
+@property (atomic, strong, readonly) FTReplayAuthorizationState *authorizationState;
+- (instancetype)initWithDirectory:(FTCoreDirectory *)directory performance:(FTPerformancePreset *)performance;
 - (nullable FTFeatureStorage *)storageForFeature:(NSString *)name performance:(FTPerformancePreset *)performance;
 - (id<FTDataStore>)dataStoreForFeature:(NSString *)name;
 
 /// Enqueues an error without waiting for the file queue.
 - (void)enqueueError:(NSDictionary *)error;
 
-/// Restore the previous error timeline before expiring cached files.
-- (void)restoreCachedDataWithErrorHandler:(nullable id<FTSessionOnErrorDataHandler>)errorHandler;
+/// Starts a new instance on the file queue. Discard old pending data before error recovery.
+- (void)startWithAuthorization:(FTReplayAuthorization)authorization
+                  errorHandler:(nullable id<FTSessionOnErrorDataHandler>)errorHandler;
 
+/// Applies authorization on the file queue in order with writes and migrations.
+/// If revocation cleanup needs a retry, only the latest request takes effect after cleanup.
+- (void)applyAuthorization:(FTReplayAuthorization)authorization
+        registeredStorages:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages;
 /// Enqueues deletion of local Replay files and the persisted resource index.
 - (void)clearAllData:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages
           completion:(void (^ _Nullable)(BOOL success))completion;
-- (void)enqueueMaintenanceForFeature:(NSString *)name;
+- (void)enqueueMaintenanceForFeature:(NSString *)name storage:(FTFeatureStorage *)storage;
 @end
 
 NS_ASSUME_NONNULL_END

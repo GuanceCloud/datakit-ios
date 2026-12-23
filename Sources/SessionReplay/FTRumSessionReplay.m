@@ -28,6 +28,16 @@
 #import "FTSessionReplayConfig+Private.h"
 #import "FTSessionReplayCoreImports.h"
 #import "FTWKWebViewHandler+SessionReplay.h"
+#import "FTModuleManager+Replay.h"
+
+static FTReplayAuthorization FTAuthorizationForConsent(FTSessionReplayTrackingConsent consent) {
+    switch (consent) {
+        case FTSessionReplayTrackingConsentGranted: return FTReplayAuthorizationGranted;
+        case FTSessionReplayTrackingConsentPending: return FTReplayAuthorizationPending;
+        case FTSessionReplayTrackingConsentNotGranted:
+        default: return FTReplayAuthorizationNotGranted;
+    }
+}
 
 @interface FTFeatureStores : NSObject
 @property (nonatomic, strong) FTFeatureStorage *storage;
@@ -90,7 +100,8 @@ static dispatch_once_t onceToken;
     FTSessionReplayFeature *sessionReplayFeature = [[FTSessionReplayFeature alloc]initWithConfig:copyConfig];
     // Queue startup recovery before enabling live errors for this feature.
     FTReplayStorage *storage = [self prepareReplayStorage];
-    [storage restoreCachedDataWithErrorHandler:[self previousProcessErrorHandler]];
+    [storage startWithAuthorization:FTAuthorizationForConsent(copyConfig.trackingConsent)
+                     errorHandler:[self previousProcessErrorHandler]];
     sessionReplayFeature.replayStorage = storage;
     FTFeatureStores *srStore = [self registerFeature:sessionReplayFeature];
     [self.stores setValue:srStore forKey:sessionReplayFeature.name];
@@ -129,6 +140,14 @@ static dispatch_once_t onceToken;
     return [storages copy];
 }
 
+- (void)setTrackingConsent:(FTSessionReplayTrackingConsent)trackingConsent {
+    @synchronized (self) {
+        if (![self sessionReplayFeature]) return;
+        [self.replayStorage applyAuthorization:FTAuthorizationForConsent(trackingConsent)
+                            registeredStorages:[self registeredFeatureStorages]];
+    }
+}
+
 - (void)clearAllSessionReplayData {
     [self clearAllSessionReplayDataWithCompletion:nil];
 }
@@ -164,7 +183,7 @@ static dispatch_once_t onceToken;
                                           resourceAvailabilityStore:storage.resourceAvailabilityStore];
     FTReplayStorage *replayStorage = self.replayStorage;
     NSString *featureName = feature.name;
-    upload.storageMaintenance = ^{ [replayStorage enqueueMaintenanceForFeature:featureName]; };
+    upload.storageMaintenance = ^{ [replayStorage enqueueMaintenanceForFeature:featureName storage:storage]; };
     return upload;
 }
 

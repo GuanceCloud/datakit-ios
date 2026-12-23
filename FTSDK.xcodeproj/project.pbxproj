@@ -1036,6 +1036,8 @@
 		468865D4E1264D60B70464D1 /* FTRUMWriteData.h in Headers */ = {isa = PBXBuildFile; fileRef = 912287DB55C64908903FB4D2 /* FTRUMWriteData.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		3869022E720541A8BB13C421 /* FTRUMWriteData.m in Sources */ = {isa = PBXBuildFile; fileRef = 722701C66CEA4F4480D6C5E9 /* FTRUMWriteData.m */; };
 		934C82DAE947472294B535E4 /* FTRUMWriteData.m in Sources */ = {isa = PBXBuildFile; fileRef = 722701C66CEA4F4480D6C5E9 /* FTRUMWriteData.m */; };
+		36EFA0BFAD7DF8F84BC77CBC /* FTModuleManager+Replay.h in Headers */ = {isa = PBXBuildFile; fileRef = F945DE23B22E37E898975B59 /* FTModuleManager+Replay.h */; };
+		9CB2E426741903A798C11F7B /* FTModuleManager+Replay.h in Headers */ = {isa = PBXBuildFile; fileRef = F945DE23B22E37E898975B59 /* FTModuleManager+Replay.h */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1784,6 +1786,7 @@
 		4541BC14B8F04B85BB68CF93 /* FTRUMPropertySnapshot.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = FTRUMPropertySnapshot.m; path = Sources/Core/BaseUtils/Base/FTRUMPropertySnapshot.m; sourceTree = SOURCE_ROOT; };
 		912287DB55C64908903FB4D2 /* FTRUMWriteData.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = FTRUMWriteData.h; path = Sources/Core/BaseUtils/include/FTRUMWriteData.h; sourceTree = SOURCE_ROOT; };
 		722701C66CEA4F4480D6C5E9 /* FTRUMWriteData.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = FTRUMWriteData.m; path = Sources/Core/BaseUtils/Base/FTRUMWriteData.m; sourceTree = SOURCE_ROOT; };
+		F945DE23B22E37E898975B59 /* FTModuleManager+Replay.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; name = "FTModuleManager+Replay.h"; path = "../include/FTModuleManager+Replay.h"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -2822,6 +2825,7 @@
 				17018DCC2F5025D100688324 /* FTMessageReceiver.h */,
 				17018DC82F5025C100688324 /* FTSRWebTrackingProtocol.h */,
 				17018DC02F5025B200688324 /* FTModuleManager.h */,
+				F945DE23B22E37E898975B59 /* FTModuleManager+Replay.h */,
 				17018DC12F5025B200688324 /* FTModuleManager.m */,
 				17018DBC2F50259B00688324 /* FTWKWebViewRumDelegate.h */,
 				FB0700012FA0000000000003 /* FTWKWebViewLogDelegate.h */,
@@ -3274,6 +3278,7 @@
 				AF899A81A2245931A7D33DA5 /* FTIDFVProvider.h in Headers */,
 				580425991E5A057995C19E7F /* FTLongTaskANRData.h in Headers */,
 				803ABE60264DC30CE4AD223F /* FTDiagnosticsBridge.h in Headers */,
+				36EFA0BFAD7DF8F84BC77CBC /* FTModuleManager+Replay.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -3523,6 +3528,7 @@
 				5F9F56AE980556654C6A2C0A /* FTHeatmap.h in Headers */,
 				2768C041F45FF37CB944C7A6 /* FTHeatmapIdentifierStore.h in Headers */,
 				6FDEE074DE4DBC294CCD9BD6 /* FTDiagnosticsBridge.h in Headers */,
+				9CB2E426741903A798C11F7B /* FTModuleManager+Replay.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

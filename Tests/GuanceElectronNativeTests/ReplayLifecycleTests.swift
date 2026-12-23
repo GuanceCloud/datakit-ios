@@ -20,14 +20,13 @@ final class ReplayLifecycleTests: XCTestCase {
         }
     }
 
-    func runtime() throws -> Runtime {
+    func runtime(config: FTSessionReplayConfig = FTSessionReplayConfig()) throws -> Runtime {
         let replay = FTRumSessionReplay()
         let core = try XCTUnwrap(replay.value(forKey: "coreDirectory") as? NSObject)
         let parent = try XCTUnwrap(core.value(forKey: "directory") as? NSObject)
         let directory = try XCTUnwrap(parent.perform(NSSelectorFromString("createSubdirectoryWithPath:"), with: "test-\(UUID().uuidString)")?.takeUnretainedValue() as? NSObject)
         core.setValue(directory, forKey: "directory")
         let url = try XCTUnwrap(directory.value(forKey: "url") as? URL)
-        let config = FTSessionReplayConfig()
         config.externalRecorderMode = true
         replay.start(with: config)
         let features = try XCTUnwrap(replay.value(forKey: "features") as? [String: NSObject])
@@ -47,6 +46,32 @@ final class ReplayLifecycleTests: XCTestCase {
             try FileManager.default.removeItem(at: url)
         }
         return Runtime(replay: replay, feature: feature, coordinator: coordinator, storage: storage, processors: processors, writes: writes, directory: url)
+    }
+
+    func testConsentIsCopiedAtStartAndPendingIsDiscardedOnRestart() throws {
+        let config = FTSessionReplayConfig()
+        XCTAssertEqual(config.trackingConsent, .granted)
+        config.trackingConsent = .pending
+        let instance = try runtime(config: config)
+        config.trackingConsent = .notGranted
+        instance.replay.start(with: config)
+        instance.replay.writeExternalSegment("waiting", viewID: "view")
+        drain(instance)
+        XCTAssertEqual(try storedPayloads(instance, state: "pending"), [Data("waiting".utf8)])
+        XCTAssertEqual(try storedPayloads(instance), [])
+        instance.replay.set(trackingConsent: .granted)
+        drain(instance)
+        XCTAssertEqual(config.trackingConsent, .notGranted)
+        XCTAssertEqual(try storedPayloads(instance), [Data("waiting".utf8)])
+        instance.replay.set(trackingConsent: .pending)
+        instance.replay.writeExternalSegment("discard", viewID: "view")
+        drain(instance)
+        XCTAssertEqual(try storedPayloads(instance, state: "pending"), [Data("discard".utf8)])
+        instance.replay.shutDown()
+        instance.replay.start(with: FTSessionReplayConfig())
+        instance.writes.sync {}
+        XCTAssertEqual(try storedPayloads(instance, state: "pending"), [])
+        XCTAssertEqual(try storedPayloads(instance), [Data("waiting".utf8)])
     }
 
     func testClearCompletionAndLegacySelector() throws {

@@ -17,6 +17,7 @@
 #if TARGET_OS_IOS || TARGET_OS_OSX
 
 #import <Foundation/Foundation.h>
+#import "FTModuleManager+Replay.h"
 @class FTPerformancePreset,FTDirectory,FTFeatureDirectories,FTResourceAvailabilityStore;
 NS_ASSUME_NONNULL_BEGIN
 @protocol FTWriter,FTReader,FTCacheWriter;
@@ -32,6 +33,10 @@ typedef NS_ENUM(NSInteger, FTRecordingSampleState) {
 @property (nonatomic, readonly) BOOL managedByReplayStorage;
 /// File queue only. Each error writer observes the boundary independently.
 @property (nonatomic, copy, nullable) NSUInteger (^errorRevision)(void);
+/// Read on the file queue when selecting the concrete writer.
+@property (nonatomic, copy, nullable) FTReplayAuthorization (^currentAuthorization)(void);
+/// Keep new pending writes and promotions away from prior-instance files.
+@property (nonatomic, copy, nullable) BOOL (^canUsePendingFiles)(void);
 /// Provided by FTReplayStorage for the resource feature.
 @property (nonatomic, strong, readonly, nullable) FTResourceAvailabilityStore *resourceAvailabilityStore;
 - (BOOL)containsResource:(NSString *)identifier sampleState:(FTRecordingSampleState)sampleState;
@@ -61,9 +66,13 @@ typedef NS_ENUM(NSInteger, FTRecordingSampleState) {
 - (id<FTWriter>)webViewWriterForSampleState:(FTRecordingSampleState)sampleState NS_SWIFT_NAME(webViewWriter(for:));
 - (id<FTReader>)reader;
 - (nullable id<FTCacheWriter>)cacheWriter;
+/// Applies the consent transition on the owning file queue.
+- (BOOL)migrateUnauthorizedDataToConsent:(FTReplayAuthorization)consent;
 /// Deletes all local files on the owning file queue, enqueueing work for other callers.
 - (void)clearAllData;
-/// Deletes all Replay paths without opening writers, even when one path is inaccessible.
+/// Deletes only the two pending paths, even before feature registration.
++ (BOOL)clearPendingFilesAtURL:(nullable NSURL *)grantedURL;
+/// Deletes all four paths without opening writers, even when one path is inaccessible.
 + (BOOL)clearReplayFilesAtURL:(nullable NSURL *)grantedURL;
 /// Synchronous only inside an existing file queue operation.
 - (BOOL)clearAllDataOnFileQueue;

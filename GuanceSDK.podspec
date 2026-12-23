@@ -88,7 +88,8 @@ Pod::Spec.new do |s|
 		end
 
 		c.subspec 'Protocol' do |r|
-			r.source_files = 'Sources/Core/Protocol/**/*{.h,.m}'
+			r.source_files = 'Sources/Core/Protocol/**/*{.h,.m}', 'Sources/Core/include/FTModuleManager+Replay.h'
+			r.private_header_files = 'Sources/Core/include/FTModuleManager+Replay.h'
 			r.dependency 'GuanceSDK/Core/BaseUtils'
 		end
 

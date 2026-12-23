@@ -41,9 +41,11 @@
     }
     FTDirectory *pending = [self.directory createSubdirectoryWithPath:[featureName stringByAppendingString:@".pending"]];
     FTDirectory *errorSampled = [self.directory createSubdirectoryWithPath:[featureName stringByAppendingString:@".cache"]];
+    FTDirectory *pendingCache = [self.directory createSubdirectoryWithPath:[featureName stringByAppendingString:@".pending.cache"]];
     return [[FTFeatureDirectories alloc]initWithGranted:granted
                                                 pending:pending
-                                           errorSampled:errorSampled];
+                                           errorSampled:errorSampled
+                                    pendingErrorSampled:pendingCache];
 }
 
 @end
