@@ -105,6 +105,7 @@ static NSString *FTStringFromImagePrivacyLevel(FTImagePrivacyLevel level) {
     if(self){
         _sessionReplaySamplingRate = 100.0f;
         _sessionReplayOnErrorSamplingRate = 0.0f;
+        _startRecordingImmediately = YES;
         _imagePrivacy = FTImagePrivacyLevelMaskAll;
         _touchPrivacy = FTTouchPrivacyLevelHide;
         _textAndInputPrivacy = FTTextAndInputPrivacyLevelMaskAll;
@@ -161,6 +162,7 @@ static NSString *FTStringFromImagePrivacyLevel(FTImagePrivacyLevel level) {
     FTSessionReplayConfig *config = [[[self class] allocWithZone:zone] init];
     config->_sessionReplaySamplingRate = _sessionReplaySamplingRate;
     config->_sessionReplayOnErrorSamplingRate = _sessionReplayOnErrorSamplingRate;
+    config.startRecordingImmediately = self.startRecordingImmediately;
     config.touchPrivacy = self.touchPrivacy;
     config.imagePrivacy = self.imagePrivacy;
     config.textAndInputPrivacy = self.textAndInputPrivacy;

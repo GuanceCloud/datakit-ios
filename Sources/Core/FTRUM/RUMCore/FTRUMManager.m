@@ -113,6 +113,11 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
             if (!strongSelf) return;
             if([key isEqualToString:FTMessageKeySessionHasReplay]){
                 NSMutableDictionary *mutableMessage = [messageCopy mutableCopy];
+                // Sampling eligibility and View identity are message metadata, not RUM fields.
+                [mutableMessage removeObjectForKey:@"sampled"];
+                NSString *viewID = mutableMessage[FT_KEY_VIEW_ID];
+                [mutableMessage removeObjectForKey:FT_KEY_VIEW_ID];
+                if (viewID && ![viewID isEqualToString:strongSelf.rumDependencies.linkRUMSessionContext[FT_KEY_VIEW_ID]]) return;
                 BOOL hasReplay = [mutableMessage[FT_SESSION_HAS_REPLAY] boolValue];
                 BOOL sampledForErrorReplay = [mutableMessage[FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY] boolValue];
                 BOOL isErrorSampledSession = strongSelf.sessionHandler.context.sessionState.sampled_for_error_session;

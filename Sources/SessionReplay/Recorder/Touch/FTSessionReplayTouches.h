@@ -25,6 +25,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reset;
 - (void)shutdown;
 -(instancetype)initWithWindowObserver:(FTWindowObserver *)observer;
+#if TARGET_OS_IOS
+/// Main-thread routing only. Stopping detaches the receiver but retains the process-wide hook.
+@property (nonatomic, readonly, getter=isMonitoringTouches) BOOL monitoringTouches;
+- (void)startMonitoringTouches;
+- (void)stopMonitoringTouches;
+#endif
 /// Get collection of touch points (main thread operation)
 -(nullable FTTouchSnapshot *)takeTouchSnapshotWithContext:(FTSRContext *)context;
 

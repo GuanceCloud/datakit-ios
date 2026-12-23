@@ -29,6 +29,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// - Parameter config: Session Replay configuration items
 - (void)startWithSessionReplayConfig:(FTSessionReplayConfig *)config;
 
+/// Resumes native view capture for an initialized Session Replay instance.
+/// Capture remains subject to sampling and framework recorder ownership.
+/// The next eligible capture is a full snapshot.
+/// Call on the main thread to apply the recording state synchronously.
+/// Calls before initialization have no effect.
+- (void)startRecording;
+
+/// Pauses native view capture. External recordings and uploads continue.
+/// Call on the main thread for immediate effect. Calls before initialization have no effect.
+- (void)stopRecording;
+
 @end
 
 NS_ASSUME_NONNULL_END

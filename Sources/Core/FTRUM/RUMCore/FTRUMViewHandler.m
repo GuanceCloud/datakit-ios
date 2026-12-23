@@ -91,7 +91,6 @@
         self.viewCustomKeys = [NSMutableSet set];
         self.viewProperty = [NSMutableDictionary new];
         self.rumDependencies = rumDependencies;
-        self.sessionHasReplay = [rumDependencies.sessionHasReplay boolValue];
         if(model.fields && model.fields.allKeys.count>0){
             FTRUMMergeProperties(self.viewProperty, self.viewCustomKeys, model.fields, model.customFieldKeys);
         }
@@ -337,6 +336,7 @@
 
     [self.rumDependencies.writer writeRUMData:writeData];
 }
+
 -(void)setViewErrorCount:(NSInteger)viewErrorCount{
     _viewErrorCount = viewErrorCount;
     if (self.rumDependencies.sampledForErrorReplay) {
@@ -412,7 +412,9 @@
         FTRUMSetSystemProperty(fields, customKeys, @"app_state", appState);
     }
     if (self.rumDependencies.sessionHasReplay != nil) {
-        BOOL sessionHasReplay = self.sessionHasReplay || self.rumDependencies.sessionHasReplay.boolValue;
+        // Errors and long tasks use current activity. Keep the existing error-sampling promotion.
+        BOOL sessionHasReplay = self.rumDependencies.sessionHasReplay.boolValue ||
+            (self.rumDependencies.sampledForErrorReplay && self.sessionHasReplay);
         [fields setValue:@(sessionHasReplay) forKey:FT_SESSION_HAS_REPLAY];
     }
     NSString *error = model.type == FTRUMDataLongTask?FT_RUM_SOURCE_LONG_TASK :FT_RUM_SOURCE_ERROR;
@@ -453,10 +455,10 @@
     [fields addEntriesFromDictionary:self.rumDependencies.sessionReplaySampledFields ?: @{}];
     // session-replay
     if (self.rumDependencies.sessionHasReplay != nil) {
-        BOOL sessionHasReplay = self.sessionHasReplay || self.rumDependencies.sessionHasReplay.boolValue;
-        [fields setValue:@(sessionHasReplay) forKey:FT_SESSION_HAS_REPLAY];
-        if (sessionHasReplay) {
-            NSDictionary *dict = [self.rumDependencies.sessionReplayStats valueForKey:self.view_id];
+        self.sessionHasReplay = self.sessionHasReplay || self.rumDependencies.sessionHasReplay.boolValue;
+        [fields setValue:@(self.sessionHasReplay) forKey:FT_SESSION_HAS_REPLAY];
+        if (self.sessionHasReplay) {
+            NSDictionary *dict = self.rumDependencies.sessionReplayStats[self.view_id];
             if(dict){
                 [fields setValue:dict forKey:FT_SESSION_REPLAY_STATS];
             }

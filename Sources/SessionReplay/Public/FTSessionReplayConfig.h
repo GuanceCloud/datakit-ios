@@ -68,6 +68,11 @@ typedef NS_ENUM(NSUInteger,FTTextAndInputPrivacyLevel){
 /// Values range from 0 to 100 and may contain a fractional part. Default: 0.
 @property (nonatomic, assign) float sessionReplayOnErrorSamplingRate;
 
+/// Automatically begins native view capture after initialization when sampled. Default: YES.
+/// Set to NO to wait for `[FTRumSessionReplay.sharedInstance startRecording]`.
+/// External recorders can continue recording while native view capture is paused.
+@property (nonatomic, assign) BOOL startRecordingImmediately;
+
 /// Available privacy level for touch masking in session replay. Default: FTTouchPrivacyLevelHide
 @property (nonatomic, assign) FTTouchPrivacyLevel touchPrivacy;
 

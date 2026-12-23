@@ -102,11 +102,18 @@ static dispatch_once_t onceToken;
     [self.stores setValue:resourceStore forKey:resourcesFeature.name];
     [self.features setValue:resourcesFeature forKey:resourcesFeature.name];
     [sessionReplayFeature startWithRecordStorage:srStore.storage resourceStorage:resourceStore.storage resourceDataStore:resourceDataStore];
-    [sessionReplayFeature startRecording];
     [[FTModuleManager sharedInstance] registerService:@protocol(FTSessionReplayLifecycle) instance:self];
     FTInnerLogInfo(@"[session-replay] initialized success");
     }
 }
+- (void)startRecording {
+    [[self sessionReplayFeature] startRecording];
+}
+
+- (void)stopRecording {
+    [[self sessionReplayFeature] stopRecording];
+}
+
 - (FTFeatureStores *)registerFeature:(id<FTRemoteFeature>)feature{
     FTFeatureDirectories *directories = [self.coreDirectory featureDirectoriesForFeatureName:feature.name];
     if(directories){

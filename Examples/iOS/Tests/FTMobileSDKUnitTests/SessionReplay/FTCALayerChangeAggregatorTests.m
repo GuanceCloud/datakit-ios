@@ -196,17 +196,40 @@
     }];
 }
 
-- (void)testTouchShutdownClearsBufferWithoutReinstallingSwizzle {
+- (void)testTouchMonitoringBindsOnlyOnStartAndDetachesOnlyItsOwnReceiver {
     [self runOnMainThreadAndWait:^{
+        Method sendEvent = class_getInstanceMethod(UIApplication.class, @selector(sendEvent:));
+        IMP original = method_getImplementation(sendEvent);
         FTSessionReplayTouches *oldTouches = [[FTSessionReplayTouches alloc] initWithWindowObserver:[FTWindowObserver new]];
-        IMP installed = method_getImplementation(class_getInstanceMethod(UIApplication.class, @selector(sendEvent:)));
-        [[oldTouches valueForKey:@"touches"] addObject:@"buffered-value"];
-        [oldTouches shutdown];
-        XCTAssertEqual([[oldTouches valueForKey:@"touches"] count], 0);
+        XCTAssertFalse(oldTouches.isMonitoringTouches);
+        XCTAssertEqual(method_getImplementation(sendEvent), original);
+
+        [oldTouches startMonitoringTouches];
+        IMP installed = method_getImplementation(sendEvent);
+        XCTAssertTrue(oldTouches.isMonitoringTouches);
+        NSMutableArray *buffer = [oldTouches valueForKey:@"touches"];
+        [buffer addObject:@"buffered-value"];
+        [oldTouches startMonitoringTouches];
+        XCTAssertEqual(buffer.count, 1u);
+        [oldTouches stopMonitoringTouches];
+        [oldTouches stopMonitoringTouches];
+        XCTAssertFalse(oldTouches.isMonitoringTouches);
+        XCTAssertEqual(buffer.count, 0u);
+
+        [oldTouches startMonitoringTouches];
+        [buffer addObject:@"old-value"];
         FTSessionReplayTouches *newTouches = [[FTSessionReplayTouches alloc] initWithWindowObserver:[FTWindowObserver new]];
-        XCTAssertEqual(method_getImplementation(class_getInstanceMethod(UIApplication.class, @selector(sendEvent:))), installed);
+        XCTAssertTrue(oldTouches.isMonitoringTouches);
+        XCTAssertFalse(newTouches.isMonitoringTouches);
+        [newTouches startMonitoringTouches];
+        XCTAssertFalse(oldTouches.isMonitoringTouches);
         [oldTouches shutdown];
+        [oldTouches startMonitoringTouches];
+        XCTAssertEqual(buffer.count, 0u);
+        XCTAssertTrue(newTouches.isMonitoringTouches);
         [newTouches shutdown];
+        XCTAssertFalse(newTouches.isMonitoringTouches);
+        XCTAssertEqual(method_getImplementation(sendEvent), installed);
     }];
 }
 

@@ -138,15 +138,26 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
     }
     [self.recordScope updateTrackingConsent];
     [self.resourceScope updateTrackingConsent];
+    [self.recordingCoordinator evaluateRecordingConditions];
+    [self loadInitialRUMContext];
 }
-- (void)startRecording{
-    if (self.recordingCoordinator.invalidated) return;
+
+- (void)loadInitialRUMContext {
     __weak typeof(self) weakSelf = self;
+    // The Core receiver is already registered. Its live updates and this read share the bus queue.
     [[FTModuleManager sharedInstance] rumContextWithCompletion:^(NSDictionary *context) {
         [weakSelf handleRUMContextMessage:context];
     }];
+}
+
+- (void)startRecording {
     [self.recordingCoordinator startRecording];
 }
+
+- (void)stopRecording {
+    [self.recordingCoordinator stopRecording];
+}
+
 - (void)shutDown {
     @synchronized (self) {
         [self.recordingCoordinator invalidate];
@@ -378,12 +389,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
 }
 
 - (void)setExternalHasReplay:(BOOL)hasReplay {
-    [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeySessionHasReplay message:@{
-        FT_SESSION_HAS_REPLAY: @(hasReplay),
-        FT_RUM_SESSION_REPLAY_SAMPLE_RATE: @(self.config.sessionReplaySamplingRate),
-        FT_RUM_SESSION_REPLAY_ON_ERROR_SAMPLE_RATE: @(self.config.sessionReplayOnErrorSamplingRate),
-        FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY: @(self.recordingCoordinator.sampleState == FTRecordingSampleStateError),
-    }];
+    [self.recordingCoordinator setExternalHasReplay:hasReplay forViewID:self.recordingCoordinator.currentRUMContext[FT_KEY_VIEW_ID]];
 }
 
 - (void)setExternalRecordCountForViewID:(NSString *)viewID count:(NSUInteger)count {
@@ -419,7 +425,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
             BOOL force = strongSelf.lastExternalViewID == nil || ![strongSelf.lastExternalViewID isEqualToString:capturedViewID];
             [writer write:data forceNewFile:force];
             strongSelf.lastExternalViewID = capturedViewID;
-            [strongSelf setExternalHasReplay:YES];
+            [strongSelf.recordingCoordinator setExternalHasReplay:YES forViewID:capturedViewID];
         }];
     });
 }

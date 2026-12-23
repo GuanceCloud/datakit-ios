@@ -49,10 +49,14 @@ typedef void (^FTTrackingConsentChanged)(FTTrackingConsent trackingConsent);
 @property (atomic, assign, readonly) BOOL invalidated;
 - (void)invalidate;
 - (void)startRecording;
+- (void)stopRecording;
+- (void)requestSnapshot;
 - (void)handleRUMContextMessage:(NSDictionary *)message;
 - (void)handleSampleRateUpdate;
+- (NSDictionary *)currentSamplingContext;
 - (void)setSampleState:(FTRecordingSampleState)sampleState;
 - (void)evaluateRecordingConditions;
+- (void)setExternalHasReplay:(BOOL)hasReplay forViewID:(nullable NSString *)viewID;
 - (void)setExternalRecorderActive:(BOOL)active;
 - (void)setExternalRecorderActive:(BOOL)active forOwner:(NSString *)owner;
 

@@ -31,22 +31,39 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
 /// Touch event collection, all operations on main thread, so no lock management needed
 @property (nonatomic, strong) NSMutableArray *touches;
 @property (nonatomic, assign) int currentID;
+@property (nonatomic, assign) BOOL invalidated;
+@property (nonatomic, assign) NSUInteger monitoringGeneration;
 @property (nonatomic, strong) FTWindowObserver *windowObserver;
 @end
 @implementation FTSessionReplayTouches
-- (void)shutdown {
-    self.collectionAllowed = ^BOOL{ return NO; };
-    [self reset];
-    if (ft_touchesHandler == self) ft_touchesHandler = nil;
+- (BOOL)isMonitoringTouches {
+    return ft_touchesHandler == self;
 }
+
+- (void)startMonitoringTouches {
+    if (self.invalidated || self.isMonitoringTouches) return;
+    [self swizzleApplicationTouches];
+    self.monitoringGeneration++;
+    ft_touchesHandler = self;
+}
+
+- (void)stopMonitoringTouches {
+    if (self.isMonitoringTouches) ft_touchesHandler = nil;
+    [self reset];
+}
+
+- (void)shutdown {
+    self.invalidated = YES;
+    self.collectionAllowed = ^BOOL{ return NO; };
+    [self stopMonitoringTouches];
+}
+
 -(instancetype)initWithWindowObserver:(FTWindowObserver *)observer{
     self = [super init];
     if(self){
         _touches = [[NSMutableArray alloc]init];
         _currentID = 0;
         _windowObserver = observer;
-        [self swizzleApplicationTouches];
-        ft_touchesHandler = self;
     }
     return self;
 }
@@ -89,16 +106,19 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                                  FTSWArguments(UIEvent *event),
                                  FTSWReplacement({
             __strong FTSessionReplayTouches *touchesHandler = ft_touchesHandler;
+            // Host dispatch can pause and resume even the same receiver.
+            NSUInteger generation = touchesHandler.monitoringGeneration;
             FTSWCallOriginal(event);
-            if (!touchesHandler) return;
+            if (!touchesHandler || generation != touchesHandler.monitoringGeneration ||
+                !touchesHandler.isMonitoringTouches) return;
             [touchesHandler handleEvent:event];
         }),FTSwizzlerModeOncePerClassAndSuperclasses,
                                  kFTSRSendEvent
                                  );
     });
 }
-- (void)handleEvent:(UIEvent *)event{
-    if (self.collectionAllowed && !self.collectionAllowed()) {
+- (void)handleEvent:(UIEvent *)event {
+    if (!self.isMonitoringTouches || (self.collectionAllowed && !self.collectionAllowed())) {
         [self reset];
         return;
     }
@@ -112,6 +132,8 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                 if([touch.window isEqual:window]){
                     FTTouchPhase phase;
                     FTTouchCircle *circle = [[FTTouchCircle alloc]init];
+                    // The first event after a manual pause can be a move or an up.
+                    BOOL firstObserved = touch.identifier == nil;
                     switch (touch.phase) {
                         case UITouchPhaseBegan:
                         case UITouchPhaseRegionEntered:
@@ -140,11 +162,8 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                             }
                             break;
                     }
-                    if (phase == TouchDown) {
-                        NSNumber *touchPrivacy = [self resolveTouchOverride:touch];
-                        if(touchPrivacy != nil){
-                            touch.touchPrivacyOverride = touchPrivacy;
-                        }
+                    if (phase == TouchDown || firstObserved) {
+                        touch.touchPrivacyOverride = [self resolveTouchOverride:touch];
                     }
                     
                     CGPoint point = [touch locationInView:window];
@@ -177,12 +196,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
 - (void)reset {
     [self.touches removeAllObjects];
 }
-- (void)unSwizzleApplicationTouches{
-    [FTThreadDispatchManager performBlockDispatchMainSyncSafe:^{
-        [self.touches removeAllObjects];
-        if (ft_touchesHandler == self) ft_touchesHandler = nil;
-    }];
-}
+
 @end
 
 #elif TARGET_OS_OSX
