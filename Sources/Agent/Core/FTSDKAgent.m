@@ -22,6 +22,7 @@
 #error This file must be compiled with ARC. Either turn on ARC for the project or use -fobjc-arc flag on this file.
 #endif
 #import "FTSDKAgent.h"
+#include <stdatomic.h>
 #import "FTLoggerConfig.h"
 #import "FTRecordModel.h"
 #import "FTBaseInfoHandler.h"
@@ -82,12 +83,18 @@
 
 static NSObject *sharedInstanceLock;
 static FTSDKAgent *sharedInstance = nil;
+// Writers hold sharedInstanceLock. Readers must not wait for an in-progress startup.
+static atomic_bool sdkInitialized;
 + (void)initialize{
     if (self == [FTSDKAgent class]) {
         sharedInstanceLock = [[NSObject alloc] init];
     }
 }
 #pragma mark --------- Initialize config settings ----------
++ (BOOL)isInitialized {
+    return atomic_load(&sdkInitialized);
+}
+
 + (void)startWithConfigOptions:(FTSDKConfig *)configOptions{
     const uint64_t sdkStart = ft_earlyCrashNow();
     NSAssert ((strcmp(dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL), dispatch_queue_get_label(dispatch_get_main_queue())) == 0),@"The SDK must be initialized on the main thread, otherwise unpredictable issues may occur (such as missing launch events).");
@@ -95,7 +102,9 @@ static FTSDKAgent *sharedInstance = nil;
     @synchronized(sharedInstanceLock) {
         if (!sharedInstance) {
             ft_earlyCrashStart(sdkStart);
-            sharedInstance = [[FTSDKAgent alloc] initWithConfig:configOptions];
+            BOOL configured = NO;
+            sharedInstance = [[FTSDKAgent alloc] initWithConfig:configOptions configured:&configured];
+            atomic_store(&sdkInitialized, configured);
         }
     }
 }
@@ -107,7 +116,7 @@ static FTSDKAgent *sharedInstance = nil;
     }
 }
 
-- (instancetype)initWithConfig:(FTSDKConfig *)config {
+- (instancetype)initWithConfig:(FTSDKConfig *)config configured:(BOOL *)configured {
     @try {
         self = [super init];
         if (self) {
@@ -119,6 +128,7 @@ static FTSDKAgent *sharedInstance = nil;
                 [_sdkConfig mergeWithRemoteConfigModel:[FTRemoteConfigManager sharedInstance].lastRemoteModel];
             }
             [self applyBaseConfig:_sdkConfig];
+            *configured = _sdkConfig != nil;
         }
     }@catch(NSException *exception) {
         FTInnerLogError(@"exception: %@",exception);
@@ -533,6 +543,7 @@ static FTSDKAgent *sharedInstance = nil;
         if (sharedInstance == nil) {
             return;
         }
+        atomic_store(&sdkInitialized, false);
         [sharedInstance releaseInternalResources];
         sharedInstance = nil;
     }

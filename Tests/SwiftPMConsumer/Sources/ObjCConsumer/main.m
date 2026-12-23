@@ -9,7 +9,7 @@ int main(void) {
         rum.networkSettledResourcePredicate = [[FTRUMTimeBasedNetworkSettledPredicate alloc] initWithThresholdNs:200000000];
         rum.nextViewActionPredicate = nil;
         rum.networkSettledResourcePredicate = nil;
-        FTSDKAgent *agent = [FTSDKAgent sharedInstance];
+        FTSDKAgent *agent = [FTSDKAgent isInitialized] ? [FTSDKAgent sharedInstance] : nil;
         FTRemoteConfigModel *remoteConfig = [FTRemoteConfigModel new];
         (void)[remoteConfig toDictionary];
         [[FTURLSessionInterceptor shared] removeTraceHandlerWithKey:@"cancelled-resource"];

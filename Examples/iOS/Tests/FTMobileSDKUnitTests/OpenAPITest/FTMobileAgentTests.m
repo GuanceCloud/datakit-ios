@@ -61,6 +61,25 @@
 #include <float.h>
 #include <math.h>
 
+@interface FTInitializationTestConfig : FTSDKConfig
+@property (nonatomic, copy) void (^onApply)(void);
+@end
+
+@implementation FTInitializationTestConfig
+- (id)copy {
+    FTInitializationTestConfig *copy = [super copy];
+    copy.onApply = self.onApply;
+    return copy;
+}
+
+- (NSDictionary *)convertToDictionary {
+    if (self.onApply) {
+        self.onApply();
+    }
+    return [super convertToDictionary];
+}
+@end
+
 @interface FTWKWebViewHandler (ConfigurationTesting)
 - (id)getWebViewBridge:(WKWebView *)webView;
 @end
@@ -1105,6 +1124,56 @@
     XCTAssertTrue(loggerConfig.enableWebViewLog == newLogger.enableWebViewLog);
     XCTAssertTrue(loggerConfig.printCustomLogToConsole == newLogger.printCustomLogToConsole);
 }
+
+- (void)testInitializationStatusAcrossAgentLifecycles {
+    XCTAssertFalse([FTSDKAgent isInitialized]);
+
+    FTSDKConfig *config = [FTSDKConfig new];
+    config.autoSync = NO;
+    [FTSDKAgent startWithConfigOptions:config];
+    XCTAssertTrue([FTSDKAgent isInitialized]);
+    [FTMobileAgent clearAllData];
+    XCTAssertTrue([FTSDKAgent isInitialized]);
+
+    [FTMobileAgent shutDown];
+    XCTAssertFalse([FTSDKAgent isInitialized]);
+    [FTMobileAgent startWithConfigOptions:config];
+    XCTAssertTrue([FTSDKAgent isInitialized]);
+    [FTSDKAgent shutDown];
+    XCTAssertFalse([FTSDKAgent isInitialized]);
+}
+
+- (void)testInitializationStatusDuringStartupAndConcurrentReads {
+    FTInitializationTestConfig *config = [FTInitializationTestConfig new];
+    config.autoSync = NO;
+    XCTestExpectation *queried = [self expectationWithDescription:@"Read before startup completes"];
+    config.onApply = ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            XCTAssertFalse([FTSDKAgent isInitialized]);
+            [queried fulfill];
+        });
+        [self waitForExpectations:@[queried] timeout:2];
+    };
+    [FTSDKAgent startWithConfigOptions:config];
+    dispatch_apply(100, DISPATCH_APPLY_AUTO, ^(size_t index) {
+        XCTAssertTrue([FTSDKAgent isInitialized]);
+    });
+}
+
+- (void)testInitializationStatusAfterBaseConfigurationFailure {
+    FTInitializationTestConfig *config = [FTInitializationTestConfig new];
+    config.autoSync = NO;
+    config.onApply = ^{
+        [NSException raise:NSInternalInconsistencyException format:@"Simulated base configuration failure"];
+    };
+    [FTMobileAgent startWithConfigOptions:config];
+    XCTAssertNotNil([FTSDKAgent sharedInstance]);
+    XCTAssertFalse([FTSDKAgent isInitialized]);
+    [FTSDKAgent shutDown];
+    [FTSDKAgent startWithConfigOptions:[FTSDKConfig new]];
+    XCTAssertTrue([FTSDKAgent isInitialized]);
+}
+
 // Reproduce a previous UI test leaving a child page on the home tab.
 - (void)testShutDownWithHostOnAnotherTab {
     UITabBarController *tabs = (UITabBarController *)UIApplication.sharedApplication.keyWindow.rootViewController;
