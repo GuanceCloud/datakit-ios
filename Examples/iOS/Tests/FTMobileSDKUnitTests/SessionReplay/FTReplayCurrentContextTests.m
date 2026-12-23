@@ -19,6 +19,8 @@
 //
 
 #import <XCTest/XCTest.h>
+#import <JavaScriptCore/JavaScriptCore.h>
+#import "FTWKWebViewHandler.h"
 #import "FTRUMManager.h"
 #import "FTResourceContentModel.h"
 #import "NSDate+FTUtil.h"
@@ -48,6 +50,72 @@
 #import "FTTouchSnapshot.h"
 #import "FTRUMDataWriteProtocol.h"
 #import "FTMessageReceiver.h"
+
+@interface FTWKWebViewHandler (ReplaySnapshotTests)
+- (void)addWebView:(WKWebView *)webView bridge:(id)bridge;
+@property (nonatomic, strong) NSSet<NSNumber *> *hiddenSlotIds;
+- (void)takeSubsequentFullSnapshot;
+@end
+
+// Observe the weak map lookup without touching a real WebKit object off the main thread.
+@interface FTReplayWebSnapshotProbe : NSObject
+@property (nonatomic, assign) NSUInteger slot;
+@property (atomic, assign) BOOL accessedOffMain;
+@property (nonatomic, assign) NSUInteger scriptCount;
+@property (nonatomic, copy) NSString *script;
+@end
+
+@implementation FTReplayWebSnapshotProbe
+- (NSUInteger)hash {
+    if (!NSThread.isMainThread) self.accessedOffMain = YES;
+    return self.slot;
+}
+- (void)evaluateJavaScript:(NSString *)script completionHandler:(void (^)(id, NSError *))completion {
+    if (!NSThread.isMainThread) self.accessedOffMain = YES;
+    self.scriptCount++;
+    self.script = script;
+}
+@end
+
+@interface FTReplayWebSnapshotTests : XCTestCase
+@end
+
+@implementation FTReplayWebSnapshotTests
+- (void)testBackgroundSnapshotChecksVisibilityAndInvokesJavaScriptOnMain {
+    FTWKWebViewHandler *handler = [FTWKWebViewHandler new];
+    FTReplayWebSnapshotProbe *visible = [FTReplayWebSnapshotProbe new];
+    FTReplayWebSnapshotProbe *hidden = [FTReplayWebSnapshotProbe new];
+    visible.slot = 1;
+    hidden.slot = 2;
+    [handler addWebView:(id)visible bridge:[NSObject new]];
+    [handler addWebView:(id)hidden bridge:[NSObject new]];
+    handler.hiddenSlotIds = [NSSet setWithObject:@(hidden.slot)];
+
+    XCTestExpectation *drained = [self expectationWithDescription:@"Snapshot scripts dispatched"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [handler takeSubsequentFullSnapshot];
+        // Drain the main-queue lookup and then all scripts enqueued by that lookup.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dispatch_async(dispatch_get_main_queue(), ^{ [drained fulfill]; });
+        });
+    });
+    [self waitForExpectations:@[drained] timeout:5];
+    XCTAssertFalse(visible.accessedOffMain);
+    XCTAssertFalse(hidden.accessedOffMain);
+    XCTAssertEqual(visible.scriptCount, 1u);
+    XCTAssertEqual(hidden.scriptCount, 0u);
+
+    JSContext *page = [JSContext new];
+    [page evaluateScript:@"var window = this; var calls = 0;"];
+    [page evaluateScript:visible.script];
+    XCTAssertNil(page.exception);
+    page.exception = nil;
+    [page evaluateScript:@"window.DATAFLUX_RUM = { takeSubsequentFullSnapshot: function() { calls++; } };"];
+    [page evaluateScript:visible.script];
+    XCTAssertNil(page.exception);
+    XCTAssertEqual([page[@"calls"] toInt32], 1);
+}
+@end
 
 #if TARGET_OS_IOS
 #import "UIView+FTSRPrivacy.h"

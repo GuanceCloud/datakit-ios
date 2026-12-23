@@ -243,7 +243,6 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
         _activePointers = [NSMutableDictionary dictionary];
         _currentID = 0;
         _windowObserver = observer;
-        [self startMonitoringMouseEvents];
     }
     return self;
 }
@@ -251,9 +250,9 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
 - (void)dealloc {
     id eventMonitor = _eventMonitor;
     if (eventMonitor) {
-        [FTThreadDispatchManager performBlockDispatchMainSyncSafe:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
             [NSEvent removeMonitor:eventMonitor];
-        }];
+        });
     }
 }
 
@@ -268,13 +267,10 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                           | NSEventMaskOtherMouseDragged
                           | NSEventMaskOtherMouseUp;
     __weak typeof(self) weakSelf = self;
-    [FTThreadDispatchManager performBlockDispatchMainSyncSafe:^{
-        weakSelf.eventMonitor =
-            [NSEvent addLocalMonitorForEventsMatchingMask:eventMask
-                                                  handler:^NSEvent * _Nullable(NSEvent *event) {
-                [weakSelf handleMouseEvent:event];
-                return event;
-            }];
+    self.eventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:eventMask
+                                                            handler:^NSEvent * _Nullable(NSEvent *event) {
+        [weakSelf handleMouseEvent:event];
+        return event;
     }];
 }
 

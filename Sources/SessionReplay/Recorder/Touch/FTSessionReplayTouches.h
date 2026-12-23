@@ -30,6 +30,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, getter=isMonitoringTouches) BOOL monitoringTouches;
 - (void)startMonitoringTouches;
 - (void)stopMonitoringTouches;
+#elif TARGET_OS_OSX
+/// Installs the AppKit event monitor on the main thread.
+- (void)startMonitoringMouseEvents;
 #endif
 /// Get collection of touch points (main thread operation)
 -(nullable FTTouchSnapshot *)takeTouchSnapshotWithContext:(FTSRContext *)context;

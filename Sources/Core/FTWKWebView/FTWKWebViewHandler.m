@@ -479,6 +479,11 @@ allowedWebViewHostsString:(NSString *)hostsString
     return slotIds;
 }
 - (void)takeSubsequentFullSnapshot{
+    // Resolving weak WebViews, hashing them and invoking WebKit all belong to UI.
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self takeSubsequentFullSnapshot]; });
+        return;
+    }
     NSMutableArray<WKWebView *> *webViews = [NSMutableArray array];
     [self.lock lock];
     @try {
@@ -498,7 +503,7 @@ allowedWebViewHostsString:(NSString *)hostsString
     }
     for (WKWebView *webView in webViews) {
         [FTThreadDispatchManager performBlockDispatchMainAsync:^{
-            [webView evaluateJavaScript:@"DATAFLUX_RUM.takeSubsequentFullSnapshot()" completionHandler:nil];
+            [webView evaluateJavaScript:@"window.DATAFLUX_RUM && window.DATAFLUX_RUM.takeSubsequentFullSnapshot()" completionHandler:nil];
         }];
     }
 #if TARGET_OS_OSX

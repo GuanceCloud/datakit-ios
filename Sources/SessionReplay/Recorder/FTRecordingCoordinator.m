@@ -81,6 +81,14 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
 #endif
         };
         [self setScheduler:scheduler];
+#if TARGET_OS_OSX
+        // Replay startup may hold its lifecycle lock on a background thread.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.invalidated) return;
+            [strongSelf.touches startMonitoringMouseEvents];
+        });
+#endif
     }
     return self;
 }
