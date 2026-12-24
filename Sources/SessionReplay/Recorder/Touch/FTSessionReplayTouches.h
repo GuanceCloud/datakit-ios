@@ -23,7 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface FTSessionReplayTouches : NSObject
 @property (nonatomic, copy, nullable) BOOL (^collectionAllowed)(void);
 - (void)reset;
-- (void)shutdown;
+- (void)shutDown;
 -(instancetype)initWithWindowObserver:(FTWindowObserver *)observer;
 #if TARGET_OS_IOS
 /// Main-thread routing only. Stopping detaches the receiver but retains the process-wide hook.

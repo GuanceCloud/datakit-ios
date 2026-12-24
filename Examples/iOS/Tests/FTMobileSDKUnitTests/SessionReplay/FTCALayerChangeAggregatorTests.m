@@ -223,11 +223,11 @@
         XCTAssertFalse(newTouches.isMonitoringTouches);
         [newTouches startMonitoringTouches];
         XCTAssertFalse(oldTouches.isMonitoringTouches);
-        [oldTouches shutdown];
+        [oldTouches shutDown];
         [oldTouches startMonitoringTouches];
         XCTAssertEqual(buffer.count, 0u);
         XCTAssertTrue(newTouches.isMonitoringTouches);
-        [newTouches shutdown];
+        [newTouches shutDown];
         XCTAssertFalse(newTouches.isMonitoringTouches);
         XCTAssertEqual(method_getImplementation(sendEvent), installed);
     }];
@@ -263,8 +263,8 @@
         [layer layoutSublayers];
         [clock advanceToTime:2];
         XCTAssertEqual(captures, 1);
-        [scheduler shutdown];
-        [scheduler shutdown];
+        [scheduler shutDown];
+        [scheduler shutDown];
         [scheduler start];
         [scheduler scheduleWithOperation:^{ captures += 1; }];
         [layer layoutSublayers];
@@ -281,7 +281,7 @@
         clock.now = 1;
         FTScreenChangeScheduler *scheduler = [[FTScreenChangeScheduler alloc] initWithMinimumInterval:0.1 timerScheduler:clock];
         __block NSInteger captures = 0;
-        [scheduler scheduleWithOperation:^{ captures += 1; [scheduler shutdown]; }];
+        [scheduler scheduleWithOperation:^{ captures += 1; [scheduler shutDown]; }];
         [scheduler scheduleWithOperation:^{ captures += 10; }];
         [scheduler start];
         CALayer *layer = [CALayer layer];

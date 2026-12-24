@@ -171,8 +171,8 @@ static NSString * const FTDefaultExternalRecorderOwner = @"external";
     [self updateHasReplay];
     [self.scheduler.queue run:^{
         [self.scheduler stop];
-        if ([self.scheduler respondsToSelector:@selector(shutdown)]) [self.scheduler shutdown];
-        [self.touches shutdown];
+        if ([self.scheduler respondsToSelector:@selector(shutDown)]) [self.scheduler shutDown];
+        [self.touches shutDown];
         self.touches = nil;
         self.recorder = nil;
         self.currentRUMContext = nil;
@@ -390,8 +390,9 @@ static NSString * const FTDefaultExternalRecorderOwner = @"external";
     @synchronized (self) {
         NSMutableDictionary *message = [[self currentSamplingContext] mutableCopy];
         NSString *viewID = self.currentRUMContext[FT_KEY_VIEW_ID];
+        BOOL external = self.config.externalRecorderMode || [self isExternalRecorderActive];
         BOOL recording = [message[@"sampled"] boolValue] && viewID.length &&
-            ([self canCaptureNativeViews] || [self.externalReplayViewID isEqualToString:viewID]);
+            (external ? [self.externalReplayViewID isEqualToString:viewID] : [self canCaptureNativeViews]);
         message[FT_SESSION_HAS_REPLAY] = @(recording);
         message[FT_KEY_VIEW_ID] = viewID;
         [FTModuleManager.sharedInstance postMessageWithKey:FTMessageKeySessionHasReplay message:[message copy]];

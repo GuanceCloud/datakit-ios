@@ -36,7 +36,7 @@
 - (void)stop;
 
 @optional
-- (void)shutdown;
+- (void)shutDown;
 
 @end
 

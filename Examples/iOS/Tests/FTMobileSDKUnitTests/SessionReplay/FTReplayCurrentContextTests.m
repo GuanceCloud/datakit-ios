@@ -621,6 +621,40 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     XCTAssertTrue([replayClass instancesRespondToSelector:NSSelectorFromString(@"clearAllSessionReplayData")]);
 }
 
+- (void)testLateExternalActivityCannotOverridePausedNativeRecording {
+    FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
+    [self makeReplay];
+    [FTModuleManager.sharedInstance addMessageReceiver:writer];
+    @try {
+        [self.rum startViewWithName:@"handoff"];
+        [self drainRUM];
+        [self.scheduler.queue drain];
+        [self.feature setExternalHasReplay:NO];
+        [self drainRUM];
+        XCTAssertEqualObjects(writer.sample[FT_SESSION_HAS_REPLAY], @YES);
+
+        [self.feature setExternalRecorderActive:YES];
+        [self.feature stopRecording];
+        [self.scheduler.queue drain];
+        [self.feature setExternalHasReplay:YES];
+        [self drainRUM];
+        XCTAssertEqualObjects(writer.sample[FT_SESSION_HAS_REPLAY], @YES);
+
+        [self.feature setExternalRecorderActive:NO];
+        [self.scheduler.queue drain];
+        [self drainRUM];
+        XCTAssertEqualObjects(writer.sample[FT_SESSION_HAS_REPLAY], @NO);
+
+        // An external update for the same View arrives after ownership returned to Native.
+        [self.feature setExternalHasReplay:YES];
+        [self drainRUM];
+        XCTAssertEqualObjects(writer.sample[@"sampled"], @YES);
+        XCTAssertEqualObjects(writer.sample[FT_SESSION_HAS_REPLAY], @NO);
+    } @finally {
+        [FTModuleManager.sharedInstance removeMessageReceiver:writer];
+    }
+}
+
 - (void)testRecordingActivityKeepsBridgeSamplingIndependentOfNativeIntent {
     FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
     FTRUMDependencies *deps = [self.rum valueForKey:@"rumDependencies"];
@@ -4050,6 +4084,68 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [self.sharedStorage startWithAuthorization:FTReplayAuthorizationGranted errorHandler:history];
     [self drainFiles];
     XCTAssertEqualObjects([self payloads:self.records.granted], @[payload]);
+}
+
+- (void)testQueuedExternalImageSurvivesSwitchToErrorSampling {
+    [self verifyQueuedImagesAcrossSessionsWithErrorSampling:YES];
+}
+
+- (void)testQueuedImagesSurviveSwitchBetweenNormallySampledSessions {
+    [self verifyQueuedImagesAcrossSessionsWithErrorSampling:NO];
+}
+
+- (void)verifyQueuedImagesAcrossSessionsWithErrorSampling:(BOOL)errorSampled {
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.startRecordingImmediately = NO;
+    config.trackingConsent = FTSessionReplayTrackingConsentGranted;
+    config.sessionReplaySamplingRate = 100;
+    config.sessionReplayOnErrorSamplingRate = 0;
+    [self.replay startWithSessionReplayConfig:config];
+    [FTModuleManager.sharedInstance syncProcess];
+    [self drainMainQueue];
+    FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
+    FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+    [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"A", FT_KEY_VIEW_ID:@"view-A"}];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNormal);
+    [self drainFiles];
+
+    FTResourcesWriter *native = [[FTResourcesWriter alloc] initWithFeatureScope:[feature valueForKey:@"resourceScope"]];
+    FTEnrichedResource *asset = [self resourceForApp:@"app"];
+    NSData *bytes = [@"external image" dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *identifier;
+    NSData *segment;
+    dispatch_suspend(self.files);
+    @try {
+        identifier = [self.replay saveExternalImageResourceData:bytes mimeType:@"image/png"];
+        XCTAssertNotNil(identifier);
+        if (!identifier) return;
+        NSDictionary *image = @{@"type":@"image", @"resourceId":identifier};
+        NSDictionary *record = @{@"type":@10, @"timestamp":@1000, @"data":@{@"wireframes":@[image]}};
+        NSDictionary *payload = @{@"applicationID":@"app", @"sessionID":@"A", @"viewID":@"view-A", @"records":@[record]};
+        segment = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        [self.replay writeExternalSegment:[[NSString alloc] initWithData:segment encoding:NSUTF8StringEncoding] viewID:@"view-A"];
+        [native write:@[asset]];
+        // Both writers have captured session A before the file queue sees session B.
+        dispatch_sync([feature valueForKey:@"processorsQueue"], ^{});
+        [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"B", FT_KEY_VIEW_ID:@"view-B",
+                                                FT_RUM_KEY_SAMPLED_FOR_ERROR_SESSION:@(errorSampled)}];
+        XCTAssertEqual(coordinator.sampleState, errorSampled ? FTRecordingSampleStateError : FTRecordingSampleStateNormal);
+    } @finally {
+        dispatch_resume(self.files);
+    }
+    [self drainFiles];
+    XCTAssertEqualObjects([self payloads:self.records.granted], @[segment]);
+    XCTAssertEqual(self.resources.errorSampled.files.count, 0u);
+    NSArray *images = [self payloads:self.resources.granted];
+    XCTAssertEqual(images.count, errorSampled ? 1u : 2u);
+    NSMutableDictionary *stored = [NSMutableDictionary new];
+    for (NSData *payload in images) {
+        FTEnrichedResource *image = [[FTEnrichedResource alloc] initWithData:payload];
+        XCTAssertEqualObjects(image.appId, @"app");
+        stored[image.identifier] = image.data;
+    }
+    XCTAssertEqualObjects(stored[identifier], bytes);
+    XCTAssertEqualObjects(stored[asset.identifier], errorSampled ? nil : asset.data);
 }
 
 - (void)testExternalImageUsesOrdinaryDirectoryDuringErrorSampling {

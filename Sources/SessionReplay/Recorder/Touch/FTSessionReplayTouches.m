@@ -52,7 +52,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
     [self reset];
 }
 
-- (void)shutdown {
+- (void)shutDown {
     self.invalidated = YES;
     self.collectionAllowed = ^BOOL{ return NO; };
     [self stopMonitoringTouches];
@@ -229,7 +229,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
 
 @implementation FTSessionReplayTouches
 
-- (void)shutdown {
+- (void)shutDown {
     self.collectionAllowed = ^BOOL{ return NO; };
     [self reset];
     if (self.eventMonitor) [NSEvent removeMonitor:self.eventMonitor];

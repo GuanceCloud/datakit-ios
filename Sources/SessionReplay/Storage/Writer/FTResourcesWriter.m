@@ -76,14 +76,17 @@ static BOOL FTAdmitResource(BOOL (^admission)(void)) {
     if (!data.length) { completion(NO); return; }
 
     FTFeatureScope *scope = _featureScope;
+    BOOL externalImages = _externalImages;
     [scope eventWriteContext:^(FTFeatureContext *context, id<FTWriter> writer) {
         if (!context.canWrite || !FTAdmitResource(admission)) { completion(NO); return; }
-        if (self->_externalImages && context.sampleState == FTRecordingSampleStateError) {
+        if (externalImages && context.sampleState == FTRecordingSampleStateError) {
             writer = [scope.storage writerForSampleState:FTRecordingSampleStateNormal];
         }
         [scope.storage writeResourceData:data identifier:identifier writer:writer sampleState:context.sampleState
             admission:^BOOL{
-                return scope.canWrite && scope.sampleState == context.sampleState && FTAdmitResource(admission);
+                // External images use the ordinary resource directory in both sampled states.
+                return scope.canWrite && (externalImages || scope.sampleState == context.sampleState) &&
+                    FTAdmitResource(admission);
             } completion:^(BOOL persisted) {
                 [scope enqueueContextOperation:^(FTFeatureContext *currentContext) {
                     completion(persisted && currentContext.canWrite && FTAdmitResource(admission));
