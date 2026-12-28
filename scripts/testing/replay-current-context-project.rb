@@ -24,7 +24,7 @@ end
   target.source_build_phase.add_file_reference(file)
 end
 target.build_configurations.each do |config|
-  config.build_settings['HEADER_SEARCH_PATHS'] = ["#{root}/Sources/**"]
+  config.build_settings['HEADER_SEARCH_PATHS'] = [root, "#{root}/Sources/**"]
   config.build_settings['GENERATE_INFOPLIST_FILE'] = 'YES'
   config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = 'com.guance.tests.replay-current-context'
   config.build_settings['CLANG_ENABLE_MODULES'] = 'YES'

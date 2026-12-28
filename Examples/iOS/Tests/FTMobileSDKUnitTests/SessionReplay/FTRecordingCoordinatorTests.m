@@ -78,13 +78,15 @@
 
 - (FTRecordingCoordinator *)coordinatorWithScheduler:(FTRecordingCoordinatorTestScheduler *)scheduler {
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.startRecordingImmediately = NO;
     FTSessionReplayTouches *touches = [[FTSessionReplayTouches alloc]initWithWindowObserver:[FTWindowObserver new]];
-    return [[FTRecordingCoordinator alloc]
+    FTRecordingCoordinator *coordinator = [[FTRecordingCoordinator alloc]
         initWithConfig:config
-        processorsQueue:dispatch_queue_create("com.ft.test.recording-coordinator", DISPATCH_QUEUE_SERIAL)
         scheduler:scheduler
         touches:touches
-        trackingConsentDidChange:nil];
+        sampleStateDidChange:nil];
+    coordinator.recorder = [FTRecordingCoordinatorTestRecorder new];
+    return coordinator;
 }
 
 - (void)testSessionReplayRecordingStartsForErrorSampleState {
@@ -129,7 +131,7 @@
     XCTAssertEqual(scheduler.startCount, 1);
 
     [coordinator setExternalRecorderActive:NO forOwner:@"unity-player"];
-    XCTAssertEqual(recorder.forceFullSnapshotCount, 1);
+    XCTAssertEqual(recorder.forceFullSnapshotCount, 2);
     XCTAssertEqual(scheduler.startCount, 2);
 }
 

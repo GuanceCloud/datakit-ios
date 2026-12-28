@@ -1,4 +1,4 @@
-# Copyright 2026 TRUEWATCH TECHNOLOGY INC PTE. LTD.
+# Copyright 2026 Shanghai Guance Information Technology Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -58,7 +58,7 @@ settings = {
   'ONLY_ACTIVE_ARCH' => 'YES',
   'GCC_OPTIMIZATION_LEVEL' => '0', 'DEBUG_INFORMATION_FORMAT' => 'dwarf-with-dsym',
   'PRODUCT_NAME' => 'FTSDKShutdownDeadlockProbe',
-  'PRODUCT_BUNDLE_IDENTIFIER' => 'com.truewatch.audit.lc001',
+  'PRODUCT_BUNDLE_IDENTIFIER' => 'com.guance.audit.lc001',
   'INFOPLIST_FILE' => File.join(output, 'Info.plist'),
   'CODE_SIGN_STYLE' => 'Manual', 'CODE_SIGN_IDENTITY' => '-',
   'CODE_SIGN_ENTITLEMENTS' => File.join(output, 'Probe.entitlements'),
@@ -105,4 +105,4 @@ File.write(File.join(output, 'FTSDKShutdownDeadlockProbe.xcodeproj', 'xcsharedda
   <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="#{target}" BuildableName="FTSDKShutdownDeadlockProbe.app" BlueprintName="FTSDKShutdownDeadlockProbe" ReferencedContainer="container:FTSDKShutdownDeadlockProbe.xcodeproj"/>
   </BuildActionEntry></BuildActionEntries></BuildAction></Scheme>
 XML
-puts JSON.pretty_generate(root: root, product: product, project: File.join(output, 'FTSDKShutdownDeadlockProbe.xcodeproj'), scheme: 'FTSDKShutdownDeadlockProbe', bundle_id: 'com.truewatch.audit.lc001')
+puts JSON.pretty_generate(root: root, product: product, project: File.join(output, 'FTSDKShutdownDeadlockProbe.xcodeproj'), scheme: 'FTSDKShutdownDeadlockProbe', bundle_id: 'com.guance.audit.lc001')

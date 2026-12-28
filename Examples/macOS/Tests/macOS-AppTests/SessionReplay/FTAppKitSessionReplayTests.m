@@ -21,6 +21,8 @@
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
 #import <WebKit/WebKit.h>
+#import "FTCoreDirectory.h"
+#import "FTDirectory.h"
 #import "FTFeatureUpload.h"
 #import "FTFileWriter.h"
 #import "FTHTTPClient.h"
@@ -129,7 +131,8 @@
 - (BOOL)isErrorSampled {
     return NO;
 }
-- (void)write:(NSData *)data forceNewFile:(BOOL)force {
+- (void)write:(NSData *)data forceNewFile:(BOOL)force captureTime:(NSTimeInterval)captureTime
+     baseline:(NSData *(^)(void))baseline {
     self.recordData = data;
     [self.writeExpectation fulfill];
 }
@@ -154,6 +157,81 @@
     config.sessionReplayOnErrorSampleRate = 0;
 
     [[FTRumSessionReplay sharedInstance] startWithSessionReplayConfig:config];
+}
+
+- (FTRumSessionReplay *)makeIsolatedReplay {
+    FTDirectory *directory = [[FTDirectory alloc] initWithSubdirectoryPath:NSUUID.UUID.UUIDString];
+    FTRumSessionReplay *replay = [FTRumSessionReplay new];
+    [replay setValue:[[FTCoreDirectory alloc] initWithDirectory:directory] forKey:@"coreDirectory"];
+    [self addTeardownBlock:^{
+        [replay shutDown];
+        dispatch_queue_t filesQueue = [replay valueForKeyPath:@"replayStorage.filesQueue"];
+        if (filesQueue) dispatch_sync(filesQueue, ^{});
+        [NSFileManager.defaultManager removeItemAtURL:directory.url error:NULL];
+    }];
+    return replay;
+}
+
+- (void)testMacOSBackgroundReplayStartupCanProceedWhileMainThreadIsReadyToClear {
+    XCTAssertTrue(NSThread.isMainThread);
+    FTRumSessionReplay *replay = [self makeIsolatedReplay];
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.sampleRate = 100;
+    dispatch_semaphore_t initialized = dispatch_semaphore_create(0);
+    XCTestExpectation *startupReturned = [self expectationWithDescription:@"Replay startup returned"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [replay startWithSessionReplayConfig:config];
+        dispatch_semaphore_signal(initialized);
+        [startupReturned fulfill];
+    });
+
+    // Hold the main queue at the clear entry point. A timeout lets the old
+    // synchronous installer run later, so a regression fails without hanging the suite.
+    long startupWait = dispatch_semaphore_wait(initialized, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    XCTAssertEqual(startupWait, 0L, @"Background startup must be able to release the lifecycle lock while main is busy.");
+    if (startupWait == 0) [replay clearAllSessionReplayData];
+    [self waitForExpectations:@[startupReturned] timeout:5];
+
+    XCTestExpectation *mainQueueDrained = [self expectationWithDescription:@"Main queue reached event monitor check"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        XCTAssertNotNil([replay valueForKeyPath:@"sessionReplayFeature.recordingCoordinator.touches.eventMonitor"]);
+        [mainQueueDrained fulfill];
+    });
+    [self waitForExpectations:@[mainQueueDrained] timeout:5];
+}
+
+- (void)testMacOSReplayShutdownSkipsQueuedEventMonitorInstallation {
+    XCTAssertTrue(NSThread.isMainThread);
+    FTRumSessionReplay *replay = [self makeIsolatedReplay];
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.sampleRate = 100;
+    [replay startWithSessionReplayConfig:config];
+    FTSessionReplayTouches *touches = [replay valueForKeyPath:@"sessionReplayFeature.recordingCoordinator.touches"];
+    XCTAssertNotNil(touches);
+
+    XCTestExpectation *checkedMonitor = [self expectationWithDescription:@"Check monitor before queued shutdown cleanup"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        XCTAssertNil([touches valueForKey:@"eventMonitor"]);
+        [checkedMonitor fulfill];
+    });
+
+    // Close admission from the background while the installer is still queued.
+    // The check above runs ahead of shutdown's asynchronous main-thread cleanup.
+    dispatch_semaphore_t closed = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [replay shutDown];
+        dispatch_semaphore_signal(closed);
+    });
+    long shutdownWait = dispatch_semaphore_wait(closed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    XCTAssertEqual(shutdownWait, 0L);
+    [self waitForExpectations:@[checkedMonitor] timeout:5];
+
+    XCTestExpectation *mainQueueDrained = [self expectationWithDescription:@"Main queue drained after shutdown"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        XCTAssertNil([touches valueForKey:@"eventMonitor"]);
+        [mainQueueDrained fulfill];
+    });
+    [self waitForExpectations:@[mainQueueDrained] timeout:5];
 }
 
 - (void)testMacOSSessionReplayPresetUsesNativePlatformMetadata {

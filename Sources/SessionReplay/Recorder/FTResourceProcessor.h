@@ -24,7 +24,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface FTResourceProcessor : NSObject
 
 - (instancetype)initWithQueue:(dispatch_queue_t)queue resourceWriter:(id<FTResourcesWriting>)resourceWriter;
-- (void)process:(NSArray<id<FTSRResource>> *)resources context:(FTSRContext *)context;
+- (void)process:(NSArray<id<FTSRResource>> *)resources context:(FTSRContext *)context captureTime:(NSTimeInterval)captureTime;
 @end
 
 NS_ASSUME_NONNULL_END

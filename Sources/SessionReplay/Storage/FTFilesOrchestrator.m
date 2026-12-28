@@ -78,6 +78,7 @@
     [self purgeFilesDirectoryIfNeeded];
     NSTimeInterval current = [[NSDate date] timeIntervalSinceReferenceDate];
     NSString *name = [NSString stringWithFormat:@"%.f",round(current*1000)];
+    if (self.usesUniqueFileNames) name = [name stringByAppendingFormat:@"-%@", NSUUID.UUID.UUIDString];
     if (self.prefix.length > 0) {
         name = [NSString stringWithFormat:@"%@_%@", self.prefix, name];
     }
@@ -137,11 +138,8 @@
         }
     }];
     NSArray *filesFromOldest = [deleteObsolete sortedArrayUsingComparator:^NSComparisonResult(FTFile * obj1, FTFile * obj2) {
-        if([obj1.name integerValue] < [obj2.name integerValue]){
-            return NSOrderedAscending;
-        }else{
-            return NSOrderedDescending;
-        }
+        NSComparisonResult order = [obj1.fileCreationDate compare:obj2.fileCreationDate];
+        return order == NSOrderedSame ? [obj1.url.lastPathComponent compare:obj2.url.lastPathComponent] : order;
     }];
     NSMutableArray *readableArray = [NSMutableArray new];
     [filesFromOldest enumerateObjectsUsingBlock:^(FTFile * _Nonnull obj, NSUInteger idx, BOOL * _Nonnull stop) {

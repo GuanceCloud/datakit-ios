@@ -39,6 +39,7 @@
 #import "FTWeakMapTable.h"
 #import "FTThreadDispatchManager.h"
 #import "NSDate+FTUtil.h"
+#import "FTDateUtil.h"
 #if TARGET_OS_OSX
 #import "FTElectronWebViewTrackingProtocol.h"
 #endif
@@ -300,9 +301,14 @@ allowedWebViewHostsString:(NSString *)hostsString
         FTInnerLogError(@"exception: %@",exception);
     }
 }
+- (long long)replayErrorTimestamp {
+    return [NSDate ft_currentNanosecondTimeStamp];
+}
+
 - (void)processWebViewBridgeEvent:(id)message
                            slotId:(int64_t)slotID
                          bindInfo:(FTBindInfo *)info{
+    NSTimeInterval captureTime = FTDateUtil.systemUptime;
     @try {
         NSDictionary *messageDic = [message isKindOfClass:NSDictionary.class]?message:[FTJSONUtil dictionaryWithJsonString:message];
         
@@ -399,7 +405,7 @@ allowedWebViewHostsString:(NSString *)hostsString
                     }
                 }else if ([measurement isEqualToString:FT_RUM_SOURCE_ERROR]){
                     [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeyRumError message:@{
-                        @"error_date":@([NSDate ft_currentNanosecondTimeStamp]),
+                        @"error_date":@([self replayErrorTimestamp]),
                         @"error_crash":@(NO)
                     } sync:NO];
                 }
@@ -410,6 +416,7 @@ allowedWebViewHostsString:(NSString *)hostsString
                 return;
             }
             NSMutableDictionary *dict = [messageDic mutableCopy];
+            dict[@"replayCaptureUptime"] = @(captureTime);
             [dict setValue:[NSString stringWithFormat:@"%lld",slotID] forKey:@"slotId"];
             [dict setValue:(info.linkRUMKeysInfo ?: info.container.ft_linkRumKeysInfo)
                     forKey:FT_LINK_RUM_KEYS];
@@ -479,6 +486,11 @@ allowedWebViewHostsString:(NSString *)hostsString
     return slotIds;
 }
 - (void)takeSubsequentFullSnapshot{
+    // Resolving weak WebViews, hashing them and invoking WebKit all belong to UI.
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self takeSubsequentFullSnapshot]; });
+        return;
+    }
     NSMutableArray<WKWebView *> *webViews = [NSMutableArray array];
     [self.lock lock];
     @try {
@@ -498,7 +510,7 @@ allowedWebViewHostsString:(NSString *)hostsString
     }
     for (WKWebView *webView in webViews) {
         [FTThreadDispatchManager performBlockDispatchMainAsync:^{
-            [webView evaluateJavaScript:@"DATAFLUX_RUM.takeSubsequentFullSnapshot()" completionHandler:nil];
+            [webView evaluateJavaScript:@"window.DATAFLUX_RUM && window.DATAFLUX_RUM.takeSubsequentFullSnapshot()" completionHandler:nil];
         }];
     }
 #if TARGET_OS_OSX

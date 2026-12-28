@@ -35,6 +35,14 @@
 #import "FTRecordWriter.h"
 NSTimeInterval const kFullSnapshotInterval = 20.0;
 
+static NSArray<FTSRRecord> *FTNativeBaseline(FTSRMetaRecord *meta, long long timestamp, NSArray<FTSRWireframe> *frames) {
+    FTSRFocusRecord *focus = [[FTSRFocusRecord alloc] initWithTimestamp:timestamp];
+    focus.hasFocus = YES;
+    FTSRFullSnapshotRecord *full = [[FTSRFullSnapshotRecord alloc] initWithTimestamp:timestamp];
+    full.wireframes = frames;
+    return (NSArray<FTSRRecord> *)@[meta, focus, full];
+}
+
 @interface FTSnapshotProcessor()
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) FTRecordWriter *recordWriter;
@@ -114,15 +122,8 @@ NSTimeInterval const kFullSnapshotInterval = 20.0;
         
         // 3.1.New view full save
         if (fullSnapshotRequired){
-            // meta focus full
-            FTSRMetaRecord *metaRecord = [[FTSRMetaRecord alloc]initWithViewTreeSnapshot:viewTreeSnapshot];
-            FTSRFocusRecord *focusRecord = [[FTSRFocusRecord alloc]initWithTimestamp:[viewTreeSnapshot.context.date ft_millisecondTimeStamp]];
-            focusRecord.hasFocus = YES;
-            FTSRFullSnapshotRecord *fullRecord = [[FTSRFullSnapshotRecord alloc]initWithTimestamp:[viewTreeSnapshot.context.date ft_millisecondTimeStamp]];
-            fullRecord.wireframes = wireframes;
-            [records addObject:metaRecord];
-            [records addObject:focusRecord];
-            [records addObject:fullRecord];
+            FTSRMetaRecord *meta = [[FTSRMetaRecord alloc] initWithViewTreeSnapshot:viewTreeSnapshot];
+            [records addObjectsFromArray:FTNativeBaseline(meta, [viewTreeSnapshot.context.date ft_millisecondTimeStamp], wireframes)];
             [[FTWKWebViewHandler sharedInstance] takeSubsequentFullSnapshot];
         }else if(self.lastSRWireframes == nil){
             //3.2 Has lastSnapshot, but no wireframe collected
@@ -150,25 +151,52 @@ NSTimeInterval const kFullSnapshotInterval = 20.0;
                 [records addObject:viewportRecord];
             }
         }
+        NSUInteger pointerStart = records.count;
         // 4.Treat touches as incremental addition
+        NSTimeInterval captureTime = viewTreeSnapshot.captureTime;
+        NSTimeInterval clearTime = self.recordWriter.latestClearTime;
         if (touchSnapshot!=nil){
+            long long pointerTimestamp = touchSnapshot.timestamp;
             for (FTTouchCircle *touch in touchSnapshot.touches) {
+                if (touch.captureTime < clearTime) continue;
+                // Keep the oldest included input so a later clear can still
+                // reject the batch before append, including baseline fallback.
+                if (touch.captureTime > 0) captureTime = MIN(captureTime, touch.captureTime);
+                if (records.count == pointerStart) pointerTimestamp = touch.timestamp;
                 PointerInteractionData *pointer = [[PointerInteractionData alloc]initWithTouch:touch];
-                FTSRIncrementalSnapshotRecord *pointerRecord = [[FTSRIncrementalSnapshotRecord alloc]initWithData:pointer timestamp:touchSnapshot.timestamp];
+                FTSRIncrementalSnapshotRecord *pointerRecord = [[FTSRIncrementalSnapshotRecord alloc]initWithData:pointer timestamp:pointerTimestamp];
                 [records addObject:pointerRecord];
             }
         }
         // 5.Data writing
-        if(records.count>0){
+        if (records.count || self.recordWriter.nativeBaselineMissing) {
             FTEnrichedRecord *fullRecord = [[FTEnrichedRecord alloc]initWithContext:viewTreeSnapshot.context records:records];
             fullRecord.bindInfo = self.lastBindInfo;
             fullRecord.webViewSlotIDs = viewTreeSnapshot.webViewSlotIDs.count>0? viewTreeSnapshot.webViewSlotIDs.allObjects:nil;
             // 5.1. Synchronize page collection status to RUM-View
-            [self trackRecord:fullRecord];
+            if (records.count) [self trackRecord:fullRecord];
             // 5.2. Write data to file
-            NSData *data = [fullRecord toJSONData];
-            if(data){
-                [self.recordWriter write:data forceNewFile:isNewView];
+            NSData *data = records.count ? [fullRecord toJSONData] : nil;
+            if (data || !records.count) {
+                if (fullSnapshotRequired) {
+                    [self.recordWriter write:data forceNewFile:isNewView captureTime:captureTime baseline:^{ return data; }];
+                } else {
+                    // Keep only this frame's masked wireframes and pointers in flight. Never retain
+                    // the view tree or replay a rejected event. Encode a replacement only on loss.
+                    FTSRMetaRecord *meta = [[FTSRMetaRecord alloc] initWithViewTreeSnapshot:viewTreeSnapshot];
+                    long long timestamp = [viewTreeSnapshot.context.date ft_millisecondTimeStamp];
+                    NSArray *pointers = [records subarrayWithRange:NSMakeRange(pointerStart, records.count - pointerStart)];
+                    NSArray<FTSRWireframe> *frames = [wireframes copy];
+                    FTEnrichedRecord *replacement = [[FTEnrichedRecord alloc] initWithContext:viewTreeSnapshot.context
+                                                                                      records:(NSArray<FTSRRecord> *)pointers];
+                    replacement.bindInfo = [fullRecord.bindInfo copy];
+                    replacement.webViewSlotIDs = fullRecord.webViewSlotIDs;
+                    [self.recordWriter write:data forceNewFile:NO captureTime:captureTime baseline:^NSData *{
+                        NSArray *base = FTNativeBaseline(meta, timestamp, frames);
+                        replacement.records = (NSArray<FTSRRecord> *)[base arrayByAddingObjectsFromArray:pointers];
+                        return [replacement toJSONData];
+                    }];
+                }
                 // 6.Record current data for comparison with next data
                 self.lastSnapshot = viewTreeSnapshot;
                 self.lastSRWireframes = wireframes;
@@ -177,7 +205,7 @@ NSTimeInterval const kFullSnapshotInterval = 20.0;
                 FTInnerLogError(@"[Session Replay] Snapshot Records to Json Data error");
             }
         }
-        [self.resourceProcessor process:srBuilder.resources context:viewTreeSnapshot.context];
+        [self.resourceProcessor process:srBuilder.resources context:viewTreeSnapshot.context captureTime:viewTreeSnapshot.captureTime];
 
         if (isTimeForFullSnapshot) {
             [[FTWKWebViewHandler sharedInstance] takeSubsequentFullSnapshot];

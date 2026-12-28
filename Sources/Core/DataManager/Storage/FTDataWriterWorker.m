@@ -71,7 +71,7 @@ static NSString *FTMetricLine(NSString *name, NSDictionary *tags, NSDictionary *
 @property (nonatomic, assign) NSTimeInterval cacheInvalidTimeInterval;
 @property (atomic, assign) NSTimeInterval lastErrorTimeInterval;
 @property (nonatomic, assign) long long processStartTime;
-@property (nonatomic, assign) long long lastProcessFatalErrorTime;
+@property (atomic, assign) long long lastProcessFatalErrorTime;
 @property (nonatomic, strong) dispatch_queue_t errorSampledConsumeQueue;
 /// Only the recovery queue can advance or clear a failed promotion.
 @property (nonatomic, assign) long long pendingPromotionTime;

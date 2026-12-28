@@ -20,18 +20,21 @@
 #import "FTFeature.h"
 
 NS_ASSUME_NONNULL_BEGIN
-@protocol FTRemoteFeature,FTDataStore,FTCacheWriter,FTScheduler;
-@class FTSessionReplayConfig,FTFeatureStorage;
+@protocol FTRemoteFeature,FTCacheWriter,FTScheduler;
+@class FTSessionReplayConfig,FTFeatureStorage,FTReplayStorage;
 @interface FTSessionReplayFeature : NSObject<FTRemoteFeature>
 @property (nonatomic, copy) NSString *name;
+/// The runtime owns the shared storage and publishes it to the message bus after scheduling recovery.
+@property (atomic, weak, nullable) FTReplayStorage *replayStorage;
 @property (nonatomic, strong) FTPerformancePresetOverride *performanceOverride;
 @property (nonatomic, strong) id<FTFeatureRequestBuilder> requestBuilder;
 
 -(instancetype)initWithConfig:(FTSessionReplayConfig *)config;
 
--(void)startWithRecordStorage:(FTFeatureStorage *)recordStorage resourceStorage:(FTFeatureStorage *)resourceStorage resourceDataStore:(nullable id<FTDataStore>)dataStore;
+-(void)startWithRecordStorage:(FTFeatureStorage *)recordStorage resourceStorage:(FTFeatureStorage *)resourceStorage;
 
 - (void)startRecording;
+- (void)stopRecording;
 - (void)shutDown;
 
 - (nullable NSDictionary *)currentExternalRUMContext;

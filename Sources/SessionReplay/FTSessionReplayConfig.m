@@ -64,11 +64,32 @@ static NSString *FTStringFromImagePrivacyLevel(FTImagePrivacyLevel level) {
 @property (nonatomic, assign) BOOL externalRecorderMode;
 @property (nonatomic, assign) BOOL fineGrainedMaskingSet;
 @property (nonatomic, assign) FTSRPrivacy privacy;
+// Preserve property metadata for alpha clients that inspect the configuration at runtime.
+@property (nonatomic, assign) FTSessionReplayTrackingConsent trackingConsent;
 @end
 @implementation FTSessionReplayConfig
-// Keep deprecated sampling accessors for backward compatibility.
+// Compatibility adapters for the legacy writer and sampling settings.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-implementations"
++ (FTReplayAuthorization)authorizationForLegacyConsent:(NSInteger)consent {
+    switch (consent) {
+        case FTSessionReplayTrackingConsentGranted: return FTReplayAuthorizationGranted;
+        case FTSessionReplayTrackingConsentPending: return FTReplayAuthorizationPending;
+        case FTSessionReplayTrackingConsentNotGranted:
+        default: return FTReplayAuthorizationNotGranted;
+    }
+}
+
+- (void)setTrackingConsent:(FTSessionReplayTrackingConsent)consent {
+    self.initialAuthorization = [FTSessionReplayConfig authorizationForLegacyConsent:consent];
+}
+- (FTSessionReplayTrackingConsent)trackingConsent {
+    switch (self.initialAuthorization) {
+        case FTReplayAuthorizationGranted: return FTSessionReplayTrackingConsentGranted;
+        case FTReplayAuthorizationPending: return FTSessionReplayTrackingConsentPending;
+        case FTReplayAuthorizationNotGranted: return FTSessionReplayTrackingConsentNotGranted;
+    }
+}
 - (int)sampleRate {
     return (int)_sessionReplaySamplingRate;
 }
@@ -105,6 +126,8 @@ static NSString *FTStringFromImagePrivacyLevel(FTImagePrivacyLevel level) {
     if(self){
         _sessionReplaySamplingRate = 100.0f;
         _sessionReplayOnErrorSamplingRate = 0.0f;
+        _initialAuthorization = FTReplayAuthorizationGranted;
+        _startRecordingImmediately = YES;
         _imagePrivacy = FTImagePrivacyLevelMaskAll;
         _touchPrivacy = FTTouchPrivacyLevelHide;
         _textAndInputPrivacy = FTTextAndInputPrivacyLevelMaskAll;
@@ -161,6 +184,8 @@ static NSString *FTStringFromImagePrivacyLevel(FTImagePrivacyLevel level) {
     FTSessionReplayConfig *config = [[[self class] allocWithZone:zone] init];
     config->_sessionReplaySamplingRate = _sessionReplaySamplingRate;
     config->_sessionReplayOnErrorSamplingRate = _sessionReplayOnErrorSamplingRate;
+    config.initialAuthorization = self.initialAuthorization;
+    config.startRecordingImmediately = self.startRecordingImmediately;
     config.touchPrivacy = self.touchPrivacy;
     config.imagePrivacy = self.imagePrivacy;
     config.textAndInputPrivacy = self.textAndInputPrivacy;

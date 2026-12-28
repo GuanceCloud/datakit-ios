@@ -1,4 +1,4 @@
-# Copyright 2026 TRUEWATCH TECHNOLOGY INC PTE. LTD.
+# Copyright 2026 Shanghai Guance Information Technology Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -20,7 +20,7 @@ parser.add_argument('--app',required=True)
 parser.add_argument('--cases', nargs='+', choices=['primary','no-reentry','blocked-provider','restart'], default=['primary','no-reentry','blocked-provider','restart'], help='Cross-queue subprocess cases; module regressions run in FTResourceLifecycleTest.')
 args=parser.parse_args()
 out=pathlib.Path(args.output);out.mkdir(parents=True,exist_ok=False)
-bundle='com.truewatch.audit.lc001'
+bundle='com.guance.audit.lc001'
 commands=[]
 def command(argv,stem,timeout=60):
     started=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat()

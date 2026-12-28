@@ -21,6 +21,8 @@
 NS_ASSUME_NONNULL_BEGIN
 @class FTDirectory;
 @interface FTFeatureDataStore : NSObject<FTDataStore>
+/// Call on the file queue that owns this data store.
+- (BOOL)clearAllDataOnFileQueue;
 -(instancetype)initWithFeature:(NSString *)feature 
                          queue:(dispatch_queue_t)queue
                      directory:(FTDirectory *)directory;

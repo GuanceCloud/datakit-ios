@@ -22,6 +22,7 @@
 #import "FTDataStoreFileWriter.h"
 #import "FTFile.h"
 #import "FTSessionReplayCoreImports.h"
+#import "FTProcessSuddenTerminationControl.h"
 @interface FTFeatureDataStore()
 @property (nonatomic, copy) NSString *feature;
 @property (nonatomic, copy) NSString *directoryPath;
@@ -42,9 +43,14 @@
     }
     return self;
 }
+- (BOOL)clearAllDataOnFileQueue {
+    NSURL *index = [self.directory.url URLByAppendingPathComponent:self.directoryPath];
+    return [FTDirectory removeIndexAtURL:index];
+}
+
 - (void)removeValueForKey:(NSString *)key{
     __weak typeof(self) weakSelf = self;
-    dispatch_async(self.queue, ^{
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.queue operation:^{
         __strong __typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) {
             return;
@@ -54,12 +60,12 @@
         } @catch (NSException *exception) {
             FTInnerLogError(@"[Session Replay] EXCEPTION: %@", exception.description);
         }
-    });
+    }];
 }
 
 - (void)setValue:(NSData *)value forKey:(NSString *)key version:(FTDataStoreKeyVersion)version { 
     __weak typeof(self) weakSelf = self;
-    dispatch_async(self.queue, ^{
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.queue operation:^{
         __strong __typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) {
             return;
@@ -69,7 +75,7 @@
         } @catch (NSException *exception) {
             FTInnerLogError(@"[Session Replay] EXCEPTION: %@", exception.description);
         }
-    });
+    }];
 }
 
 - (void)valueForKey:(NSString *)key callback:(DataStoreValueResult)callback{

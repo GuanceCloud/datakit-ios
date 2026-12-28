@@ -284,7 +284,17 @@
     return self;
 }
 @end
-@implementation FTEnrichedResource
+@implementation FTEnrichedResource {
+    NSTimeInterval _captureTime;
+}
+
+- (NSTimeInterval)captureTime {
+    return _captureTime;
+}
+
+- (void)setCaptureTime:(NSTimeInterval)captureTime {
+    _captureTime = captureTime;
+}
 
 -(instancetype)init{
     self = [super init];
@@ -303,6 +313,10 @@
                                          [NSString class],
                                          [NSData class],
                                          [NSDictionary class],
+                                         // Bind info can contain nested JSON values in existing resource files.
+                                         [NSArray class],
+                                         [NSNumber class],
+                                         [NSNull class],
                                          nil];
 
         FTEnrichedResource *resource = [NSKeyedUnarchiver unarchivedObjectOfClasses:allowedClasses fromData:data error:&error];
@@ -325,31 +339,17 @@
 
     return jsonData;
 }
--(NSString *)deduplicationIdentifier{
-    if (self.bindInfo.count == 0) {
-        return self.identifier;
-    }
-    id safeBindInfo = [FTJSONUtil JSONSerializableObject:self.bindInfo];
-    if (![safeBindInfo isKindOfClass:NSDictionary.class]) {
-        return self.identifier;
-    }
-    NSDictionary *identifierContext = @{
-        @"resource_id": self.identifier ?: @"",
-        @"bind_info": safeBindInfo
-    };
-    NSError *error = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:identifierContext options:NSJSONWritingSortedKeys error:&error];
-    if (!data) {
-        FTInnerLogError(@"[Session Replay] Resource deduplication identifier encoding failed: %@", error.localizedDescription);
-        return self.identifier;
-    }
-    unsigned char digest[CC_MD5_DIGEST_LENGTH];
-    CC_MD5(data.bytes, (CC_LONG)data.length, digest);
-    NSMutableString *hash = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
-    for (NSUInteger index = 0; index < CC_MD5_DIGEST_LENGTH; index++) {
-        [hash appendFormat:@"%02x", digest[index]];
-    }
-    return [NSString stringWithFormat:@"%@-%@", self.identifier, hash];
+- (NSString *)availabilityIdentifier {
+    if (!self.appId.length || !self.identifier.length) return nil;
+    // Use the check request's tag value types.
+    NSDictionary *tags = [self.bindInfo isKindOfClass:NSDictionary.class] ? self.bindInfo : @{};
+    NSArray *context = @[self.appId, self.identifier, tags];
+    if (![NSJSONSerialization isValidJSONObject:context]) return nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:context options:NSJSONWritingSortedKeys error:nil];
+    if (!data) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    return [[NSData dataWithBytes:digest length:sizeof(digest)] base64EncodedStringWithOptions:0];
 }
 -(NSString *)getResourceName{
     if ([self.mimeType isEqualToString:@"image/svg+xml"]) {

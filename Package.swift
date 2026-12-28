@@ -124,7 +124,10 @@ let package = Package(
             name: "_FTProtocol",
             dependencies: ["_FTBaseUtils"],
             path: "Sources/Core/Protocol",
-            publicHeadersPath: "."
+            publicHeadersPath: ".",
+            cSettings: [
+                .headerSearchPath("../include"),
+            ]
         ),
         .target(
             name: "_FTRUM",

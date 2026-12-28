@@ -23,11 +23,19 @@
 - (instancetype)initWithGranted:(FTDirectory *)granted
                         pending:(FTDirectory *)pending
                    errorSampled:(FTDirectory *)errorSampled{
+    return [self initWithGranted:granted pending:pending errorSampled:errorSampled pendingErrorSampled:nil];
+}
+
+- (instancetype)initWithGranted:(FTDirectory *)granted
+                        pending:(FTDirectory *)pending
+                   errorSampled:(FTDirectory *)errorSampled
+            pendingErrorSampled:(FTDirectory *)pendingErrorSampled {
     self = [super init];
     if (self) {
         _granted = granted;
         _pending = pending;
         _errorSampled = errorSampled;
+        _pendingErrorSampled = pendingErrorSampled;
     }
     return self;
 }

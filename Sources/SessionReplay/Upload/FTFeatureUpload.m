@@ -35,11 +35,13 @@
 #import "FTFile.h"
 #import "FTUploadConditions.h"
 #import "FTSegmentJSON.h"
+#import "FTSegmentRequest.h"
 #import "FTDataStore.h"
 #import "FTFileWriter.h"
 #import "FTResourceCheckRequest.h"
 #import "FTSRRecord.h"
 #import "FTUploadStatus.h"
+#import "FTReplayStorage.h"
 
 static NSString * const FTReplayAssetsTagsKey = @"tags";
 
@@ -61,6 +63,10 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
 @property (nonatomic, copy) NSString *featureName;
 @property (nonatomic, strong) FTUploadStatus *lastUploadStatus;
 @property (atomic, assign) BOOL cancelled;
+// A failed file stays in the queue. Remember accepted groups on this uploader.
+@property (nonatomic, copy) NSString *uploadingFileKey;
+@property (nonatomic, strong) NSCache<NSString *, NSNumber *> *acceptedSegmentGroups;
+
 @end
 @implementation FTFeatureUpload
 @synthesize readWork = _readWork;
@@ -71,9 +77,12 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
                            requestBuilder:(id<FTFeatureRequestBuilder>)requestBuilder
                       maxBatchesPerUpload:(int)maxBatchesPerUpload
                               performance:(FTPerformancePreset *)performance
-                                  context:(nonnull NSDictionary *)context{
+                                  context:(NSDictionary *)context
+                resourceAvailabilityStore:(FTResourceAvailabilityStore *)resourceAvailabilityStore {
     if ([featureName isEqualToString:@"session-replay-resources"]) {
-        return [[FTImageFeatureUpload alloc]initWithFeatureName:featureName fileReader:fileReader cacheWriter:cacheWriter requestBuilder:requestBuilder maxBatchesPerUpload:maxBatchesPerUpload performance:performance context:context];
+        return [[FTImageFeatureUpload alloc] initWithFeatureName:featureName fileReader:fileReader cacheWriter:cacheWriter
+            requestBuilder:requestBuilder maxBatchesPerUpload:maxBatchesPerUpload performance:performance context:context
+            resourceAvailabilityStore:resourceAvailabilityStore];
     }else{
         return [[FTFeatureUpload alloc]initWithFeatureName:featureName fileReader:fileReader cacheWriter:cacheWriter requestBuilder:requestBuilder maxBatchesPerUpload:maxBatchesPerUpload performance:performance context:context];
     }
@@ -85,6 +94,19 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
                maxBatchesPerUpload:(int)maxBatchesPerUpload
                        performance:(FTPerformancePreset *)performance
                            context:(nonnull NSDictionary *)context
+{
+    return [self initWithFeatureName:featureName fileReader:fileReader cacheWriter:cacheWriter requestBuilder:requestBuilder
+        maxBatchesPerUpload:maxBatchesPerUpload performance:performance context:context startImmediately:YES];
+}
+
+- (instancetype)initWithFeatureName:(NSString *)featureName
+                         fileReader:(id<FTReader>)fileReader
+                        cacheWriter:(id<FTCacheWriter>)cacheWriter
+                     requestBuilder:(id<FTFeatureRequestBuilder>)requestBuilder
+                maxBatchesPerUpload:(int)maxBatchesPerUpload
+                        performance:(FTPerformancePreset *)performance
+                            context:(NSDictionary *)context
+                   startImmediately:(BOOL)startImmediately
 {
     self = [super init];
     if(self){
@@ -103,7 +125,7 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
         _httpClient = [[FTHTTPClient alloc]initWithTimeoutIntervalForRequest:30];
         _uploadConditions = [[FTUploadConditions alloc]init];
         [_uploadConditions startObserver];
-        [self startReadWork];
+        if (startImmediately) [self startReadWork];
     }
     return self;
 }
@@ -116,6 +138,8 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
             return;
         }
         [strongSelf.cacheWriter cleanup];
+        dispatch_block_t maintenance = strongSelf.storageMaintenance;
+        if (maintenance) maintenance();
         NSArray *conditions = [strongSelf.uploadConditions checkForUpload];
         if(conditions.count > 0){
             if([conditions containsObject:@"Upload URL Not Configured"]){
@@ -183,15 +207,21 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
             
             FTBatch *batch = [strongSelf.fileReader readBatch:file];
             if(batch){
+                NSString *fileKey = [file isKindOfClass:FTFile.class] ? ((FTFile *)file).url.path : file.name;
+                strongSelf.uploadingFileKey = fileKey;
                 FTUploadStatus *uploadStatus = [strongSelf flushWithEvent:batch.events parameters:parameters];
+                strongSelf.uploadingFileKey = nil;
                 if (strongSelf.cancelled) return;
                 if(uploadStatus.success){
-                    [strongSelf.requestBuilder.classSerialGenerator increaseRequestSerialNumber];
+                    if (![strongSelf.requestBuilder isKindOfClass:FTSegmentRequest.class]) {
+                        [strongSelf.requestBuilder.classSerialGenerator increaseRequestSerialNumber];
+                    }
                     if(mutableFiles.count == 0){
                         [strongSelf.delay decrease];
                     }
                     FTInnerLogDebug(@"[NETWORK][%@] Upload succeeded: %@",strongSelf.featureName,uploadStatus.debugDescription);
                     strongSelf.lastUploadStatus = nil;
+                    if (fileKey) [strongSelf.acceptedSegmentGroups removeObjectForKey:fileKey];
                     [strongSelf.fileReader markBatchAsRead:batch];
                 }else{
                     strongSelf.lastUploadStatus = uploadStatus;
@@ -213,43 +243,80 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
     dispatch_async(self.queue, uploadWork);
 }
 - (void)scheduleNextCycle{
-    if(!self.cancelled && self.readWork){
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_delay.current * NSEC_PER_SEC)), self.queue, self.readWork);
+    dispatch_block_t readWork = self.readWork;
+    if (!readWork) return;
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_delay.current * NSEC_PER_SEC));
+    // Keep the final check and enqueue together with respect to cancel clearing readWork.
+    pthread_rwlock_rdlock(&_readWorkLock);
+    if (!self.cancelled && _readWork == readWork) {
+        dispatch_after(deadline, self.queue, readWork);
     }
+    pthread_rwlock_unlock(&_readWorkLock);
 }
 #pragma mark upload
 -(FTUploadStatus *)flushWithEvent:(id)event parameters:(NSDictionary *)parameters{
     if (self.cancelled) return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:nil];
     @try {
-        __block FTUploadStatus *uploadStatus = nil;
-        __weak typeof(self) weakSelf = self;
-        dispatch_semaphore_t flushSemaphore = dispatch_semaphore_create(0);
+        if ([self.requestBuilder isKindOfClass:FTSegmentRequest.class]) {
+            return [self flushReplaySegments:event parameters:parameters];
+        }
         [self.requestBuilder requestWithEvents:event parameters:parameters];
-        [self.httpClient sendRequest:self.requestBuilder completion:^(NSHTTPURLResponse * _Nullable httpResponse, NSData * _Nullable data, NSError * _Nullable error) {
-            __strong __typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.cancelled) {
-                dispatch_semaphore_signal(flushSemaphore); 
-                return;
-            }
-            if (error || ![httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
-                FTInnerLogError(@"[NETWORK][%@] %@", strongSelf.featureName,[NSString stringWithFormat:@"Network failure: %@", error ? error : @"Unknown error"]);
-            }else{
-                NSInteger statusCode = httpResponse.statusCode;
-                FTInnerLogDebug(@"[NETWORK][%@] Upload Response statusCode : %ld",strongSelf.featureName,(long)statusCode);
-                if (statusCode != 200 && data.length>0) {
-                    FTInnerLogError(@"[NETWORK][%@] Server exception, try again later responseData = %@",strongSelf.featureName,[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
-                }
-            }
-            uploadStatus = [FTUploadStatus statusWithHTTPResponse:httpResponse error:error previousStatus:strongSelf.lastUploadStatus];
-            dispatch_semaphore_signal(flushSemaphore);
-        }];
-        dispatch_semaphore_wait(flushSemaphore, DISPATCH_TIME_FOREVER);
-        return uploadStatus ?: [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
+        return [self sendPreparedRequest];
     }  @catch (NSException *exception) {
         FTInnerLogError(@"exception %@",exception);
     }
 
     return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
+}
+- (FTUploadStatus *)flushReplaySegments:(NSArray<NSData *> *)events parameters:(NSDictionary *)parameters {
+    FTSegmentRequest *request = (FTSegmentRequest *)self.requestBuilder;
+    NSArray<FTSegmentJSON *> *groups = [request mergedSegmentsFromEvents:events];
+    if (!groups.count) {
+        return [FTUploadStatus successStatus];
+    }
+    NSString *fileKey = self.uploadingFileKey;
+    NSUInteger start = fileKey ? [[self.acceptedSegmentGroups objectForKey:fileKey] unsignedIntegerValue] : 0;
+    for (NSUInteger index = start; index < groups.count; index++) {
+        if (self.cancelled) return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:nil];
+        [request prepareSegment:groups[index] parameters:parameters];
+        FTUploadStatus *status = [self sendPreparedRequest];
+        if (!status.success) return status;
+        [request.classSerialGenerator increaseRequestSerialNumber];
+        if (groups.count > 1 && fileKey) {
+            if (!self.acceptedSegmentGroups) {
+                self.acceptedSegmentGroups = [NSCache new];
+                self.acceptedSegmentGroups.countLimit = 16;
+            }
+            [self.acceptedSegmentGroups setObject:@(index + 1) forKey:fileKey];
+        }
+    }
+    return [FTUploadStatus successStatus];
+}
+
+- (FTUploadStatus *)sendPreparedRequest {
+    __block FTUploadStatus *uploadStatus = nil;
+    __weak typeof(self) weakSelf = self;
+    dispatch_semaphore_t flushSemaphore = dispatch_semaphore_create(0);
+    [self.httpClient sendRequest:self.requestBuilder completion:^(NSHTTPURLResponse * _Nullable httpResponse, NSData * _Nullable data, NSError * _Nullable error) {
+        __strong __typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.cancelled) {
+            dispatch_semaphore_signal(flushSemaphore);
+            return;
+        }
+        if (error || ![httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
+            FTInnerLogError(@"[NETWORK][%@] %@", strongSelf.featureName,[NSString stringWithFormat:@"Network failure: %@", error ? error : @"Unknown error"]);
+        }else{
+            NSInteger statusCode = httpResponse.statusCode;
+            FTInnerLogDebug(@"[NETWORK][%@] Upload Response statusCode : %ld",strongSelf.featureName,(long)statusCode);
+            if (statusCode != 200 && data.length>0) {
+                FTInnerLogError(@"[NETWORK][%@] Server exception, try again later responseData = %@",strongSelf.featureName,[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+            }
+        }
+        uploadStatus = [FTUploadStatus statusWithHTTPResponse:httpResponse error:error previousStatus:strongSelf.lastUploadStatus];
+        dispatch_semaphore_signal(flushSemaphore);
+    }];
+    dispatch_semaphore_wait(flushSemaphore, DISPATCH_TIME_FOREVER);
+    return uploadStatus ?: [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
 }
 - (void)cancel {
     self.cancelled = YES;
@@ -282,6 +349,7 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
 
 @interface FTImageFeatureUpload()
 @property (nonatomic, strong) FTResourceCheckRequest *checkRequest;
+@property (nonatomic, strong, readonly, nullable) FTResourceAvailabilityStore *resourceAvailabilityStore;
 
 @end
 
@@ -294,9 +362,24 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
                maxBatchesPerUpload:(int)maxBatchesPerUpload
                        performance:(FTPerformancePreset *)performance
                            context:(nonnull NSDictionary *)context{
-    self = [super initWithFeatureName:featureName fileReader:fileReader cacheWriter:cacheWriter requestBuilder:requestBuilder maxBatchesPerUpload:maxBatchesPerUpload performance:performance context:context];
+    return [self initWithFeatureName:featureName fileReader:fileReader cacheWriter:cacheWriter requestBuilder:requestBuilder
+        maxBatchesPerUpload:maxBatchesPerUpload performance:performance context:context resourceAvailabilityStore:nil];
+}
+
+- (instancetype)initWithFeatureName:(NSString *)featureName
+                         fileReader:(id<FTReader>)fileReader
+                        cacheWriter:(id<FTCacheWriter>)cacheWriter
+                     requestBuilder:(id<FTFeatureRequestBuilder>)requestBuilder
+                maxBatchesPerUpload:(int)maxBatchesPerUpload
+                        performance:(FTPerformancePreset *)performance
+                            context:(NSDictionary *)context
+          resourceAvailabilityStore:(FTResourceAvailabilityStore *)resourceAvailabilityStore {
+    self = [super initWithFeatureName:featureName fileReader:fileReader cacheWriter:cacheWriter requestBuilder:requestBuilder
+        maxBatchesPerUpload:maxBatchesPerUpload performance:performance context:context startImmediately:NO];
     if (self) {
-        self.checkRequest = [[FTResourceCheckRequest alloc]init];
+        _checkRequest = [FTResourceCheckRequest new];
+        _resourceAvailabilityStore = resourceAvailabilityStore;
+        [self startReadWork];
     }
     return self;
 }
@@ -322,18 +405,26 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
             for (FTEnrichedResource *resource in resourceGroup) {
                 [files addObject:resource.identifier];
             }
-            NSDictionary *content = nil;
-            FTUploadStatus *checkStatus = [self checkImageWithEvent:files parameters:groupParameters content:&content];
-            if (content == nil || content.count == 0) {
+            NSDictionary<NSString *, NSNumber *> *content = nil;
+            NSURL *checkURL = nil;
+            FTUploadStatus *checkStatus = [self checkImageWithEvent:files parameters:groupParameters content:&content checkURL:&checkURL];
+            if (self.cancelled) return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:nil];
+            if (!content) {
                 return checkStatus;
             }
             NSMutableArray<FTEnrichedResource *> *uploadResources = [NSMutableArray new];
+            NSMutableDictionary<NSString *, NSNumber *> *results = self.resourceAvailabilityStore && checkURL ? [NSMutableDictionary new] : nil;
             for (FTEnrichedResource *resource in resourceGroup) {
                 NSNumber *fileExist = content[resource.identifier];
-                if (fileExist && ![fileExist boolValue]) {
+                if (!fileExist.boolValue) {
                     [uploadResources addObject:resource];
                 }
+                if (results) {
+                    NSString *identifier = resource.availabilityIdentifier;
+                    if (identifier) results[identifier] = fileExist;
+                }
             }
+            if (results.count) [self.resourceAvailabilityStore recordCheckResults:results checkURL:checkURL];
             if (uploadResources.count > 0) {
                 FTUploadStatus *uploadStatus = [super flushWithEvent:uploadResources parameters:groupParameters];
                 if (!uploadStatus.success) {
@@ -354,10 +445,14 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
     return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
 }
 
-- (FTUploadStatus *)checkImageWithEvent:(id)event parameters:(NSDictionary *)parameters content:(NSDictionary **)content{
+- (FTUploadStatus *)checkImageWithEvent:(NSArray<NSString *> *)event
+                            parameters:(NSDictionary *)parameters
+                               content:(NSDictionary<NSString *, NSNumber *> **)content
+                              checkURL:(NSURL **)checkURL {
     if (self.cancelled) return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:nil];
     __weak typeof(self) weakSelf = self;
-    __block NSDictionary *responseContent = nil;
+    __block NSDictionary<NSString *, NSNumber *> *responseContent = nil;
+    __block NSURL *responseURL = nil;
     __block FTUploadStatus *uploadStatus = nil;
     dispatch_semaphore_t flushSemaphore = dispatch_semaphore_create(0);
     [self.checkRequest requestWithEvents:event parameters:parameters];
@@ -367,34 +462,33 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
             dispatch_semaphore_signal(flushSemaphore);
             return;
         }
-        if (error || ![httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
-            FTInnerLogError(@"[NETWORK][%@] %@", strongSelf.featureName,[NSString stringWithFormat:@"Network failure: %@", error ? error : @"Unknown error"]);
-        }else{
-            NSInteger statusCode = httpResponse.statusCode;
-            if (statusCode < 200 || statusCode >= 300) {
-                FTInnerLogError(@"[NETWORK][%@] CheckImage Response statusCode : %ld, responseData: %@",
-                                strongSelf.featureName,
-                                (long)statusCode,
-                                [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
-            }else{
-                NSString *dataStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-                NSDictionary *dict = [FTJSONUtil dictionaryWithJsonString:dataStr];
-                id contentValue = dict[@"content"];
-                if ([contentValue isKindOfClass:NSDictionary.class]) {
-                    responseContent = contentValue;
-                }
-                FTInnerLogDebug(@"[NETWORK][%@] CheckImage Response statusCode : %ld \ncontent:%@",strongSelf.featureName,(long)statusCode,responseContent);
-            }
-        }
         NSError *statusError = error;
-        if (!statusError && [httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
+        if (!error && [httpResponse isKindOfClass:NSHTTPURLResponse.class]) {
             NSInteger statusCode = httpResponse.statusCode;
-            BOOL shouldValidateResponseContent = (statusCode >= 200 && statusCode < 300);
-            if (shouldValidateResponseContent && (responseContent == nil || responseContent.count == 0)) {
-                statusError = [NSError errorWithDomain:@"FTSessionReplayUploadErrorDomain"
-                                                  code:-1
-                                              userInfo:@{NSLocalizedDescriptionKey:@"Resource check response content is empty"}];
+            if (statusCode >= 200 && statusCode < 300) {
+                id body = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                id value = [body isKindOfClass:NSDictionary.class] ? body[@"content"] : nil;
+                NSDictionary *availability = [value isKindOfClass:NSDictionary.class] ? value : nil;
+                for (NSString *identifier in event) {
+                    NSNumber *exists = availability[identifier];
+                    if (![exists isKindOfClass:NSNumber.class] ||
+                        (![exists isEqualToNumber:@YES] && ![exists isEqualToNumber:@NO])) {
+                        availability = nil;
+                        break;
+                    }
+                }
+                if (availability) {
+                    responseContent = availability;
+                    responseURL = httpResponse.URL;
+                } else {
+                    statusError = [NSError errorWithDomain:@"FTSessionReplayUploadErrorDomain"
+                        code:-1 userInfo:@{NSLocalizedDescriptionKey:@"Resource check response is missing valid results"}];
+                }
+            } else {
+                FTInnerLogError(@"[NETWORK][%@] Resource check HTTP status %ld", strongSelf.featureName, (long)statusCode);
             }
+        } else {
+            FTInnerLogError(@"[NETWORK][%@] Resource check network failure with code %ld", strongSelf.featureName, (long)error.code);
         }
         uploadStatus = [FTUploadStatus statusWithHTTPResponse:httpResponse error:statusError previousStatus:strongSelf.lastUploadStatus];
         dispatch_semaphore_signal(flushSemaphore);
@@ -403,34 +497,29 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
     if (content) {
         *content = responseContent;
     }
+    if (checkURL) {
+        *checkURL = responseURL;
+    }
     return uploadStatus ?: [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:self.lastUploadStatus];
 }
 
 - (NSArray<NSArray<FTEnrichedResource *> *> *)groupedResourcesByUploadContext:(NSArray<FTEnrichedResource *> *)resources{
-    NSMutableArray<NSMutableArray<FTEnrichedResource *> *> *groups = [NSMutableArray new];
+    // Match the JSON tag types used by the check request. NSDictionary equality equates true and 1.
+    NSMutableDictionary<NSData *, NSMutableArray *> *byContext = [NSMutableDictionary new];
+    NSMutableArray *groups = [NSMutableArray new];
     for (FTEnrichedResource *resource in resources) {
-        BOOL found = NO;
-        for (NSMutableArray<FTEnrichedResource *> *group in groups) {
-            FTEnrichedResource *groupSample = group.firstObject;
-            if ([self isSameUploadContext:resource another:groupSample]) {
-                [group addObject:resource];
-                found = YES;
-                break;
-            }
+        NSArray *context = @[resource.appId ?: @"", resource.bindInfo ?: @{}];
+        NSData *key = [NSJSONSerialization isValidJSONObject:context] ?
+            [NSJSONSerialization dataWithJSONObject:context options:NSJSONWritingSortedKeys error:nil] : nil;
+        NSMutableArray *group = key ? byContext[key] : nil;
+        if (!group) {
+            group = [NSMutableArray new];
+            [groups addObject:group];
+            if (key) byContext[key] = group;
         }
-        if (!found) {
-            [groups addObject:[NSMutableArray arrayWithObject:resource]];
-        }
+        [group addObject:resource];
     }
     return [groups copy];
-}
-
-- (BOOL)isSameUploadContext:(FTEnrichedResource *)resource another:(FTEnrichedResource *)another{
-    NSDictionary *bindInfo = resource.bindInfo ?: @{};
-    NSDictionary *otherBindInfo = another.bindInfo ?: @{};
-    BOOL sameBindInfo = [bindInfo isEqualToDictionary:otherBindInfo];
-    BOOL sameAppID = (resource.appId == another.appId) || [resource.appId isEqualToString:another.appId];
-    return sameBindInfo && sameAppID;
 }
 
 - (NSDictionary *)parametersForResources:(NSArray<FTEnrichedResource *> *)resources baseParameters:(NSDictionary *)baseParameters{

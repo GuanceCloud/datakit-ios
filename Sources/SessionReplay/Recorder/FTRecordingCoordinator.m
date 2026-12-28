@@ -26,50 +26,55 @@
 
 static NSString * const FTDefaultExternalRecorderOwner = @"external";
 
-static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState sampleState) {
-    switch (sampleState) {
-        case FTRecordingSampleStateNormal:
-            return FTTrackingConsentGranted;
-        case FTRecordingSampleStateError:
-            return FTTrackingConsentErrorSampled;
-        case FTRecordingSampleStateNone:
-            return FTTrackingConsentNotGranted;
-    }
-}
-
 @interface FTRecordingCoordinator()
 @property (nonatomic, strong) FTSessionReplayConfig *config;
 @property (nonatomic, strong) FTSessionReplayTouches *touches;
-@property (nonatomic, strong) dispatch_queue_t processorsQueue;
 @property (atomic, strong, nullable) NSDictionary *currentRUMContext;
 @property (atomic, strong, nullable) NSDictionary *bindInfo;
 @property (nonatomic, assign) FTRecordingSampleState sampleState;
 @property (atomic, assign) BOOL recordingEnabled;
+@property (nonatomic, copy, nullable) NSString *externalReplayViewID;
 @property (atomic, assign) BOOL invalidated;
-@property (nonatomic, copy, nullable) FTTrackingConsentChanged trackingConsentDidChange;
+@property (nonatomic, copy, nullable) FTRecordingSampleStateChanged sampleStateDidChange;
 @property (nonatomic, strong) NSMutableSet<NSString *> *activeExternalRecorderOwners;
+#if TARGET_OS_IOS
+// A claim can end before main observes it. Keep admission closed until main resets both monitors.
+@property (nonatomic, assign) BOOL nativeMonitoringResetPending;
+#endif
 @end
 
 @implementation FTRecordingCoordinator
 @synthesize sampleState = _sampleState;
 
 - (instancetype)initWithConfig:(FTSessionReplayConfig *)config
-               processorsQueue:(dispatch_queue_t)processorsQueue
                      scheduler:(id<FTScheduler>)scheduler
                        touches:(FTSessionReplayTouches *)touches
-      trackingConsentDidChange:(nullable FTTrackingConsentChanged)trackingConsentDidChange{
+      sampleStateDidChange:(nullable FTRecordingSampleStateChanged)sampleStateDidChange{
     self = [super init];
     if (self) {
         _config = config;
-        _processorsQueue = processorsQueue;
         _touches = touches;
-        _recordingEnabled = NO;
+        _recordingEnabled = config.startRecordingImmediately;
         _sampleState = FTRecordingSampleStateNone;
-        _trackingConsentDidChange = [trackingConsentDidChange copy];
+        _sampleStateDidChange = [sampleStateDidChange copy];
         _activeExternalRecorderOwners = [NSMutableSet set];
         __weak typeof(self) weakSelf = self;
-        _touches.collectionAllowed = ^BOOL{ return !weakSelf.invalidated; };
+        _touches.collectionAllowed = ^BOOL{
+#if TARGET_OS_IOS
+            return [weakSelf canCaptureNativeViews];
+#else
+            return !weakSelf.invalidated && weakSelf.recordingEnabled;
+#endif
+        };
         [self setScheduler:scheduler];
+#if TARGET_OS_OSX
+        // Replay startup may hold its lifecycle lock on a background thread.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.invalidated) return;
+            [strongSelf.touches startMonitoringMouseEvents];
+        });
+#endif
     }
     return self;
 }
@@ -88,38 +93,72 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
     }
 }
 
-- (FTTrackingConsent)trackingConsent{
-    return self.invalidated ? FTTrackingConsentNotGranted : FTTrackingConsentFromSampleState(self.sampleState);
-}
-
 - (void)setSampleState:(FTRecordingSampleState)sampleState{
-    FTTrackingConsentChanged trackingConsentDidChange = nil;
-    FTTrackingConsent trackingConsent = FTTrackingConsentNotGranted;
+    FTRecordingSampleStateChanged sampleStateDidChange = nil;
     @synchronized (self) {
         if (self.invalidated || _sampleState == sampleState) {
             return;
         }
         _sampleState = sampleState;
-        trackingConsent = FTTrackingConsentFromSampleState(sampleState);
-        trackingConsentDidChange = [self.trackingConsentDidChange copy];
+        sampleStateDidChange = [self.sampleStateDidChange copy];
     }
-    if (trackingConsentDidChange) {
-        trackingConsentDidChange(trackingConsent);
+    if (sampleStateDidChange) {
+        sampleStateDidChange(sampleState);
     }
 }
 
-- (void)startRecording{
-    @synchronized (self) {
-        if (self.invalidated || self.recordingEnabled) return;
-        self.recordingEnabled = YES;
+// Called on the scheduler queue (main) under the coordinator lock.
+- (void)updateNativeMonitoringForExplicitStart:(BOOL)explicitStart {
+    BOOL interrupted = NO;
+#if TARGET_OS_IOS
+    interrupted = _nativeMonitoringResetPending;
+    _nativeMonitoringResetPending = NO;
+#endif
+    BOOL eligible = [self canCaptureNativeViews];
+    // Starting while ineligible changes intent only.
+    if (explicitStart && !eligible && !interrupted) return;
+    if (!eligible || interrupted) {
+        [self.scheduler stop];
+#if TARGET_OS_IOS
+        [self.touches stopMonitoringTouches];
+#else
+        [self.touches reset];
+#endif
     }
+    if (eligible) {
+        if (explicitStart || interrupted) [self.recorder forceFullSnapshot];
+#if TARGET_OS_IOS
+        [self.touches startMonitoringTouches];
+#endif
+        [self.scheduler start];
+    }
+}
+
+- (void)startRecording {
     __weak typeof(self) weakSelf = self;
     [self.scheduler.queue run:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) {
-            return;
+        if (!strongSelf) return;
+        @synchronized (strongSelf) {
+            if (strongSelf.invalidated || strongSelf.recordingEnabled) return;
+            strongSelf.recordingEnabled = YES;
+            [strongSelf updateNativeMonitoringForExplicitStart:YES];
+            [strongSelf updateHasReplay];
         }
-        [strongSelf evaluateRecordingConditions];
+    }];
+}
+
+- (void)stopRecording {
+    __weak typeof(self) weakSelf = self;
+    [self.scheduler.queue run:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        @synchronized (strongSelf) {
+            if (strongSelf.invalidated || !strongSelf.recordingEnabled) return;
+            strongSelf.recordingEnabled = NO;
+            [strongSelf updateNativeMonitoringForExplicitStart:NO];
+            [strongSelf updateHasReplay];
+        }
     }];
 }
 
@@ -132,8 +171,8 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
     [self updateHasReplay];
     [self.scheduler.queue run:^{
         [self.scheduler stop];
-        if ([self.scheduler respondsToSelector:@selector(shutdown)]) [self.scheduler shutdown];
-        [self.touches shutdown];
+        if ([self.scheduler respondsToSelector:@selector(shutDown)]) [self.scheduler shutDown];
+        [self.touches shutDown];
         self.touches = nil;
         self.recorder = nil;
         self.currentRUMContext = nil;
@@ -165,10 +204,25 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
     }];
 }
 
-- (void)captureNextRecord{
+- (void)requestSnapshot {
+    __weak typeof(self) weakSelf = self;
+    [self.scheduler.queue run:^{
+        [weakSelf captureNextRecord];
+    }];
+}
+
+- (BOOL)canCaptureNativeViews {
     @synchronized (self) {
-        if (!self.recordingEnabled || self.trackingConsent == FTTrackingConsentNotGranted) return;
+#if TARGET_OS_IOS
+        if (_nativeMonitoringResetPending) return NO;
+#endif
+        return !self.invalidated && self.recordingEnabled && self.recorder &&
+            _sampleState != FTRecordingSampleStateNone && !self.config.externalRecorderMode && ![self isExternalRecorderActive];
     }
+}
+
+- (void)captureNextRecord{
+    if (![self canCaptureNativeViews]) return;
     @try {
         NSDictionary *rumContext = [self.currentRUMContext copy];
         NSString *viewID = rumContext[FT_KEY_VIEW_ID];
@@ -200,7 +254,10 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
         [self updateSamplingStatusWithRUMContext:context];
     }
     [self checkLinkRumKeys:context];
-    self.currentRUMContext = context;
+    @synchronized (self) {
+        if (![self.externalReplayViewID isEqualToString:context[FT_KEY_VIEW_ID]]) self.externalReplayViewID = nil;
+        self.currentRUMContext = [context copy];
+    }
     [self evaluateRecordingConditions];
 }
 
@@ -237,16 +294,18 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
     [self.scheduler.queue run:^{
     @synchronized (self) {
         if (self.invalidated) return;
-        FTRecordingSampleState sampleState = self.sampleState;
-        if (!self.invalidated && self.recordingEnabled && sampleState != FTRecordingSampleStateNone && !self.config.externalRecorderMode && ![self isExternalRecorderActive]) {
-            [self.scheduler start];
-        } else {
-            [self.scheduler stop];
-            [self.scheduler.queue run:^{ [self.touches reset]; }];
-        }
+        [self updateNativeMonitoringForExplicitStart:NO];
         [self updateHasReplay];
     }
     }];
+}
+
+- (void)setExternalHasReplay:(BOOL)hasReplay forViewID:(NSString *)viewID {
+    @synchronized (self) {
+        if (self.invalidated || ![viewID isEqualToString:self.currentRUMContext[FT_KEY_VIEW_ID]]) return;
+        self.externalReplayViewID = hasReplay ? viewID : nil;
+        [self updateHasReplay];
+    }
 }
 
 - (void)setExternalRecorderActive:(BOOL)active{
@@ -263,19 +322,23 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
 
     BOOL wasActive = NO;
     BOOL isActive = NO;
-    @synchronized (self.activeExternalRecorderOwners) {
-        wasActive = self.activeExternalRecorderOwners.count > 0;
-        if (active) {
-            [self.activeExternalRecorderOwners addObject:normalizedOwner];
-        } else {
-            [self.activeExternalRecorderOwners removeObject:normalizedOwner];
+    @synchronized (self) {
+        if (self.invalidated) return;
+        @synchronized (self.activeExternalRecorderOwners) {
+            wasActive = self.activeExternalRecorderOwners.count > 0;
+            if (active) [self.activeExternalRecorderOwners addObject:normalizedOwner];
+            else [self.activeExternalRecorderOwners removeObject:normalizedOwner];
+            isActive = self.activeExternalRecorderOwners.count > 0;
+#if TARGET_OS_IOS
+            if (!wasActive && isActive) _nativeMonitoringResetPending = YES;
+#endif
+            if (wasActive && !isActive) self.externalReplayViewID = nil;
         }
-        isActive = self.activeExternalRecorderOwners.count > 0;
     }
     if (wasActive == isActive) {
         return;
     }
-    if (!isActive && self.recordingEnabled && self.sampleState != FTRecordingSampleStateNone && !self.config.externalRecorderMode) {
+    if (!isActive && [self canCaptureNativeViews]) {
         [self.recorder forceFullSnapshot];
     }
     [self evaluateRecordingConditions];
@@ -311,15 +374,29 @@ static FTTrackingConsent FTTrackingConsentFromSampleState(FTRecordingSampleState
     }
 }
 
-- (void)updateHasReplay{
+- (NSDictionary *)currentSamplingContext {
     FTRecordingSampleState sampleState = self.sampleState;
-    BOOL hasReplay = !self.invalidated && self.recordingEnabled && sampleState != FTRecordingSampleStateNone;
-    [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeySessionHasReplay message:@{
-        FT_SESSION_HAS_REPLAY:@(hasReplay),
+    // External recorders use the session sample even when native recording is paused.
+    BOOL sampled = !self.invalidated && sampleState != FTRecordingSampleStateNone;
+    return @{
+        @"sampled": @(sampled),
         FT_RUM_SESSION_REPLAY_SAMPLE_RATE:@(self.config.sessionReplaySamplingRate),
         FT_RUM_SESSION_REPLAY_ON_ERROR_SAMPLE_RATE:@(self.config.sessionReplayOnErrorSamplingRate),
         FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY:@(sampleState == FTRecordingSampleStateError)
-    }];
+    };
+}
+
+- (void)updateHasReplay {
+    @synchronized (self) {
+        NSMutableDictionary *message = [[self currentSamplingContext] mutableCopy];
+        NSString *viewID = self.currentRUMContext[FT_KEY_VIEW_ID];
+        BOOL external = self.config.externalRecorderMode || [self isExternalRecorderActive];
+        BOOL recording = [message[@"sampled"] boolValue] && viewID.length &&
+            (external ? [self.externalReplayViewID isEqualToString:viewID] : [self canCaptureNativeViews]);
+        message[FT_SESSION_HAS_REPLAY] = @(recording);
+        message[FT_KEY_VIEW_ID] = viewID;
+        [FTModuleManager.sharedInstance postMessageWithKey:FTMessageKeySessionHasReplay message:[message copy]];
+    }
 }
 
 @end

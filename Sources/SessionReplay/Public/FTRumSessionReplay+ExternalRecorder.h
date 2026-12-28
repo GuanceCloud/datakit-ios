@@ -49,7 +49,9 @@ FOUNDATION_EXPORT NSString * const FTSessionReplayRUMContextSampledForErrorSessi
 /// recording resumes only after every active owner has released ownership.
 - (void)setExternalRecorderActive:(BOOL)active forOwner:(NSString *)owner;
 
-/// Updates the RUM session replay flag.
+/// Updates the flag for the current RUM View. For a delayed signal, compare its
+/// original View ID with currentExternalRUMContext and call this method in the
+/// same main queue turn only if they match.
 - (void)setExternalHasReplay:(BOOL)hasReplay;
 
 /// Updates the accumulated external record count for a RUM view.

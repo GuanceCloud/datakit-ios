@@ -16,6 +16,13 @@
 - The minimum deployment targets are iOS 15.0, tvOS 15.0, and macOS 12.0 for products that support those platforms. Guard APIs introduced in newer OS versions.
 - Keep compile-time guards consistent across declarations and implementations. Verify compilation and linking on affected platforms with supported toolchains.
 
+### Session Replay external recorders
+
+- [External recorder APIs](Sources/SessionReplay/Public/FTRumSessionReplay+ExternalRecorder.h) and [framework configuration](Sources/SessionReplay/Public/FTSessionReplayConfig+FrameworkIntegration.h) serve multiple consumers, including Flutter and Cocos. Check both direct calls and dynamic selectors. Preserve existing selectors, defaults, return values and call order.
+- Check both external-only mode and runtime ownership handoff. Keep sampling available independently of native recording. Preserve explicit `setExternalHasReplay:` updates and the implicit signal from `writeExternalSegment:viewID:` for callers that only submit segments.
+- `saveExternalImageResourceData:mimeType:` returns a content ID before asynchronous persistence. Preserve the ordinary resource route for external images under both normal and error sampling. Keep consent enforcement at writer selection, deduplication and instance invalidation intact.
+- When changing resource admission, block the file queue before submitting an uncached image and its referencing segment. Let the processor and context queues finish. With the same live instance, app ID and granted consent, switch from a normally sampled session to an error-sampled session. Release the file queue and verify both payloads reach disk with matching IDs. Compare with a normal-to-normal switch.
+
 ## Swizzling and Auto-Instrumentation
 
 - Assume another SDK can hook the same selector before or after ours. Preserve the existing implementation chain, method signature, return value, and host callback order. Avoid duplicate installation, reentrant collection, and instrumentation of SDK-owned traffic.

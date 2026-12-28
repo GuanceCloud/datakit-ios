@@ -109,7 +109,7 @@ const NSTimeInterval FTSessionReplayMacOSCaptureInterval = 0.1;
     }];
 }
 
-- (void)shutdown {
+- (void)shutDown {
     self.invalidated = YES;
     [self.queue run:^{
         [self stop];

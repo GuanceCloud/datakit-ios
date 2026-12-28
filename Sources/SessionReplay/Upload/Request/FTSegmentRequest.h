@@ -27,8 +27,11 @@
 #import "FTFeatureRequestBuilder.h"
 NS_ASSUME_NONNULL_BEGIN
 
-@interface FTSegmentRequest : FTRequest<FTFeatureRequestBuilder>
+@class FTSegmentJSON;
 
+@interface FTSegmentRequest : FTRequest<FTFeatureRequestBuilder>
+- (NSArray<FTSegmentJSON *> *)mergedSegmentsFromEvents:(NSArray<NSData *> *)events;
+- (void)prepareSegment:(nullable FTSegmentJSON *)segment parameters:(NSDictionary *)parameters;
 
 @end
 

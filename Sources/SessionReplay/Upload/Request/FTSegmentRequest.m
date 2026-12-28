@@ -31,7 +31,6 @@
 @interface FTSegmentRequest()
 @property (nonatomic, strong) id<FTMultipartFormBodyProtocol> multipartFormBody;
 @property (nonatomic, strong) NSDictionary *parameters;
-//@property (nonatomic, strong) NSArray<FTSegmentJSON*> *segments;
 @property (nonatomic, strong) FTSegmentJSON *segment;
 @end
 @implementation FTSegmentRequest
@@ -51,39 +50,39 @@
 -(NSString *)userAgent{
     return [[super userAgent] stringByAppendingString:@" (Mode=Replay)"];
 }
--(void)requestWithEvents:(NSArray *)events parameters:(NSDictionary *)parameters{
-    self.parameters = parameters;
-    NSArray *merged = [self mergeSegments:events];
-    if (merged.count>1) {
-        FTInnerLogWarning(@"[SegmentRequest] mergeSegments fail");
+- (void)requestWithEvents:(NSArray *)events parameters:(NSDictionary *)parameters {
+    NSArray<FTSegmentJSON *> *merged = [self mergedSegmentsFromEvents:events];
+    if (merged.count > 1) {
+        FTInnerLogWarning(@"[SegmentRequest] Expected one upload group");
     }
-    self.segment = [merged firstObject];
+    [self prepareSegment:merged.firstObject parameters:parameters];
+}
+
+- (void)prepareSegment:(FTSegmentJSON *)segment parameters:(NSDictionary *)parameters {
+    self.parameters = parameters;
+    self.segment = segment;
     NSString *source = parameters[FT_KEY_SOURCE];
     if ([source isKindOfClass:NSString.class] && source.length > 0) {
         self.segment.source = source;
     }
 }
-- (NSArray *)mergeSegments:(NSArray *)segments{
-    NSMutableArray *ori = [NSMutableArray array];
-    for (NSData *data in segments) {
-        FTSegmentJSON *segment =  [[FTSegmentJSON alloc]initWithData:data];
-        [ori addObject:segment];
-    }
-    NSMutableArray *result = [NSMutableArray array];
-    NSMutableDictionary<NSString*,NSNumber*> *indexes = [NSMutableDictionary new];
-    for (int i=0; i<ori.count; i++) {
-        FTSegmentJSON *segment = ori[i];
-        if(indexes[segment.viewID] != nil){
-            int idx = [indexes[segment.viewID] intValue];
-            FTSegmentJSON *current = result[idx];
-            [current mergeAnother:segment];
-            result[idx] = current;
-        }else{
-            [indexes setValue:@(indexes.count) forKey:segment.viewID];
-            [result addObject:segment];
+
+- (NSArray<FTSegmentJSON *> *)mergedSegmentsFromEvents:(NSArray<NSData *> *)events {
+    NSMutableArray<FTSegmentJSON *> *groups = [NSMutableArray array];
+    NSMutableDictionary<NSString *, FTSegmentJSON *> *byViewID = [NSMutableDictionary dictionary];
+    for (NSData *data in events) {
+        FTSegmentJSON *segment = [[FTSegmentJSON alloc] initWithData:data];
+        if (!segment.appId.length || !segment.sessionID.length || !segment.viewID.length || !segment.records.count) continue;
+
+        FTSegmentJSON *previous = byViewID[segment.viewID];
+        if (previous) {
+            [previous mergeAnother:segment];
+        } else {
+            byViewID[segment.viewID] = segment;
+            [groups addObject:segment];
         }
     }
-    return result;
+    return groups;
 }
 -(NSURL *)absoluteURL{
     FTNetworkInfoManager *networkInfo = [FTNetworkInfoManager sharedInstance];
@@ -110,11 +109,16 @@
     NSDictionary *bindInfo = self.segment.bindInfo;
     self.segment.bindInfo = nil;
     NSData *segmentData = [self.segment toJSONData];
+    self.segment.bindInfo = bindInfo;
     NSMutableData *mutableData = [NSMutableData dataWithData:segmentData];
     [mutableData appendData:[self.multipartFormBody newlineByte]];
     NSData *compress = [FTCompression compress:mutableData];
     [self.multipartFormBody addFormData:@"segment" filename:[NSString stringWithFormat:@"%@-%lld",self.segment.sessionID,self.segment.start] data:compress mimeType:@"application/octet-stream"];
     NSMutableDictionary *segmentJson = [NSMutableDictionary new];
+    [segmentJson addEntriesFromDictionary:self.parameters];
+    if (bindInfo) {
+        [segmentJson addEntriesFromDictionary:bindInfo];
+    }
     [segmentJson setValue:self.segment.sessionID forKey:@"session_id"];
     [segmentJson setValue:self.segment.viewID forKey:@"view_id"];
     [segmentJson setValue:self.segment.appId forKey:@"app_id"];
@@ -122,10 +126,6 @@
     [segmentJson setValue:@(self.segment.recordsCount) forKey:@"records_count"];
     [segmentJson setValue:@(self.segment.end) forKey:@"end"];
     [segmentJson setValue:@(self.segment.start) forKey:@"start"];
-    [segmentJson addEntriesFromDictionary:self.parameters];
-    if (bindInfo) {
-        [segmentJson addEntriesFromDictionary:bindInfo];
-    }
     FTInnerLogDebug(@"[Segment Request] segmentJson:%@",segmentJson);
     for (NSString *key in segmentJson.allKeys) {
         [self.multipartFormBody addFormField:key value:segmentJson[key]];

@@ -23,8 +23,17 @@ NS_ASSUME_NONNULL_BEGIN
 @interface FTSessionReplayTouches : NSObject
 @property (nonatomic, copy, nullable) BOOL (^collectionAllowed)(void);
 - (void)reset;
-- (void)shutdown;
+- (void)shutDown;
 -(instancetype)initWithWindowObserver:(FTWindowObserver *)observer;
+#if TARGET_OS_IOS
+/// Main-thread routing only. Stopping detaches the receiver but retains the process-wide hook.
+@property (nonatomic, readonly, getter=isMonitoringTouches) BOOL monitoringTouches;
+- (void)startMonitoringTouches;
+- (void)stopMonitoringTouches;
+#elif TARGET_OS_OSX
+/// Installs the AppKit event monitor on the main thread.
+- (void)startMonitoringMouseEvents;
+#endif
 /// Get collection of touch points (main thread operation)
 -(nullable FTTouchSnapshot *)takeTouchSnapshotWithContext:(FTSRContext *)context;
 

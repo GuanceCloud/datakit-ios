@@ -23,6 +23,7 @@
 #import "FTFile.h"
 #import "FTSRBaseFrame.h"
 #import "FTSessionReplayCoreImports.h"
+#import "FTProcessSuddenTerminationControl.h"
 @interface FTFileWriter()
 @property (nonatomic, strong) id<FTFilesOrchestratorType> orchestrator;
 @property (nonatomic, strong) dispatch_queue_t queue;
@@ -39,26 +40,41 @@
 -(void)write:(NSData *)datas{
     [self write:datas forceNewFile:NO];
 }
-- (void)write:(NSData *)datas forceNewFile:(BOOL)force{
-    dispatch_async(self.queue, ^{
-        @try {
-            NSData *data = datas;
-            FTTLV *tlv = [[FTTLV alloc]initWithType:1 value:data];
-            data = [tlv serialize];
-            if (!data) {
-                [FTDiagnosticsBridge record:@"discard" channel:@"replay" count:1 bytes:datas.length reason:@"item_size_limit"];
-                FTInnerLogWarning(@"[Session Replay] Dropping data: payload size %llu bytes exceeds the maximum allowed size of %llu bytes.",
-                                  (unsigned long long)datas.length,
-                                  (unsigned long long)FT_MAX_DATA_LENGTH);
-                return;
-            }
-            long long fileSize = data.length;
-            id<FTWritableFile> file = [self.orchestrator getWritableFile:fileSize forceNewFile:force];
-            [file append:data];
-        } @catch (NSException *exception) {
-            FTInnerLogError(@"[Session Replay] EXCEPTION: %@", exception.description);
+- (void)write:(NSData *)datas forceNewFile:(BOOL)force {
+    [self writeAdmittedData:datas forceNewFile:force admission:nil completion:nil];
+}
+- (void)writeAdmittedData:(NSData *)datas forceNewFile:(BOOL)force
+               admission:(BOOL (^)(void))admission completion:(void (^)(BOOL))completion {
+    NSData *ownedData = [datas copy];
+    [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.queue operation:^{
+        BOOL appended = [self appendData:ownedData forceNewFile:force admission:admission];
+        if (completion) completion(appended);
+    }];
+}
+
+- (BOOL)appendData:(NSData *)ownedData forceNewFile:(BOOL)force admission:(BOOL (^)(void))admission {
+    @try {
+        if (admission && !admission()) return NO;
+        FTTLV *tlv = [[FTTLV alloc]initWithType:1 value:ownedData];
+        NSData *data = [tlv serialize];
+        if (!data) {
+            [FTDiagnosticsBridge record:@"discard" channel:@"replay" count:1 bytes:ownedData.length reason:@"item_size_limit"];
+            FTInnerLogWarning(@"[Session Replay] Dropping oversized replay data.");
+            return NO;
         }
-    });
+        id<FTWritableFile> file = [self.orchestrator getWritableFile:data.length forceNewFile:force];
+        if (!file || (admission && !admission())) return NO;
+        if ([file respondsToSelector:@selector(appendWithResult:)]) {
+            return [file appendWithResult:data];
+        }
+        if (!admission) {
+            [file append:data];
+            return YES;
+        }
+    } @catch (NSException *exception) {
+        FTInnerLogError(@"[Session Replay] EXCEPTION: %@", exception.description);
+    }
+    return NO;
 }
 @end
 

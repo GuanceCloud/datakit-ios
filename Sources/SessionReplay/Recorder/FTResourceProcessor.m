@@ -27,7 +27,6 @@
 @interface FTResourceProcessor()
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) id<FTResourcesWriting> resourceWriter;
-@property (nonatomic, strong) NSMutableSet<NSString *> *processedIdentifiers;
 @end
 @implementation FTResourceProcessor
 - (instancetype)initWithQueue:(dispatch_queue_t)queue resourceWriter:(id<FTResourcesWriting>)resourceWriter{
@@ -35,40 +34,35 @@
     if(self){
         _queue = queue;
         _resourceWriter = resourceWriter;
-        _processedIdentifiers = [[NSMutableSet alloc]init];
     }
     return self;
 }
-- (void)process:(NSArray<id<FTSRResource>> *)resources context:(FTSRContext *)context{
-    if(!resources || resources.count==0){
-        return;
-    }
+- (void)process:(NSArray<id<FTSRResource>> *)resources context:(FTSRContext *)context captureTime:(NSTimeInterval)captureTime {
+    if (!resources.count) return;
+    NSArray *batch = [resources copy];
+    NSString *appId = [context.applicationID copy];
+    NSDictionary *tags = [context.bindInfo copy];
     dispatch_async(self.queue, ^{
         @try {
-            NSMutableArray *addResource = [NSMutableArray new];
-            if(resources && resources.count>0){
-                [resources enumerateObjectsUsingBlock:^(id<FTSRResource>  _Nonnull obj, NSUInteger idx, BOOL * _Nonnull stop) {
-                    NSString *identifier = [obj calculateIdentifier];
-                    FTEnrichedResource *resource = [[FTEnrichedResource alloc]init];
-                    resource.identifier = identifier;
-                    resource.appId = context.applicationID;
-                    resource.mimeType = obj.mimeType;
-                    resource.bindInfo = context.bindInfo;
-                    NSString *deduplicationIdentifier = resource.deduplicationIdentifier;
-                    if(![self.processedIdentifiers containsObject:deduplicationIdentifier]){
-                        [self.processedIdentifiers addObject:deduplicationIdentifier];
-                        resource.data = [obj calculateData];
-                        [addResource addObject:resource];
-                    }
-                }];
+            // All images in this batch share one app and tag context. Keep only successful encodes.
+            NSMutableDictionary<NSString *, FTEnrichedResource *> *encoded = [NSMutableDictionary new];
+            BOOL canCheck = [self.resourceWriter respondsToSelector:@selector(canSkipEncodingResource:)];
+            for (id<FTSRResource> image in batch) {
+                NSString *identifier = [image calculateIdentifier];
+                if (!identifier.length || encoded[identifier]) continue;
+                FTEnrichedResource *resource = [FTEnrichedResource new];
+                resource.identifier = identifier;
+                resource.captureTime = captureTime;
+                resource.appId = appId;
+                resource.mimeType = image.mimeType;
+                resource.bindInfo = tags;
+                if (canCheck && [self.resourceWriter canSkipEncodingResource:resource]) continue;
+                resource.data = [image calculateData];
+                if (resource.data.length) encoded[identifier] = resource;
             }
-            if(addResource.count>0){
-                // resource writing logic
-                [self.resourceWriter write:addResource];
-            }
-            
+            if (encoded.count) [self.resourceWriter write:encoded.allValues];
         } @catch (NSException *exception) {
-            FTInnerLogError(@"[Session Replay] EXCEPTION: %@", exception.description);
+            FTInnerLogError(@"[Session Replay] Failed to process image resources.");
         }
     });
 }

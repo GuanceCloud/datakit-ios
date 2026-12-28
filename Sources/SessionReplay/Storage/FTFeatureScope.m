@@ -19,15 +19,16 @@
 #import "FTFeatureScope.h"
 
 @interface FTFeatureContext()
-@property (nonatomic, assign, readwrite) FTTrackingConsent trackingConsent;
+@property (nonatomic, assign, readwrite) FTRecordingSampleState sampleState;
 @end
 
 @implementation FTFeatureContext
 
-- (instancetype)initWithTrackingConsent:(FTTrackingConsent)trackingConsent{
+- (instancetype)initWithSampleState:(FTRecordingSampleState)sampleState collectionAllowed:(BOOL)collectionAllowed {
     self = [super init];
     if (self) {
-        _trackingConsent = trackingConsent;
+        _sampleState = sampleState;
+        _canWrite = collectionAllowed && sampleState != FTRecordingSampleStateNone;
     }
     return self;
 }
@@ -35,36 +36,52 @@
 @end
 
 @interface FTFeatureScope()
-@property (nonatomic, strong) FTFeatureStorage *storage;
-@property (nonatomic, copy) FTTrackingConsentProvider trackingConsentProvider;
+@property (nonatomic, copy) FTRecordingSampleStateProvider sampleStateProvider;
 @end
 
 @implementation FTFeatureScope
 
 - (instancetype)initWithStorage:(FTFeatureStorage *)storage
-        trackingConsentProvider:(FTTrackingConsentProvider)trackingConsentProvider{
+        sampleStateProvider:(FTRecordingSampleStateProvider)sampleStateProvider{
     self = [super init];
     if(self){
         _storage = storage;
-        _trackingConsentProvider = [trackingConsentProvider copy];
+        _sampleStateProvider = [sampleStateProvider copy];
     }
     return self;
 }
 
-- (FTTrackingConsent)trackingConsent{
-    if (self.trackingConsentProvider) {
-        return self.trackingConsentProvider();
+- (FTRecordingSampleState)sampleState{
+    if (self.sampleStateProvider) {
+        return self.sampleStateProvider();
     }
-    return FTTrackingConsentNotGranted;
+    return FTRecordingSampleStateNone;
+}
+
+- (BOOL)collectionAllowed {
+    return !self.storage.invalidated;
+}
+
+- (BOOL)canWrite {
+    return self.collectionAllowed && self.sampleState != FTRecordingSampleStateNone;
 }
 
 - (BOOL)isErrorSampled{
-    return self.trackingConsent == FTTrackingConsentErrorSampled;
+    return self.sampleState == FTRecordingSampleStateError;
 }
 
-- (void)updateTrackingConsent{
+- (BOOL)managedByReplayStorage {
+    return self.storage.managedByReplayStorage;
+}
+
+- (void)updateSampleState{
+    // Managed storage queues resource transitions on the file queue in sampling order.
+    if (self.managedByReplayStorage) {
+        [self.storage updateSampleState:self.sampleState];
+        return;
+    }
     [self.storage performContextOperation:^{
-        [self.storage updateTrackingConsent:self.trackingConsent];
+        [self.storage updateSampleState:self.sampleState];
     }];
 }
 
@@ -74,20 +91,14 @@
     }
     [self.storage performContextOperation:^{
         FTFeatureContext *context = [self featureContext];
-        id<FTWriter> writer = [self.storage writerForTrackingConsent:context.trackingConsent];
+        id<FTWriter> writer = [self.storage writerForSampleState:context.sampleState];
         block(context, writer);
     }];
 }
 
-- (void)normalResourceWriteContext:(FTFeatureWriteContext)block{
-    if (!block) {
-        return;
-    }
-    [self.storage performContextOperation:^{
-        FTFeatureContext *context = [self featureContext];
-        id<FTWriter> writer = [self.storage normalResourceWriterForTrackingConsent:context.trackingConsent];
-        block(context, writer);
-    }];
+- (void)enqueueContextOperation:(void (^)(FTFeatureContext *context))operation {
+    if (!operation) return;
+    [self.storage enqueueContextOperation:^{ operation([self featureContext]); }];
 }
 
 - (void)webViewEventWriteContext:(FTFeatureWriteContext)block{
@@ -96,13 +107,13 @@
     }
     [self.storage performContextOperation:^{
         FTFeatureContext *context = [self featureContext];
-        id<FTWriter> writer = [self.storage webViewWriterForTrackingConsent:context.trackingConsent];
+        id<FTWriter> writer = [self.storage webViewWriterForSampleState:context.sampleState];
         block(context, writer);
     }];
 }
 
 - (FTFeatureContext *)featureContext{
-    return [[FTFeatureContext alloc]initWithTrackingConsent:self.storage.invalidated ? FTTrackingConsentNotGranted : self.trackingConsent];
+    return [[FTFeatureContext alloc]initWithSampleState:self.sampleState collectionAllowed:self.collectionAllowed];
 }
 
 @end

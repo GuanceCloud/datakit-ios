@@ -1,3 +1,23 @@
+# Unreleased
+
+1. Deprecated the Session Replay writer controls introduced in 1.6.11-alpha.1 (`FTSessionReplayTrackingConsent`, `trackingConsent`, and `setTrackingConsent:`). Existing calls remain supported. Start Replay only after obtaining user consent. On withdrawal or account changes, block new starts and submissions, call `shutDown`, then wait for `clearAllSessionReplayDataWithCompletion:` to succeed. Retry failed cleanup while stopped. Recheck consent and recording preferences before restarting.
+
+---
+
+# 1.6.11-alpha.1
+
+1. Added `+[FTSDKAgent isInitialized]` to check whether the SDK is initialized in the current process.
+2. Added `startRecordingImmediately` (enabled by default), `startRecording`, and `stopRecording` to control native Session Replay capture. Pausing native capture leaves external recorders and uploads running.
+3. Set initial Session Replay consent with `FTSessionReplayConfig.trackingConsent` (default: granted) and update it with `setTrackingConsent:` while Replay is running. Each new Replay instance discards previous pending data and keeps authorized data. Denying consent discards pending data and blocks new writes. Capture continues, and previously authorized uploads can finish.
+4. Added `shutDown` to stop Session Replay independently of the main SDK. Use `clearAllSessionReplayData` or `clearAllSessionReplayDataWithCompletion:` to delete local Replay data.
+5. Fixed Session Replay uploads for files containing multiple Views. Failed uploads retry the remaining View groups, and batches with no uploadable segments no longer block later files.
+6. Improved Replay image deduplication and recovery of error-sampled recordings. Fixed an issue that could reschedule uploads after shutdown.
+7. Improved WebView snapshot and macOS mouse monitoring reliability. Protected queued Replay file operations from sudden termination on macOS.
+8. Fixed an issue that prevented Session Replay from recording SwiftUI views in iOS apps using CocoaPods even when `FTSessionReplayConfig.enableSwiftUI` was enabled.
+9. Fixed compatibility issues when an iOS app and its extensions share a dynamic SDK framework.
+10. Fixed crash snapshot handling when the process exceeds the supported thread limit.
+---
+
 # 1.6.10
 
 1. Improved automatic `URLSession` instrumentation compatibility with dynamically generated delegate classes and cyclic delegate forwarding.
