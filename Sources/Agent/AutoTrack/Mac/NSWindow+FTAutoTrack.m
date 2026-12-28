@@ -93,19 +93,20 @@ static char *viewControllerUUID = "viewControllerUUID";
 }
 -(void)datakit_becomeKeyWindow{
     [self datakit_becomeKeyWindow];
+    id<FTRumDatasProtocol> delegate = [FTAutoTrack sharedInstance].viewDelegate;
+    if (!delegate) {
+        self.datakit_viewLoadStartTime = nil;
+        return;
+    }
     if (self.datakit_viewLoadStartTime) {
         [self datakit_recordFirstKeyAtDate:NSDate.date];
     }
     self.datakit_viewUUID = [NSUUID UUID].UUIDString;
-    if([FTAutoTrack sharedInstance].addRumDatasDelegate){
-        if([self.datakit_loadDuration longLongValue]>0){
-            if( [[FTAutoTrack sharedInstance].addRumDatasDelegate respondsToSelector:@selector(onCreateView:loadTime:)]){
-                [[FTAutoTrack sharedInstance].addRumDatasDelegate onCreateView:self.datakit_windowName loadTime:self.datakit_loadDuration];
-            }
-        }
-        if( [[FTAutoTrack sharedInstance].addRumDatasDelegate respondsToSelector:@selector(startViewWithName:)]){
-            [[FTAutoTrack sharedInstance].addRumDatasDelegate startViewWithName:self.datakit_windowName];
-        }
+    if (self.datakit_loadDuration.longLongValue > 0 && [delegate respondsToSelector:@selector(onCreateView:loadTime:)]) {
+        [delegate onCreateView:self.datakit_windowName loadTime:self.datakit_loadDuration];
+    }
+    if ([delegate respondsToSelector:@selector(startViewWithName:)]) {
+        [delegate startViewWithName:self.datakit_windowName];
     }
 }
 -(void)datakit_resignKeyWindow{
@@ -113,8 +114,9 @@ static char *viewControllerUUID = "viewControllerUUID";
     if([self isKindOfClass:NSClassFromString(@"NSPopupMenuWindow")]){
         return;
     }
-    if([FTAutoTrack sharedInstance].addRumDatasDelegate && [[FTAutoTrack sharedInstance].addRumDatasDelegate respondsToSelector:@selector(stopView)]){
-        [[FTAutoTrack sharedInstance].addRumDatasDelegate stopView];
+    id<FTRumDatasProtocol> delegate = [FTAutoTrack sharedInstance].viewDelegate;
+    if ([delegate respondsToSelector:@selector(stopView)]) {
+        [delegate stopView];
     }
 }
 @end

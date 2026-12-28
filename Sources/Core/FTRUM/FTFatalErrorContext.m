@@ -238,7 +238,7 @@ static BOOL FTObjectIsEqual(id a, id b) {
                                                        lastViewContext:self.lastViewContext
                                                dynamicPropertySnapshot:self.dynamicPropertySnapshot
                                                 globalPropertySnapshot:self.globalPropertySnapshot
-                                                      errorMonitorInfo:[self.provider errorMonitorInfo]];
+                                                      errorMonitorInfo:self.lastSessionState ? [self.provider errorMonitorInfo] : nil];
             model.metricTags = self.metricTags;
             model.metricFreezeThresholdNs = self.metricFreezeThresholdNs;
         } @catch (NSException *exception) {

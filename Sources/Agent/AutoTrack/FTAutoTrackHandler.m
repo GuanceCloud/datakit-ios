@@ -47,6 +47,8 @@
        addRumDatasDelegate:(id<FTRumDatasProtocol>)delegate {
     self.addRumDatasDelegate = delegate;
     [FTAutoTrack sharedInstance].addRumDatasDelegate = delegate;
+    // Window hooks remain installed across SDK restarts.
+    [FTAutoTrack sharedInstance].viewDelegate = trackView ? delegate : nil;
     [[FTAutoTrack sharedInstance] startHookView:trackView action:trackAction];
     if (trackAction) {
         self.launchTracker = [[FTAppLaunchTracker alloc] initWithDelegate:self];
@@ -81,6 +83,7 @@
     self.launchTracker = nil;
     self.addRumDatasDelegate = nil;
     self.onWindowFirstKey = nil;
+    [FTAutoTrack sharedInstance].viewDelegate = nil;
     [FTAutoTrack sharedInstance].addRumDatasDelegate = nil;
 }
 @end

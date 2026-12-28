@@ -2199,6 +2199,33 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 }
 
 #if TARGET_OS_OSX
+- (void)testAppKitViewTrackingFollowsCurrentConfigAcrossRestarts {
+    for (NSNumber *enabled in @[@YES, @NO, @YES]) {
+        [self startMetricTestSDK];
+        FTRumConfig *config = [[FTRumConfig alloc] initWithAppid:@"A"];
+        config.sessionSamplingRate = 100;
+        config.enableTraceUserView = enabled.boolValue;
+        config.enableTraceUserAction = YES;
+        config.rumMetrics = FTRumMetricVital;
+        [FTSDKAgent.sharedInstance startRumWithConfigOptions:config];
+        FTRUMDependencies *deps = [FTGlobalRumManager.sharedInstance valueForKey:@"dependencies"];
+        FTMetricTestWindow *window = [[FTMetricTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 160, 120)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
+        if (!enabled.boolValue) [FTGlobalRumManager.sharedInstance startViewWithName:@"manual"];
+        [window becomeKeyWindow];
+        [FTSDKAgent.sharedInstance syncProcess];
+        NSString *expected = enabled.boolValue ? NSStringFromClass(window.class) : @"manual";
+        XCTAssertEqualObjects(deps.linkRUMSessionContext[FT_KEY_VIEW_NAME], expected);
+        [window resignKeyWindow];
+        [FTSDKAgent.sharedInstance syncProcess];
+        if (!enabled.boolValue) {
+            XCTAssertEqualObjects(deps.linkRUMSessionContext[FT_KEY_VIEW_NAME], @"manual");
+            XCTAssertNil(FTAutoTrackHandler.sharedInstance.onWindowFirstKey);
+        }
+        [FTSDKAgent shutDown];
+    }
+}
+
 - (void)testAppKitSampledViewPreservesLongFirstKeyDuration {
     [self startMetricTestSDK];
     FTRumConfig *config = [[FTRumConfig alloc] initWithAppid:@"A"];
