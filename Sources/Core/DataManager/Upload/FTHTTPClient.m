@@ -59,7 +59,7 @@ NSErrorDomain const FTHTTPClientErrorDomain = @"com.ft.sdk.httpclient";
     }
     return self;
 }
-- (NSURLSessionDataTask *)realSendRequest:(id<FTRequestProtocol>)request
+- (NSURLSessionDataTask *)makeTaskForRequest:(id<FTRequestProtocol>)request
                            completion:(void(^_Nullable)(NSHTTPURLResponse * _Nullable httpResponse,
                              NSData * _Nullable data,
                              NSError * _Nullable error))callback{
@@ -70,9 +70,7 @@ NSErrorDomain const FTHTTPClientErrorDomain = @"com.ft.sdk.httpclient";
     }
     FTDiagnosticsAttempt *attempt = [FTDiagnosticsBridge begin:NSStringFromClass([request class]) payloadBytes:-1];
     __block __weak NSURLSessionDataTask *observedTask;
-    NSURLSessionDataTask  *task =
-    
-    [self.session dataTaskWithRequest:urlRequest
+    NSURLSessionDataTask *task = [self.session dataTaskWithRequest:urlRequest
                     completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
         
         NSHTTPURLResponse *httpResponse = (NSHTTPURLResponse *)response;
@@ -92,8 +90,6 @@ NSErrorDomain const FTHTTPClientErrorDomain = @"com.ft.sdk.httpclient";
     }];
     
     observedTask = task;
-    [task resume];
-    
     return task;
 }
 - (NSURLRequest *)createRequest:(id<FTRequestProtocol>)requestObject{
@@ -113,19 +109,24 @@ NSErrorDomain const FTHTTPClientErrorDomain = @"com.ft.sdk.httpclient";
          completion:(void(^_Nullable)(NSHTTPURLResponse * _Nullable httpResponse,
                                       NSData * _Nullable data,
                                       NSError * _Nullable error))callback{
+    [[self dataTaskWithRequest:request completion:callback] resume];
+}
+- (NSURLSessionDataTask *)dataTaskWithRequest:(id<FTRequestProtocol>)request
+                                    completion:(void (^)(NSHTTPURLResponse *, NSData *, NSError *))completion {
+    BOOL cancelled;
+    NSURLSessionDataTask *task = nil;
     @synchronized (self) {
-    if (self.cancelled) {
-        if (callback) callback(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]);
-        return;
+        cancelled = self.cancelled;
+        if (!cancelled) task = [self makeTaskForRequest:request completion:completion];
     }
-    NSURLSessionDataTask *task = [self realSendRequest:request completion:callback];
-    if(!task && callback){
-        NSError *error = [NSError errorWithDomain:FTHTTPClientErrorDomain
-                                             code:FTHTTPClientErrorCodeRequestCreationFailed
-                                         userInfo:@{NSLocalizedDescriptionKey:@"Failed to create upload request"}];
-        callback(nil,nil,error);
+    if (!task && completion) {
+        NSError *error = cancelled
+            ? [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]
+            : [NSError errorWithDomain:FTHTTPClientErrorDomain code:FTHTTPClientErrorCodeRequestCreationFailed
+                              userInfo:@{NSLocalizedDescriptionKey:@"Failed to create upload request"}];
+        completion(nil, nil, error);
     }
-    }
+    return task;
 }
 - (void)cancel {
     @synchronized (self) {

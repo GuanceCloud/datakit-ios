@@ -192,27 +192,32 @@ static atomic_bool sdkInitialized;
 }
 #pragma mark ========== remote ==========
 - (void)remoteConfigurationDidChange{
-    FTRemoteConfigModel *model = [FTRemoteConfigManager sharedInstance].lastRemoteModel;
-    [self.sdkConfig mergeWithRemoteConfigModel:model];
-    [self.rumConfig mergeWithRemoteConfigModel:model];
-    [self.traceConfig mergeWithRemoteConfigModel:model];
-    [[FTGlobalRumManager sharedInstance] updateSampleRate:self.rumConfig.sessionSamplingRate sessionOnErrorSampleRate:self.rumConfig.sessionOnErrorSamplingRate];
-    [[FTURLSessionInstrumentation sharedInstance] updateTraceSamplingRate:self.traceConfig.traceSamplingRate];
-    FTURLConnectionInstrumentation *urlConnectionInstrumentation = [FTURLConnectionInstrumentation existingInstance];
-    [urlConnectionInstrumentation updateTraceSamplingRate:self.traceConfig.traceSamplingRate];
-    [urlConnectionInstrumentation updateResourceEnabled:self.rumConfig.enableTraceURLConnectionResource];
-    [urlConnectionInstrumentation updateTraceEnabled:self.traceConfig.enableAutoTraceURLConnection];
-    [FTNetworkInfoManager sharedInstance].setCompressionIntakeRequests(self.sdkConfig.compressIntakeRequests);
-    [[FTTrackDataManager sharedInstance] updateAutoSync:self.sdkConfig.autoSync syncPageSize:self.sdkConfig.syncPageSize syncSleepTime:self.sdkConfig.syncSleepTime];
-    [self.loggerConfig mergeWithRemoteConfigModel:[FTRemoteConfigManager sharedInstance].lastRemoteModel];
-    [[FTLogger sharedInstance] updateLoggerConfiguration:self.loggerConfig];
+    // Publish to one installation. Shutdown must not replace individual modules
+    // between validating this delegate and applying the same model to them.
+    @synchronized (sharedInstanceLock) {
+        if (sharedInstance != self) return;
+        FTRemoteConfigModel *model = [FTRemoteConfigManager sharedInstance].lastRemoteModel;
+        [self.sdkConfig mergeWithRemoteConfigModel:model];
+        [self.rumConfig mergeWithRemoteConfigModel:model];
+        [self.traceConfig mergeWithRemoteConfigModel:model];
+        [[FTGlobalRumManager sharedInstance] updateSampleRate:self.rumConfig.sessionSamplingRate sessionOnErrorSampleRate:self.rumConfig.sessionOnErrorSamplingRate];
+        [[FTURLSessionInstrumentation sharedInstance] updateTraceSamplingRate:self.traceConfig.traceSamplingRate];
+        FTURLConnectionInstrumentation *urlConnectionInstrumentation = [FTURLConnectionInstrumentation existingInstance];
+        [urlConnectionInstrumentation updateTraceSamplingRate:self.traceConfig.traceSamplingRate];
+        [urlConnectionInstrumentation updateResourceEnabled:self.rumConfig.enableTraceURLConnectionResource];
+        [urlConnectionInstrumentation updateTraceEnabled:self.traceConfig.enableAutoTraceURLConnection];
+        [FTNetworkInfoManager sharedInstance].setCompressionIntakeRequests(self.sdkConfig.compressIntakeRequests);
+        [[FTTrackDataManager sharedInstance] updateAutoSync:self.sdkConfig.autoSync syncPageSize:self.sdkConfig.syncPageSize syncSleepTime:self.sdkConfig.syncSleepTime];
+        if (_loggerConfig) {
+            [_loggerConfig mergeWithRemoteConfigModel:model];
+            [FTLogger.sharedInstance updateLoggerConfiguration:_loggerConfig];
 #if !TARGET_OS_TV
-    if (self.loggerConfig) {
-        [[FTWKWebViewHandler sharedInstance] startWithEnableWebViewLog:self.loggerConfig.enableWebViewLog
-                                                         logDelegate:[FTLogger sharedInstance]];
-    }
+            [FTWKWebViewHandler.sharedInstance startWithEnableWebViewLog:_loggerConfig.enableWebViewLog
+                                                            logDelegate:FTLogger.sharedInstance];
 #endif
-    [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeySRSampleRateUpdate message:@{}];
+        }
+        [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeySRSampleRateUpdate message:@{}];
+    }
 }
 + (void)updateRemoteConfig{
     if (![self checkInstallState]) {
@@ -539,7 +544,6 @@ static atomic_bool sdkInitialized;
     [[FTGlobalRumManager sharedInstance] shutDown];
     [[FTURLSessionInstrumentation sharedInstance] shutDown];
     [[FTVisitorIDManager sharedInstance] shutDown];
-    [[FTRemoteConfigManager sharedInstance] shutDown];
     [[FTDataFilterManager sharedInstance] shutDown];
     [FTTrackDataManager shutDown];
     [[FTPresetProperty sharedInstance] shutDown];
@@ -553,6 +557,7 @@ static atomic_bool sdkInitialized;
             return;
         }
         atomic_store(&sdkInitialized, false);
+        [[FTRemoteConfigManager sharedInstance] shutDown];
         [sharedInstance.metricWriter stop];
         [FTMetrics sharedInstance].writer = nil;
         [sharedInstance releaseInternalResources];

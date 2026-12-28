@@ -31,6 +31,10 @@ typedef NS_ERROR_ENUM(FTHTTPClientErrorDomain, FTHTTPClientErrorCode) {
 @interface FTHTTPClient : NSObject
 - (void)cancel;
 - (instancetype)initWithTimeoutIntervalForRequest:(NSTimeInterval)timeOut NS_DESIGNATED_INITIALIZER;
+/// Returns a suspended task. The caller must resume or cancel it.
+/// On creation failure, invokes completion synchronously and returns nil.
+- (nullable NSURLSessionDataTask *)dataTaskWithRequest:(id<FTRequestProtocol>)request
+                                          completion:(void (^ _Nullable)(NSHTTPURLResponse * _Nullable, NSData * _Nullable, NSError * _Nullable))completion;
 - (void)sendRequest:(id<FTRequestProtocol>  _Nonnull)request
          completion:(void(^_Nullable)(NSHTTPURLResponse * _Nullable httpResponse,
                                       NSData * _Nullable data,
