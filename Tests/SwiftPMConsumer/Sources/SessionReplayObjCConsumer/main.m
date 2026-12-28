@@ -39,6 +39,18 @@
 
 @end
 
+// Compile and link the supported lifecycle without starting or clearing the host SDK.
+void checkReplayLifecycle(FTRumSessionReplay *replay, FTSessionReplayConfig *config) {
+    config.startRecordingImmediately = NO;
+    [replay startWithSessionReplayConfig:config];
+    [replay startRecording];
+    [replay stopRecording];
+    [replay shutDown];
+    [replay clearAllSessionReplayDataWithCompletion:^(BOOL success) {
+        (void)success;
+    }];
+}
+
 int main(void) {
     @autoreleasepool {
         FTSessionReplayConfig *config = [FTSessionReplayConfig new];

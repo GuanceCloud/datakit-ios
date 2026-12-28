@@ -19,6 +19,7 @@
 //
 
 #import <XCTest/XCTest.h>
+#import <objc/runtime.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import "FTWKWebViewHandler.h"
 #import "FTSDKAgent.h"
@@ -35,7 +36,7 @@
 #import "FTRumSessionReplay+ExternalRecorder.h"
 #import "FTSessionReplayFeature.h"
 #import "FTRecordingCoordinator.h"
-#import "FTSessionReplayConfig.h"
+#import "FTSessionReplayConfig+Private.h"
 #import "FTSessionReplayTouches.h"
 #import "FTTouchSnapshot.h"
 #import "FTScheduler.h"
@@ -1696,6 +1697,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 @class FTFeatureStores;
 @interface FTRumSessionReplay (FTReplayStartupTestSeam)
+- (void)applyReplayAuthorization:(FTReplayAuthorization)authorization;
 - (FTFeatureStores *)registerFeature:(id<FTRemoteFeature>)feature;
 @end
 
@@ -1839,9 +1841,9 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [self.sharedStorage applyAuthorization:authorization registeredStorages:@{}];
 }
 
-- (void)startWithConsent:(FTSessionReplayTrackingConsent)consent {
+- (void)startWithConsent:(FTReplayAuthorization)consent {
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
-    config.trackingConsent = consent;
+    config.initialAuthorization = consent;
     [self.replay startWithSessionReplayConfig:config];
 }
 
@@ -1878,7 +1880,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         XCTAssertNotNil(feature);
         if (!feature) return;
         dispatch_queue_t processors = [feature valueForKey:@"processorsQueue"];
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
         [modules syncProcess];
         [self drainFiles];
         [self drainMainQueue];
@@ -1898,7 +1900,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         dispatch_suspend(self.files);
         @try {
             enqueueWebRecord(@"denied-view", @1000);
-            [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+            [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
             XCTAssertEqual(self.sharedStorage.authorizationState.authorization, FTReplayAuthorizationNotGranted);
             enqueueWebRecord(@"granted-view", @1250);
         } @finally {
@@ -1963,14 +1965,14 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testStartupRestoresPersistedAndDelayedFatalErrorsBeforeExpiringCache {
-    [self verifyStartupErrorRecoveryWithConsent:FTSessionReplayTrackingConsentPending];
+    [self verifyStartupErrorRecoveryWithConsent:FTReplayAuthorizationPending];
 }
 
 - (void)testDeniedStartupPreservesAuthorizedPersistedAndDelayedFatalMatches {
-    [self verifyStartupErrorRecoveryWithConsent:FTSessionReplayTrackingConsentNotGranted];
+    [self verifyStartupErrorRecoveryWithConsent:FTReplayAuthorizationNotGranted];
 }
 
-- (void)verifyStartupErrorRecoveryWithConsent:(FTSessionReplayTrackingConsent)consent {
+- (void)verifyStartupErrorRecoveryWithConsent:(FTReplayAuthorization)consent {
     long long start = [[FTDateUtil processStartTimestamp] ft_nanosecondTimeStamp] / NSEC_PER_MSEC;
     long long persisted = start - 180000;
     long long fatal = start - 90000;
@@ -2118,7 +2120,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     FTModuleManager *modules = FTModuleManager.sharedInstance;
     long long timestamp = (long long)(NSDate.date.timeIntervalSince1970 * 1000) - 5000;
     [self startErrorSampledReplay];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentPending];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationPending];
     @try {
         // The authorized controls survive the restart and expose a replayed notification.
         [self stagePayload:[@"first authorized" dataUsingEncoding:NSUTF8StringEncoding]
@@ -2169,7 +2171,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     return result;
 }
 
-- (void)verifyGeneratedRecordsWithConsent:(FTSessionReplayTrackingConsent)consent failFirst:(BOOL)failFirst {
+- (void)verifyGeneratedRecordsWithConsent:(FTReplayAuthorization)consent failFirst:(BOOL)failFirst {
     FTReplayTestRUMWriter *output = [FTReplayTestRUMWriter new];
     FTRUMDependencies *deps = [FTRUMDependencies new];
     deps.writer = output;
@@ -2226,8 +2228,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         FTResourcesWriter *images = [[FTResourcesWriter alloc] initWithFeatureScope:[feature valueForKey:@"resourceScope"]];
         [images write:@[[self resourceForApp:deps.appId]]];
         drain();
-        BOOL granted = consent == FTSessionReplayTrackingConsentGranted;
-        BOOL pending = consent == FTSessionReplayTrackingConsentPending;
+        BOOL granted = consent == FTReplayAuthorizationGranted;
+        BOOL pending = consent == FTReplayAuthorizationPending;
         XCTAssertEqual(probe.selections, granted ? 1u : 0u);
         XCTAssertEqual(probe.appends, granted && !failFirst ? 1u : 0u);
         XCTAssertEqual([self payloads:self.records.granted].count, granted && !failFirst ? 1u : 0u);
@@ -2260,9 +2262,9 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
             XCTAssertEqualObjects(segment[@"viewID"], view);
         }
         if (failFirst) {
-            [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
-            [self.replay setTrackingConsent:FTSessionReplayTrackingConsentPending];
-            [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+            [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
+            [self.replay applyReplayAuthorization:FTReplayAuthorizationPending];
+            [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
             [self clearRuntime:self.replay expecting:YES];
             drain();
             XCTAssertEqualObjects(coordinator.currentRUMContext[FT_KEY_VIEW_ID], view);
@@ -2303,16 +2305,16 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testNativeGrantedViewCountsGeneratedRecords {
-    [self verifyGeneratedRecordsWithConsent:FTSessionReplayTrackingConsentGranted failFirst:NO];
+    [self verifyGeneratedRecordsWithConsent:FTReplayAuthorizationGranted failFirst:NO];
 }
 - (void)testNativePendingViewCountsGeneratedRecords {
-    [self verifyGeneratedRecordsWithConsent:FTSessionReplayTrackingConsentPending failFirst:NO];
+    [self verifyGeneratedRecordsWithConsent:FTReplayAuthorizationPending failFirst:NO];
 }
 - (void)testNativeDeniedViewCountsGeneratedRecords {
-    [self verifyGeneratedRecordsWithConsent:FTSessionReplayTrackingConsentNotGranted failFirst:NO];
+    [self verifyGeneratedRecordsWithConsent:FTReplayAuthorizationNotGranted failFirst:NO];
 }
 - (void)testViewCountSurvivesAppendFailureRetryAndClear {
-    [self verifyGeneratedRecordsWithConsent:FTSessionReplayTrackingConsentGranted failFirst:YES];
+    [self verifyGeneratedRecordsWithConsent:FTReplayAuthorizationGranted failFirst:YES];
 }
 - (void)testConsentChangesCannotResumeIneligibleNativeCapture {
     [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
@@ -2331,9 +2333,9 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     void (^verifyStopped)(void) = ^{
         [scheduler.queue drain];
         NSUInteger fullRequests = recorder.fullSnapshotRequests;
-        for (NSNumber *choice in @[@(FTSessionReplayTrackingConsentNotGranted),
-                                    @(FTSessionReplayTrackingConsentPending), @(FTSessionReplayTrackingConsentGranted)]) {
-            [self.replay setTrackingConsent:choice.integerValue];
+        for (NSNumber *choice in @[@(FTReplayAuthorizationNotGranted),
+                                    @(FTReplayAuthorizationPending), @(FTReplayAuthorizationGranted)]) {
+            [self.replay applyReplayAuthorization:choice.integerValue];
             [self drainFiles];
             [self drainMainQueue];
             [scheduler.queue drain];
@@ -2374,8 +2376,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         [recorder.captures removeAllObjects];
         dispatch_suspend(self.files);
         @try {
-            if (pass) [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
-            config.trackingConsent = pass ? FTSessionReplayTrackingConsentGranted : FTSessionReplayTrackingConsentNotGranted;
+            if (pass) [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
+            config.initialAuthorization = pass ? FTReplayAuthorizationGranted : FTReplayAuthorizationNotGranted;
             [self.replay startWithSessionReplayConfig:config];
             FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
             if (!pass) first = feature;
@@ -2404,10 +2406,10 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         FTRecordingCoordinator *coordinator = [first valueForKey:@"recordingCoordinator"];
         FTReplayTestScheduler *scheduler = (FTReplayTestScheduler *)coordinator.scheduler;
         FTSessionReplayTouches *input = [coordinator valueForKey:@"touches"];
-        for (NSNumber *choice in @[@(FTSessionReplayTrackingConsentNotGranted),
-                                    @(FTSessionReplayTrackingConsentPending), @(FTSessionReplayTrackingConsentGranted)]) {
-            if (choice.integerValue != FTSessionReplayTrackingConsentNotGranted) {
-                [self.replay setTrackingConsent:choice.integerValue];
+        for (NSNumber *choice in @[@(FTReplayAuthorizationNotGranted),
+                                    @(FTReplayAuthorizationPending), @(FTReplayAuthorizationGranted)]) {
+            if (choice.integerValue != FTReplayAuthorizationNotGranted) {
+                [self.replay applyReplayAuthorization:choice.integerValue];
             }
             [self drainFiles];
             [self drainMainQueue];
@@ -2426,9 +2428,9 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [modules unregisterRUMContextSource:source];
 }
 
-- (void)checkNativeBaselineAfterLosingFirstFrame:(FTSessionReplayTrackingConsent)initial queued:(BOOL)queued {
+- (void)checkNativeBaselineAfterLosingFirstFrame:(FTReplayAuthorization)initial queued:(BOOL)queued {
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
-    config.trackingConsent = initial;
+    config.initialAuthorization = initial;
     config.startRecordingImmediately = NO;
     [self.replay startWithSessionReplayConfig:config];
     id store = [self.replay valueForKey:@"stores"][@"session-replay"];
@@ -2464,13 +2466,13 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         capture(1);
         if (!queued) {
             [self drainFiles];
-            XCTAssertEqual([self payloads:self.records.pending].count, initial == FTSessionReplayTrackingConsentPending ? 1u : 0u);
+            XCTAssertEqual([self payloads:self.records.pending].count, initial == FTReplayAuthorizationPending ? 1u : 0u);
             XCTAssertEqual([self payloads:self.records.granted].count, 0u);
         }
-        if (initial == FTSessionReplayTrackingConsentPending) {
-            [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+        if (initial == FTReplayAuthorizationPending) {
+            [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
         }
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
         if (!queued) {
             [self drainFiles];
             XCTAssertEqual([self payloads:self.records.granted].count + [self payloads:self.records.pending].count, 0u);
@@ -2539,19 +2541,19 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testNativeBaselineAfterRejectedFrame {
-    [self checkNativeBaselineAfterLosingFirstFrame:FTSessionReplayTrackingConsentNotGranted queued:NO];
+    [self checkNativeBaselineAfterLosingFirstFrame:FTReplayAuthorizationNotGranted queued:NO];
 }
 
 - (void)testNativeBaselineAfterPendingDeletion {
-    [self checkNativeBaselineAfterLosingFirstFrame:FTSessionReplayTrackingConsentPending queued:NO];
+    [self checkNativeBaselineAfterLosingFirstFrame:FTReplayAuthorizationPending queued:NO];
 }
 
 - (void)testNativeBaselineWithFramesQueuedAcrossRejection {
-    [self checkNativeBaselineAfterLosingFirstFrame:FTSessionReplayTrackingConsentNotGranted queued:YES];
+    [self checkNativeBaselineAfterLosingFirstFrame:FTReplayAuthorizationNotGranted queued:YES];
 }
 
 - (void)testNativeBaselineWithFramesQueuedAcrossPendingDeletion {
-    [self checkNativeBaselineAfterLosingFirstFrame:FTSessionReplayTrackingConsentPending queued:YES];
+    [self checkNativeBaselineAfterLosingFirstFrame:FTReplayAuthorizationPending queued:YES];
 }
 
 - (FTReplayWriterProbe *)observe:(FTFeatureStorage *)store key:(NSString *)key {
@@ -2566,7 +2568,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)verifyRecord:(BOOL)record image:(BOOL)image pending:(BOOL)pending retire:(BOOL)retire capturedDenied:(BOOL)denied {
-    [self startWithConsent:denied ? FTSessionReplayTrackingConsentNotGranted : FTSessionReplayTrackingConsentGranted];
+    [self startWithConsent:denied ? FTReplayAuthorizationNotGranted : FTReplayAuthorizationGranted];
     [self drainFiles];
     FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:self.storage
         sampleStateProvider:^FTRecordingSampleState{ return FTRecordingSampleStateNormal; }];
@@ -2585,7 +2587,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     FTReplayWriterProbe *pendingImage = [self observe:self.resourceStorage key:@"pendingWriter"];
     dispatch_suspend(self.files);
     @try {
-        if (!denied) [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+        if (!denied) [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
         if (!record && !retire) [proxy write:segment];
         if (!image && !retire) [images write:@[asset]];
         if (retire) {
@@ -2594,7 +2596,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
             [self.replay shutDown];
             [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
         }
-        [self.replay setTrackingConsent:pending ? FTSessionReplayTrackingConsentPending : FTSessionReplayTrackingConsentGranted];
+        [self.replay applyReplayAuthorization:pending ? FTReplayAuthorizationPending : FTReplayAuthorizationGranted];
         if (record || retire) [proxy write:segment];
         if (image || retire) [images write:@[asset]];
         XCTAssertEqual(grantedRecord.selections + grantedImage.selections + pendingRecord.selections + pendingImage.selections, 0u);
@@ -2624,7 +2626,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
             [store setIgnoreFilesAgeWhenReading:YES];
             XCTAssertEqual([store.reader readFiles:10].count, 0u);
         }
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
         [self drainFiles];
         XCTAssertEqual([self.storage.reader readFiles:10].count, 1u);
         XCTAssertEqual([self.resourceStorage.reader readFiles:10].count, 1u);
@@ -2694,7 +2696,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     NSDictionary *error = [self errorAt:llround(NSDate.date.timeIntervalSince1970 * 1000) + 1000];
     dispatch_suspend(self.files);
     @try {
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
         [modules postMessageWithKey:FTMessageKeyRumError message:error];
         [modules syncProcess];
         XCTAssertEqual(self.sharedStorage.authorizationState.authorization, FTReplayAuthorizationPending);
@@ -2782,8 +2784,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [self installProcessStorage:[[FTCoreDirectory alloc] initWithDirectory:self.root]];
     dispatch_suspend(self.files);
     @try {
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentPending];
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationPending];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
         [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
     } @finally {
         dispatch_resume(self.files);
@@ -2805,7 +2807,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [self stagePayload:approved inDirectory:self.resources.errorSampled epochMillis:now];
     [self installProcessStorage:[[FTCoreDirectory alloc] initWithDirectory:self.root]];
     NSURL *saved = [self temporarilyBlockOpeningDirectory:self.records.pending];
-    [self startWithConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithConsent:FTReplayAuthorizationPending];
     [self drainFiles];
     XCTAssertEqual(self.sharedStorage.revocationRetryCount, 1u);
     XCTAssertEqual(self.resources.pendingErrorSampled.files.count, 0u);
@@ -2816,7 +2818,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
         XCTAssertEqual(dirs.pendingErrorSampled.files.count, 0u);
     }
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self.sharedStorage enqueueMaintenanceForFeature:@"session-replay" storage:self.storage];
     [self.sharedStorage enqueueError:[self errorAt:now + 1000]];
     [self drainFiles];
@@ -2825,9 +2827,9 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [self runRevocationRetry];
     XCTAssertEqual(self.records.pending.files.count + self.records.granted.files.count, 0u);
     XCTAssertEqual(self.sharedStorage.authorizationState.authorization, FTReplayAuthorizationGranted);
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentPending];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationPending];
     [self writeErrorPair:@"fresh"];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self drainFiles];
     for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
         XCTAssertEqualObjects([self markers:dirs.errorSampled], @[@"fresh"]);
@@ -2837,7 +2839,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 - (void)testLateStartupRetryCannotDeletePendingFilesAfterClear {
     [self installProcessStorage:[[FTCoreDirectory alloc] initWithDirectory:self.root]];
     NSURL *saved = [self temporarilyBlockOpeningDirectory:self.resources.pendingErrorSampled];
-    [self startWithConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithConsent:FTReplayAuthorizationPending];
     [self drainFiles];
     XCTAssertEqual(self.sharedStorage.revocationRetryCount, 1u);
     [self restoreDirectory:self.resources.pendingErrorSampled from:saved];
@@ -2872,7 +2874,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         XCTAssertEqual(dirs.pending.files.count + dirs.pendingErrorSampled.files.count, 0u);
         XCTAssertEqual(dirs.granted.files.count, 0u);
     }
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self.sharedStorage enqueueError:[self errorAt:now + 1000]];
     [self drainFiles];
     for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
@@ -2884,18 +2886,18 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 - (void)testConsentOutsideInstanceDoesNotCreateStorageOrChangeNextStartup {
     FTRumSessionReplay *runtime = [FTReplayOfflineTestRuntime new];
     [runtime setValue:[[FTCoreDirectory alloc] initWithDirectory:self.root] forKey:@"coreDirectory"];
-    [runtime setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+    [runtime applyReplayAuthorization:FTReplayAuthorizationNotGranted];
     XCTAssertNil([runtime valueForKey:@"replayStorage"]);
     FTSessionReplayConfig *disabled = [FTSessionReplayConfig new];
     disabled.sessionReplaySamplingRate = 0;
     disabled.sessionReplayOnErrorSamplingRate = 0;
     [runtime startWithSessionReplayConfig:disabled];
     XCTAssertNil([runtime valueForKey:@"sessionReplayFeature"]);
-    [runtime setTrackingConsent:FTSessionReplayTrackingConsentPending];
+    [runtime applyReplayAuthorization:FTReplayAuthorizationPending];
     XCTAssertNil([runtime valueForKey:@"replayStorage"]);
     [runtime startWithSessionReplayConfig:[FTSessionReplayConfig new]];
     [runtime shutDown];
-    [runtime setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+    [runtime applyReplayAuthorization:FTReplayAuthorizationNotGranted];
     [runtime startWithSessionReplayConfig:[FTSessionReplayConfig new]];
     FTSessionReplayFeature *feature = [runtime valueForKey:@"sessionReplayFeature"];
     FTFeatureStorage *store = [feature valueForKeyPath:@"recordScope.storage"];
@@ -2905,7 +2907,37 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [runtime shutDown];
 }
 
+- (void)testDefaultStartPreservesActiveWriterStateUntilRetirement {
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    XCTAssertEqual(config.initialAuthorization, FTReplayAuthorizationGranted);
+    config.externalRecorderMode = YES;
+    [self startWithConsent:FTReplayAuthorizationPending];
+    [self.replay startWithSessionReplayConfig:config];
+    [self writeErrorPair:@"old"];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        XCTAssertEqualObjects([self markers:dirs.pendingErrorSampled], (@[@"old"]));
+        XCTAssertEqual(dirs.errorSampled.files.count, 0u);
+    }
+    [self.replay shutDown];
+    [self.replay startWithSessionReplayConfig:config];
+    FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
+    self.storage = [feature valueForKeyPath:@"recordScope.storage"];
+    self.resourceStorage = [feature valueForKeyPath:@"resourceScope.storage"];
+    [self writeErrorPair:@"new"];
+    for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
+        XCTAssertEqual(dirs.pendingErrorSampled.files.count, 0u);
+        XCTAssertEqualObjects([self markers:dirs.errorSampled], (@[@"new"]));
+    }
+}
+
+// Keep the published alpha selectors and wire values usable during migration.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)testInitialConsentIsCopiedOnceAndReuseDoesNotClearPendingData {
+    XCTAssertNotEqual(class_getProperty(FTSessionReplayConfig.class, "trackingConsent"), NULL);
+    XCTAssertEqual(FTSessionReplayTrackingConsentGranted, 0);
+    XCTAssertEqual(FTSessionReplayTrackingConsentPending, 1);
+    XCTAssertEqual(FTSessionReplayTrackingConsentNotGranted, 2);
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
     XCTAssertEqual(config.trackingConsent, FTSessionReplayTrackingConsentGranted);
     config.trackingConsent = FTSessionReplayTrackingConsentPending;
@@ -2936,8 +2968,10 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     }
 }
 
+#pragma clang diagnostic pop
+
 // Rebind both writers on each restart so image reservations belong to the current feature.
-- (void)startWithRegisteredWritersAndConsent:(FTSessionReplayTrackingConsent)consent {
+- (void)startWithRegisteredWritersAndConsent:(FTReplayAuthorization)consent {
     [self startWithConsent:consent];
     FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
     self.storage = [feature valueForKeyPath:@"recordScope.storage"];
@@ -2945,16 +2979,16 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testOldRevocationRetryCannotDeleteNewInstancePendingData {
-    [self startWithRegisteredWritersAndConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithRegisteredWritersAndConsent:FTReplayAuthorizationPending];
     [self writeErrorPair:@"old"];
     NSURL *saved = [self temporarilyBlockOpeningDirectory:self.records.pendingErrorSampled];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self drainFiles];
     XCTAssertEqual(self.sharedStorage.revocationRetryCount, 1u);
     [self.replay shutDown];
     [self restoreDirectory:self.records.pendingErrorSampled from:saved];
-    [self startWithRegisteredWritersAndConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithRegisteredWritersAndConsent:FTReplayAuthorizationPending];
     [self writeErrorPair:@"new"];
     [self runRevocationRetry];
     XCTAssertEqual(self.sharedStorage.authorizationState.authorization, FTReplayAuthorizationPending);
@@ -2965,9 +2999,9 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testRestartWithEveryInitialConsentDiscardsEarlierPendingData {
-    for (NSNumber *choice in @[@(FTSessionReplayTrackingConsentGranted), @(FTSessionReplayTrackingConsentPending),
-                               @(FTSessionReplayTrackingConsentNotGranted)]) {
-        [self startWithRegisteredWritersAndConsent:FTSessionReplayTrackingConsentPending];
+    for (NSNumber *choice in @[@(FTReplayAuthorizationGranted), @(FTReplayAuthorizationPending),
+                               @(FTReplayAuthorizationNotGranted)]) {
+        [self startWithRegisteredWritersAndConsent:FTReplayAuthorizationPending];
         [self writeErrorPair:@"previous"];
         for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
             XCTAssertEqualObjects([self markers:dirs.pendingErrorSampled], (@[@"previous"]));
@@ -2976,14 +3010,14 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         [self startWithRegisteredWritersAndConsent:choice.integerValue];
         [self writeErrorPair:@"current"];
         for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
-            NSArray *pending = choice.integerValue == FTSessionReplayTrackingConsentPending ? @[@"current"] : @[];
-            NSArray *granted = choice.integerValue == FTSessionReplayTrackingConsentGranted ? @[@"current"] : @[];
+            NSArray *pending = choice.integerValue == FTReplayAuthorizationPending ? @[@"current"] : @[];
+            NSArray *granted = choice.integerValue == FTReplayAuthorizationGranted ? @[@"current"] : @[];
             XCTAssertEqualObjects([self markers:dirs.pendingErrorSampled], pending, @"%@ / %@", choice, dirs.pendingErrorSampled.url.lastPathComponent);
             XCTAssertEqualObjects([self markers:dirs.errorSampled], granted, @"%@ / %@", choice, dirs.errorSampled.url.lastPathComponent);
         }
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
         [self drainFiles];
-        NSArray *expected = choice.integerValue == FTSessionReplayTrackingConsentNotGranted ? @[] : @[@"current"];
+        NSArray *expected = choice.integerValue == FTReplayAuthorizationNotGranted ? @[] : @[@"current"];
         for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
             XCTAssertEqualObjects([self markers:dirs.errorSampled], expected);
             XCTAssertEqual(dirs.pendingErrorSampled.files.count + dirs.pending.files.count + dirs.granted.files.count, 0u);
@@ -3056,8 +3090,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     XCTAssertNotNil(recordsStore);
     XCTAssertNil([recordsStore valueForKeyPath:@"storage.directories.pendingErrorSampled"]);
 
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self drainFiles];
     FTModuleManager *modules = FTModuleManager.sharedInstance;
     FTReplayAuthorizationState *state = self.sharedStorage.authorizationState;
@@ -3091,8 +3125,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 - (void)testStartupIgnoresPreRegistrationConsentAndRetriesPendingCleanup {
     NSURL *saved = [self temporarilyBlockOpeningDirectory:self.records.pending];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self drainFiles];
     [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
     [self drainFiles];
@@ -3157,10 +3191,10 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     XCTAssertNil([recordsStore valueForKeyPath:@"storage.directories.pending"]);
     [self restoreDirectory:self.records.pending from:saved];
 
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
     [self drainFiles];
     XCTAssertEqual(self.records.pending.files.count, 0u);
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self drainFiles];
     XCTAssertTrue(self.sharedStorage.authorizationState.collectionAllowed);
 
@@ -3210,7 +3244,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testQueuedGrantPromotesFilesBeforeLaterPendingTransition {
-    [self startWithConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithConsent:FTReplayAuthorizationPending];
     [self drainFiles];
     NSUInteger storageCreations = self.sharedStorage.storageCreations;
     long long now = (long long)(NSDate.date.timeIntervalSince1970 * 1000);
@@ -3224,8 +3258,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
     dispatch_suspend(self.files);
     @try {
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentPending];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationPending];
     } @finally {
         dispatch_resume(self.files);
     }
@@ -3291,7 +3325,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testDenialOnlyInvalidatesImagesBackedByPendingWrites {
-    [self startWithConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithConsent:FTReplayAuthorizationPending];
     id store = [self.replay valueForKey:@"stores"][@"session-replay-resources"];
     [[store valueForKey:@"upload"] cancel];
     FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:[store valueForKey:@"storage"]
@@ -3305,12 +3339,12 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     dispatch_suspend(self.files);
     @try {
         [writer write:@[promoted]];
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
         [writer write:@[granted]];
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentPending];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationPending];
         [writer write:@[promoted, granted, pending]];
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     } @finally {
         dispatch_resume(self.files);
     }
@@ -3333,7 +3367,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testRegrantWritesAnImageWhoseEarlierPendingCopyWasDiscarded {
-    [self startWithConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithConsent:FTReplayAuthorizationPending];
     self.resourceStorage = [[[self.replay valueForKey:@"stores"] objectForKey:@"session-replay-resources"] valueForKey:@"storage"];
     XCTAssertNotNil(self.resourceStorage);
     FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:self.resourceStorage
@@ -3349,9 +3383,9 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     dispatch_suspend(self.files);
     @try {
         submit();
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
         submit();
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
         submit();
     } @finally {
         dispatch_resume(self.files);
@@ -3359,8 +3393,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [self drainFiles];
     [self.resourceStorage performContextOperation:^{}];
     XCTAssertEqualObjects(receipts, (@[@YES, @NO, @YES]));
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self drainFiles];
     submit();
     [self drainFiles];
@@ -3638,20 +3672,20 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         [self drainMainQueue];
         FTRecordingCoordinator *coordinator = [[self.replay valueForKey:@"sessionReplayFeature"] valueForKey:@"recordingCoordinator"];
         XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateError);
-        NSArray *choices = @[@(FTSessionReplayTrackingConsentGranted), @(FTSessionReplayTrackingConsentPending),
-                             @(FTSessionReplayTrackingConsentNotGranted)];
+        NSArray *choices = @[@(FTReplayAuthorizationGranted), @(FTReplayAuthorizationPending),
+                             @(FTReplayAuthorizationNotGranted)];
         for (NSNumber *choice in choices) {
-            BOOL pending = choice.integerValue == FTSessionReplayTrackingConsentPending;
-            [self.replay setTrackingConsent:pending ? FTSessionReplayTrackingConsentPending : FTSessionReplayTrackingConsentGranted];
+            BOOL pending = choice.integerValue == FTReplayAuthorizationPending;
+            [self.replay applyReplayAuthorization:pending ? FTReplayAuthorizationPending : FTReplayAuthorizationGranted];
             [self drainFiles];
             long long time = llround(NSDate.date.timeIntervalSince1970 * 1000);
             NSData *record = [self segment:@"A" timestamps:@[@(time - 5000)]];
             NSData *image = [self encodedResourceForApp:@"app"];
             [self stagePayload:record inDirectory:pending ? self.records.pendingErrorSampled : self.records.errorSampled epochMillis:time - 5000];
             [self stagePayload:image inDirectory:pending ? self.resources.pendingErrorSampled : self.resources.errorSampled epochMillis:time - 5000];
-            if (choice.integerValue == FTSessionReplayTrackingConsentNotGranted) {
+            if (choice.integerValue == FTReplayAuthorizationNotGranted) {
                 // The files were authorized before revocation. The error occurs afterwards.
-                [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+                [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
                 [self drainFiles];
             }
             [writer.notices removeAllObjects];
@@ -3678,7 +3712,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
                 XCTAssertEqual(self.records.granted.files.count + self.resources.granted.files.count, 0u);
                 XCTAssertEqualObjects([self payloads:self.records.pending], @[record]);
                 XCTAssertEqualObjects([self payloads:self.resources.pending], @[image]);
-                [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+                [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
                 [self drainFiles];
             }
             XCTAssertEqualObjects([self payloads:self.records.granted], @[record]);
@@ -3892,7 +3926,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
     config.sessionReplaySamplingRate = 0;
     config.sessionReplayOnErrorSamplingRate = 100;
-    config.trackingConsent = FTSessionReplayTrackingConsentPending;
+    config.initialAuthorization = FTReplayAuthorizationPending;
     [self.replay startWithSessionReplayConfig:config];
     @try {
         [rum startViewWithName:@"parent view"];
@@ -3909,12 +3943,12 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateError);
 
         long long origin = llround(NSDate.date.timeIntervalSince1970 * 1000) - 104000;
-        if (revoke) [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+        if (revoke) [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
         NSData *record = [self segment:sessionID timestamps:@[@(origin + 102000)]];
         [self stagePayload:record inDirectory:revoke ? self.records.errorSampled : self.records.pendingErrorSampled
                epochMillis:origin + 102000];
         if (revoke) {
-            [self.replay setTrackingConsent:FTSessionReplayTrackingConsentNotGranted];
+            [self.replay applyReplayAuthorization:FTReplayAuthorizationNotGranted];
             [self drainFiles];
         }
         FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
@@ -3937,7 +3971,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         if (!revoke) {
             XCTAssertEqualObjects([self payloads:self.records.pending], @[record]);
             XCTAssertEqual(self.records.granted.files.count, 0u);
-            [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+            [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
             [self drainFiles];
         }
         XCTAssertEqual(self.records.pending.files.count, 0u);
@@ -4097,7 +4131,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 - (void)verifyQueuedImagesAcrossSessionsWithErrorSampling:(BOOL)errorSampled {
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
     config.startRecordingImmediately = NO;
-    config.trackingConsent = FTSessionReplayTrackingConsentGranted;
+    config.initialAuthorization = FTReplayAuthorizationGranted;
     config.sessionReplaySamplingRate = 100;
     config.sessionReplayOnErrorSamplingRate = 0;
     [self.replay startWithSessionReplayConfig:config];
@@ -4161,8 +4195,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"A", FT_KEY_VIEW_ID:@"view-A"}];
     XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateError);
     dispatch_queue_t processors = [feature valueForKey:@"processorsQueue"];
-    for (NSNumber *choice in @[@(FTSessionReplayTrackingConsentNotGranted), @(FTSessionReplayTrackingConsentGranted), @(FTSessionReplayTrackingConsentPending)]) {
-        [self.replay setTrackingConsent:choice.integerValue];
+    for (NSNumber *choice in @[@(FTReplayAuthorizationNotGranted), @(FTReplayAuthorizationGranted), @(FTReplayAuthorizationPending)]) {
+        [self.replay applyReplayAuthorization:choice.integerValue];
         XCTAssertTrue([coordinator.currentSamplingContext[@"sampled"] boolValue]);
         XCTAssertTrue([coordinator.currentSamplingContext[FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY] boolValue]);
         XCTAssertEqualObjects(self.replay.currentExternalRUMContext[FTSessionReplayRUMContextViewIDKey], @"view-A");
@@ -4171,10 +4205,10 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         dispatch_sync(processors, ^{});
         [self drainFiles];
         XCTAssertEqual(self.resources.errorSampled.files.count + self.resources.pendingErrorSampled.files.count, 0u);
-        if (choice.integerValue == FTSessionReplayTrackingConsentNotGranted) {
+        if (choice.integerValue == FTReplayAuthorizationNotGranted) {
             XCTAssertEqual(self.resources.granted.files.count + self.resources.pending.files.count, 0u);
         } else {
-            FTDirectory *directory = choice.integerValue == FTSessionReplayTrackingConsentGranted ? self.resources.granted : self.resources.pending;
+            FTDirectory *directory = choice.integerValue == FTReplayAuthorizationGranted ? self.resources.granted : self.resources.pending;
             NSArray *entries = [self payloads:directory];
             XCTAssertEqual(entries.count, 1u);
             if (entries.count) XCTAssertEqualObjects([[FTEnrichedResource alloc] initWithData:entries.firstObject].data, bytes);
@@ -4241,7 +4275,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testActiveClearResetsScheduledImagesAndPreservesRecording {
-    [self startWithConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithConsent:FTReplayAuthorizationPending];
     [self drainFiles];
     [FTModuleManager.sharedInstance syncProcess];
     [self drainMainQueue];
@@ -4483,7 +4517,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testClearAllowsOneFreshImageAppendForEachSelector {
-    [self startWithConsent:FTSessionReplayTrackingConsentPending];
+    [self startWithConsent:FTReplayAuthorizationPending];
     FTFeatureStorage *storage = [[self.replay valueForKey:@"stores"][@"session-replay-resources"] valueForKey:@"storage"];
     FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage
         sampleStateProvider:^FTRecordingSampleState{ return FTRecordingSampleStateNormal; }];
@@ -4593,7 +4627,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         id<FTWriter> recordProxy = [records writerForSampleState:FTRecordingSampleStateNormal];
         id<FTWriter> imageProxy = [images writerForSampleState:FTRecordingSampleStateNormal];
         [self writePair:@"before" feature:old];
-        [self.replay setTrackingConsent:FTSessionReplayTrackingConsentPending];
+        [self.replay applyReplayAuthorization:FTReplayAuthorizationPending];
         [self writePair:@"prior-pending" feature:old];
         [self drainFiles];
         for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
@@ -4648,7 +4682,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 - (void)testClearWorksAfterShutdown {
     [self.replay startWithSessionReplayConfig:[FTSessionReplayConfig new]];
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self drainFiles];
     NSDictionary *stores = [self.replay valueForKey:@"stores"];
     FTFeatureStorage *registeredStorage = [stores[@"session-replay"] valueForKey:@"storage"];

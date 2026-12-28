@@ -48,6 +48,27 @@ final class ReplayLifecycleTests: XCTestCase {
         return Runtime(replay: replay, feature: feature, coordinator: coordinator, storage: storage, processors: processors, writes: writes, directory: url)
     }
 
+    func testDefaultExternalWritesAndCleanupAfterShutdown() throws {
+        let instance = try runtime()
+        instance.replay.writeExternalSegment("current", viewID: "view")
+        drain(instance)
+        XCTAssertEqual(try storedPayloads(instance), [Data("current".utf8)])
+        XCTAssertEqual(try storedPayloads(instance, state: "pending"), [])
+        instance.replay.shutDown()
+        instance.replay.writeExternalSegment("late", viewID: "view")
+        drain(instance)
+        XCTAssertEqual(try storedPayloads(instance), [Data("current".utf8)])
+        let cleared = expectation(description: "Retired Replay data cleared")
+        cleared.assertForOverFulfill = true
+        instance.replay.clearAllSessionReplayData { success in
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertTrue(success)
+            cleared.fulfill()
+        }
+        wait(for: [cleared], timeout: 3)
+        XCTAssertEqual(try storedPayloads(instance), [])
+    }
+
     func testConsentIsCopiedAtStartAndPendingIsDiscardedOnRestart() throws {
         let config = FTSessionReplayConfig()
         XCTAssertEqual(config.trackingConsent, .granted)

@@ -1,3 +1,9 @@
+# Unreleased
+
+1. Deprecated the Session Replay writer controls introduced in 1.6.11-alpha.1 (`FTSessionReplayTrackingConsent`, `trackingConsent`, and `setTrackingConsent:`). Existing calls remain supported. Start Replay only after obtaining user consent. On withdrawal or account changes, block new starts and submissions, call `shutDown`, then wait for `clearAllSessionReplayDataWithCompletion:` to succeed. Retry failed cleanup while stopped. Recheck consent and recording preferences before restarting.
+
+---
+
 # 1.6.11-alpha.1
 
 1. Added `+[FTSDKAgent isInitialized]` to check whether the SDK is initialized in the current process.

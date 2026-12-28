@@ -17,10 +17,13 @@
 #if TARGET_OS_IOS || TARGET_OS_OSX
 
 #import "FTSessionReplayConfig.h"
+#import "FTModuleManager+Replay.h"
 #import "FTSessionReplayConfig+FrameworkIntegration.h"
 NS_ASSUME_NONNULL_BEGIN
 @class FTRemoteConfigModel;
 @interface FTSessionReplayConfig ()
+@property (nonatomic, assign) FTReplayAuthorization initialAuthorization;
++ (FTReplayAuthorization)authorizationForLegacyConsent:(NSInteger)consent;
 -(void)mergeWithRemoteConfigModel:(FTRemoteConfigModel *)model;
 @end
 

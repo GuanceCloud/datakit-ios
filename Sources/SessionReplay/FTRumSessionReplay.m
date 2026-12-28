@@ -30,15 +30,6 @@
 #import "FTWKWebViewHandler+SessionReplay.h"
 #import "FTModuleManager+Replay.h"
 
-static FTReplayAuthorization FTAuthorizationForConsent(FTSessionReplayTrackingConsent consent) {
-    switch (consent) {
-        case FTSessionReplayTrackingConsentGranted: return FTReplayAuthorizationGranted;
-        case FTSessionReplayTrackingConsentPending: return FTReplayAuthorizationPending;
-        case FTSessionReplayTrackingConsentNotGranted:
-        default: return FTReplayAuthorizationNotGranted;
-    }
-}
-
 @interface FTFeatureStores : NSObject
 @property (nonatomic, strong) FTFeatureStorage *storage;
 @property (nonatomic, strong) FTFeatureUpload *upload;
@@ -100,7 +91,7 @@ static dispatch_once_t onceToken;
     FTSessionReplayFeature *sessionReplayFeature = [[FTSessionReplayFeature alloc]initWithConfig:copyConfig];
     // Queue startup recovery before enabling live errors for this feature.
     FTReplayStorage *storage = [self prepareReplayStorage];
-    [storage startWithAuthorization:FTAuthorizationForConsent(copyConfig.trackingConsent)
+    [storage startWithAuthorization:copyConfig.initialAuthorization
                      errorHandler:[self previousProcessErrorHandler]];
     sessionReplayFeature.replayStorage = storage;
     FTFeatureStores *srStore = [self registerFeature:sessionReplayFeature];
@@ -141,9 +132,13 @@ static dispatch_once_t onceToken;
 }
 
 - (void)setTrackingConsent:(FTSessionReplayTrackingConsent)trackingConsent {
+    [self applyReplayAuthorization:[FTSessionReplayConfig authorizationForLegacyConsent:trackingConsent]];
+}
+
+- (void)applyReplayAuthorization:(FTReplayAuthorization)authorization {
     @synchronized (self) {
         if (![self sessionReplayFeature]) return;
-        [self.replayStorage applyAuthorization:FTAuthorizationForConsent(trackingConsent)
+        [self.replayStorage applyAuthorization:authorization
                             registeredStorages:[self registeredFeatureStorages]];
     }
 }

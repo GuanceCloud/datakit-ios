@@ -25,17 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Singleton
 + (instancetype)sharedInstance NS_SWIFT_NAME(shared());
 
-/// Configure Config to enable Session Replay
-/// - Parameter config: Session Replay configuration items
+/// Start only after the app has obtained consent. A new instance allows sampled writes by default.
+/// Starting again while Replay is active preserves its configuration and writer state.
 - (void)startWithSessionReplayConfig:(FTSessionReplayConfig *)config;
-
-/// Updates consent for the active Replay instance only. Calls outside its lifetime have no effect.
-/// Set FTSessionReplayConfig.trackingConsent for the initial choice on each new instance.
-/// The change takes effect asynchronously, in order with queued Replay writes.
-/// Each record and image uses the consent in effect when its file writer is selected.
-/// To pause native capture, call stopRecording separately.
-/// Previously authorized uploads can finish.
-- (void)setTrackingConsent:(FTSessionReplayTrackingConsent)trackingConsent NS_SWIFT_NAME(set(trackingConsent:));
 
 /// Deletes local Replay data asynchronously and preserves cached server confirmations for images.
 /// Available even before initialization or after shutdown.
@@ -60,8 +52,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Shuts down Session Replay without shutting down the main SDK or deleting local files.
 /// Calling this more than once is safe. To restart, call `startWithSessionReplayConfig:`.
-/// Restarting discards pending records and images but retains authorized data.
+/// Before revocation or an account change, block new starts and external submissions.
+/// After shutdown, clear local data with completion. Stay stopped and retry on failure.
+/// Check consent and recording preferences again before restarting. In-flight requests may finish.
 - (void)shutDown;
+
+/// Legacy writer control. It does not stop capture or cancel authorized uploads.
+- (void)setTrackingConsent:(FTSessionReplayTrackingConsent)trackingConsent NS_SWIFT_NAME(set(trackingConsent:))
+    DEPRECATED_MSG_ATTRIBUTE("On withdrawal, stop submissions, call shutDown and clear local Replay data with completion.");
 
 @end
 
