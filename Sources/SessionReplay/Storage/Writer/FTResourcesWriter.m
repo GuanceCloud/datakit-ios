@@ -75,6 +75,7 @@ static BOOL FTAdmitResource(BOOL (^admission)(void)) {
     }
     if (!data.length) { completion(NO); return; }
 
+    NSTimeInterval captureTime = resource.captureTime;
     FTFeatureScope *scope = _featureScope;
     BOOL externalImages = _externalImages;
     [scope eventWriteContext:^(FTFeatureContext *context, id<FTWriter> writer) {
@@ -85,6 +86,7 @@ static BOOL FTAdmitResource(BOOL (^admission)(void)) {
         [scope.storage writeResourceData:data identifier:identifier writer:writer sampleState:context.sampleState
             admission:^BOOL{
                 // External images use the ordinary resource directory in both sampled states.
+                if (captureTime > 0 && captureTime < scope.storage.latestClearTime) return NO;
                 return scope.canWrite && (externalImages || scope.sampleState == context.sampleState) &&
                     FTAdmitResource(admission);
             } completion:^(BOOL persisted) {

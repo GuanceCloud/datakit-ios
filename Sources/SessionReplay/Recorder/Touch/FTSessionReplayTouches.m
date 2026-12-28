@@ -170,6 +170,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                     circle.position = point;
                     circle.phase = phase;
                     circle.touchPrivacyOverride = touch.touchPrivacyOverride;
+                    circle.captureTime = FTDateUtil.systemUptime;
                     circle.timestamp = [NSDate ft_currentMillisecondTimeStamp];
                     [self.touches addObject:circle];
                 }
@@ -352,6 +353,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
     circle.position = replayPoint;
     circle.phase = phase;
     circle.identifier = pointerState.identifier;
+    circle.captureTime = FTDateUtil.systemUptime;
     circle.timestamp = [NSDate ft_currentMillisecondTimeStamp];
     circle.touchPrivacyOverride = pointerState.touchPrivacyOverride;
     [self.touches addObject:circle];

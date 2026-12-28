@@ -284,7 +284,17 @@
     return self;
 }
 @end
-@implementation FTEnrichedResource
+@implementation FTEnrichedResource {
+    NSTimeInterval _captureTime;
+}
+
+- (NSTimeInterval)captureTime {
+    return _captureTime;
+}
+
+- (void)setCaptureTime:(NSTimeInterval)captureTime {
+    _captureTime = captureTime;
+}
 
 -(instancetype)init{
     self = [super init];

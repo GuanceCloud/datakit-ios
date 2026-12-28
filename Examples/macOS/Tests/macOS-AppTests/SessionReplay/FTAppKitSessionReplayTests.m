@@ -131,7 +131,8 @@
 - (BOOL)isErrorSampled {
     return NO;
 }
-- (void)write:(NSData *)data forceNewFile:(BOOL)force {
+- (void)write:(NSData *)data forceNewFile:(BOOL)force captureTime:(NSTimeInterval)captureTime
+     baseline:(NSData *(^)(void))baseline {
     self.recordData = data;
     [self.writeExpectation fulfill];
 }

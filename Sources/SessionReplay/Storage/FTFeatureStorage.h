@@ -33,6 +33,11 @@ typedef NS_ENUM(NSInteger, FTRecordingSampleState) {
 @property (nonatomic, readonly) BOOL managedByReplayStorage;
 /// File queue only. Each error writer observes the boundary independently.
 @property (nonatomic, copy, nullable) NSUInteger (^errorRevision)(void);
+/// Shared process-uptime cutoff for captures queued before a clear request.
+@property (nonatomic, copy, nullable) NSTimeInterval (^latestClearTimeProvider)(void);
+@property (nonatomic, readonly) NSTimeInterval latestClearTime;
+/// Pending clear may invalidate a baseline or in-memory resource reservation.
+@property (nonatomic, copy, nullable) BOOL (^clearInProgress)(void);
 /// Read on the file queue when selecting the concrete writer.
 @property (nonatomic, copy, nullable) FTReplayAuthorization (^currentAuthorization)(void);
 /// Keep new pending writes and promotions away from prior-instance files.

@@ -195,6 +195,8 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
     [self.recordingCoordinator handleRUMContextMessage:message];
 }
 - (void)handleWebViewSRMessage:(NSDictionary *)message{
+    NSNumber *captureUptime = message[@"replayCaptureUptime"];
+    NSTimeInterval captureTime = captureUptime ? captureUptime.doubleValue : FTDateUtil.systemUptime;
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.processorsQueue, ^{
         __strong __typeof(weakSelf) strongSelf = weakSelf;
@@ -206,6 +208,9 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
             NSDictionary *view = message[@"view"];
             NSString *viewID = view[@"id"];
             NSDictionary *event = message[@"data"];
+            NSNumber *eventTimestamp = event[@"timestamp"];
+            FTReplayStorage *storage = strongSelf.replayStorage;
+            if (storage && ![storage allowsWebRecordAtTimestamp:eventTimestamp]) return;
             NSDictionary *bindInfo = message[FT_LINK_RUM_KEYS];
             if (event && slotID && viewID) {
                 NSDictionary *currentRumContext = strongSelf.recordingCoordinator.currentRUMContext;
@@ -229,7 +234,9 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
                     NSData *data = [record toJSONData];
                     if (strongSelf.recordScope.managedByReplayStorage) {
                         FTWriteWithAdmission(writer, data, force, ^BOOL{
-                            return strongSelf.recordScope.canWrite;
+                            return strongSelf.recordScope.canWrite &&
+                                captureTime >= strongSelf.recordScope.storage.latestClearTime &&
+                                (!storage || [storage allowsWebRecordAtTimestamp:eventTimestamp]);
                         }, nil);
                     } else {
                         [writer write:data forceNewFile:force];
@@ -415,6 +422,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
 }
 
 - (void)writeExternalSegment:(NSString *)segment viewID:(NSString *)viewID {
+    NSTimeInterval captureTime = FTDateUtil.systemUptime;
     if (segment.length == 0 || viewID.length == 0 || !self.recordScope) {
         return;
     }
@@ -434,7 +442,13 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
                 return;
             }
             BOOL force = strongSelf.lastExternalViewID == nil || ![strongSelf.lastExternalViewID isEqualToString:capturedViewID];
-            [writer write:data forceNewFile:force];
+            if (strongSelf.recordScope.managedByReplayStorage) {
+                FTWriteWithAdmission(writer, data, force, ^BOOL{
+                    return captureTime >= strongSelf.recordScope.storage.latestClearTime;
+                }, nil);
+            } else {
+                [writer write:data forceNewFile:force];
+            }
             strongSelf.lastExternalViewID = capturedViewID;
             [strongSelf.recordingCoordinator setExternalHasReplay:YES forViewID:capturedViewID];
         }];
@@ -442,6 +456,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
 }
 
 - (NSString *)saveExternalImageResourceData:(NSData *)data mimeType:(NSString *)mimeType {
+    NSTimeInterval captureTime = FTDateUtil.systemUptime;
     NSDictionary *rumContext = [self.recordingCoordinator.currentRUMContext copy];
     NSDictionary *candidateBindInfo = rumContext[FT_LINK_RUM_KEYS];
     NSMutableDictionary *filteredBindInfo = [NSMutableDictionary new];
@@ -454,7 +469,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
     }
     __weak typeof(self) weakSelf = self;
     return [self enqueueExternalImageData:data mimeType:mimeType applicationID:rumContext[FT_APP_ID]
-                                 bindInfo:filteredBindInfo admission:^BOOL{
+                                 bindInfo:filteredBindInfo captureTime:captureTime admission:^BOOL{
         return weakSelf.resourceScope.canWrite;
     }];
 }
@@ -464,6 +479,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
                              mimeType:(NSString *)mimeType
                         applicationID:(NSString *)applicationID
                              bindInfo:(NSDictionary *)bindInfo
+                          captureTime:(NSTimeInterval)captureTime
                             admission:(BOOL (^)(void))admission {
     id<FTResourcesWriting> writer = self.externalResourceWriter;
     if (![data isKindOfClass:NSData.class] || !data.length ||
@@ -472,6 +488,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
         ![writer respondsToSelector:@selector(writeAdmittedResource:admission:completion:)]) return nil;
 
     FTEnrichedResource *resource = [FTEnrichedResource new];
+    resource.captureTime = captureTime;
     resource.data = [data copy];
     resource.identifier = [self externalResourceIdentifierForData:resource.data];
     if (!resource.identifier.length) return nil;

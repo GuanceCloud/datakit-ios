@@ -43,17 +43,25 @@
 }
 
 - (BOOL)nativeBaselineMissing {
-    return self.featureScope.storage.nativeBaselineMissing;
+    FTFeatureStorage *storage = self.featureScope.storage;
+    return storage.nativeBaselineMissing || (storage.clearInProgress && storage.clearInProgress());
 }
 
 - (void)write:(NSData *)data forceNewFile:(BOOL)force{
-    [self write:data forceNewFile:force baseline:^{ return data; }];
+    [self write:data forceNewFile:force captureTime:0 baseline:^{ return data; }];
 }
 
-- (void)write:(NSData *)data forceNewFile:(BOOL)force baseline:(NSData *(^)(void))baseline {
+- (NSTimeInterval)latestClearTime {
+    return self.featureScope.storage.latestClearTime;
+}
+
+- (void)write:(NSData *)data forceNewFile:(BOOL)force captureTime:(NSTimeInterval)captureTime
+     baseline:(NSData *(^)(void))baseline {
     [self.featureScope eventWriteContext:^(__unused FTFeatureContext *context, id<FTWriter> writer) {
-        if ([writer respondsToSelector:@selector(writeNativeData:forceNewFile:baseline:)]) {
-            [writer writeNativeData:data forceNewFile:force baseline:baseline];
+        if ([writer respondsToSelector:@selector(writeNativeData:forceNewFile:admission:baseline:)]) {
+            [writer writeNativeData:data forceNewFile:force admission:^BOOL{
+                return captureTime == 0 || captureTime >= self.latestClearTime;
+            } baseline:baseline];
         } else if (data.length) {
             [writer write:data forceNewFile:force];
         }

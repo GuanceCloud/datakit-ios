@@ -39,6 +39,7 @@
 #import "FTWeakMapTable.h"
 #import "FTThreadDispatchManager.h"
 #import "NSDate+FTUtil.h"
+#import "FTDateUtil.h"
 #if TARGET_OS_OSX
 #import "FTElectronWebViewTrackingProtocol.h"
 #endif
@@ -307,6 +308,7 @@ allowedWebViewHostsString:(NSString *)hostsString
 - (void)processWebViewBridgeEvent:(id)message
                            slotId:(int64_t)slotID
                          bindInfo:(FTBindInfo *)info{
+    NSTimeInterval captureTime = FTDateUtil.systemUptime;
     @try {
         NSDictionary *messageDic = [message isKindOfClass:NSDictionary.class]?message:[FTJSONUtil dictionaryWithJsonString:message];
         
@@ -414,6 +416,7 @@ allowedWebViewHostsString:(NSString *)hostsString
                 return;
             }
             NSMutableDictionary *dict = [messageDic mutableCopy];
+            dict[@"replayCaptureUptime"] = @(captureTime);
             [dict setValue:[NSString stringWithFormat:@"%lld",slotID] forKey:@"slotId"];
             [dict setValue:(info.linkRUMKeysInfo ?: info.container.ft_linkRumKeysInfo)
                     forKey:FT_LINK_RUM_KEYS];

@@ -153,10 +153,18 @@ static NSArray<FTSRRecord> *FTNativeBaseline(FTSRMetaRecord *meta, long long tim
         }
         NSUInteger pointerStart = records.count;
         // 4.Treat touches as incremental addition
+        NSTimeInterval captureTime = viewTreeSnapshot.captureTime;
+        NSTimeInterval clearTime = self.recordWriter.latestClearTime;
         if (touchSnapshot!=nil){
+            long long pointerTimestamp = touchSnapshot.timestamp;
             for (FTTouchCircle *touch in touchSnapshot.touches) {
+                if (touch.captureTime < clearTime) continue;
+                // Keep the oldest included input so a later clear can still
+                // reject the batch before append, including baseline fallback.
+                if (touch.captureTime > 0) captureTime = MIN(captureTime, touch.captureTime);
+                if (records.count == pointerStart) pointerTimestamp = touch.timestamp;
                 PointerInteractionData *pointer = [[PointerInteractionData alloc]initWithTouch:touch];
-                FTSRIncrementalSnapshotRecord *pointerRecord = [[FTSRIncrementalSnapshotRecord alloc]initWithData:pointer timestamp:touchSnapshot.timestamp];
+                FTSRIncrementalSnapshotRecord *pointerRecord = [[FTSRIncrementalSnapshotRecord alloc]initWithData:pointer timestamp:pointerTimestamp];
                 [records addObject:pointerRecord];
             }
         }
@@ -171,7 +179,7 @@ static NSArray<FTSRRecord> *FTNativeBaseline(FTSRMetaRecord *meta, long long tim
             NSData *data = records.count ? [fullRecord toJSONData] : nil;
             if (data || !records.count) {
                 if (fullSnapshotRequired) {
-                    [self.recordWriter write:data forceNewFile:isNewView];
+                    [self.recordWriter write:data forceNewFile:isNewView captureTime:captureTime baseline:^{ return data; }];
                 } else {
                     // Keep only this frame's masked wireframes and pointers in flight. Never retain
                     // the view tree or replay a rejected event. Encode a replacement only on loss.
@@ -183,7 +191,7 @@ static NSArray<FTSRRecord> *FTNativeBaseline(FTSRMetaRecord *meta, long long tim
                                                                                       records:(NSArray<FTSRRecord> *)pointers];
                     replacement.bindInfo = [fullRecord.bindInfo copy];
                     replacement.webViewSlotIDs = fullRecord.webViewSlotIDs;
-                    [self.recordWriter write:data forceNewFile:NO baseline:^NSData *{
+                    [self.recordWriter write:data forceNewFile:NO captureTime:captureTime baseline:^NSData *{
                         NSArray *base = FTNativeBaseline(meta, timestamp, frames);
                         replacement.records = (NSArray<FTSRRecord> *)[base arrayByAddingObjectsFromArray:pointers];
                         return [replacement toJSONData];
@@ -197,7 +205,7 @@ static NSArray<FTSRRecord> *FTNativeBaseline(FTSRMetaRecord *meta, long long tim
                 FTInnerLogError(@"[Session Replay] Snapshot Records to Json Data error");
             }
         }
-        [self.resourceProcessor process:srBuilder.resources context:viewTreeSnapshot.context];
+        [self.resourceProcessor process:srBuilder.resources context:viewTreeSnapshot.context captureTime:viewTreeSnapshot.captureTime];
 
         if (isTimeForFullSnapshot) {
             [[FTWKWebViewHandler sharedInstance] takeSubsequentFullSnapshot];

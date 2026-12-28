@@ -26,6 +26,8 @@ NS_ASSUME_NONNULL_BEGIN
 @class FTSRContext, FTViewAttributes, FTSessionReplayWireframesBuilder;
 @interface FTViewTreeSnapshot : NSObject
 @property (nonatomic, strong) NSDate *date;
+/// Local ordering across clear requests. Independent of the Replay payload timestamp.
+@property (nonatomic, assign) NSTimeInterval captureTime;
 @property (nonatomic, strong) FTSRContext *context;
 @property (nonatomic, assign) CGSize viewportSize;
 @property (nonatomic, strong) NSArray<id<FTSRNodeWireframesBuilder>> *nodes;

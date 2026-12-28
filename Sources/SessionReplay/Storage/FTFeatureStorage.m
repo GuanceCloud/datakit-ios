@@ -96,8 +96,9 @@ static NSString * const FTWebViewFilePrefix = @"w";
         if (completion) completion(appended);
     } baseline:nil];
 }
-- (void)writeNativeData:(NSData *)data forceNewFile:(BOOL)force baseline:(NSData *(^)(void))baseline {
-    [self enqueueData:data forceNewFile:force admission:nil completion:nil baseline:baseline];
+- (void)writeNativeData:(NSData *)data forceNewFile:(BOOL)force
+              admission:(BOOL (^)(void))admission baseline:(NSData *(^)(void))baseline {
+    [self enqueueData:data forceNewFile:force admission:admission completion:nil baseline:baseline];
 }
 - (void)enqueueData:(NSData *)data forceNewFile:(BOOL)force admission:(BOOL (^)(void))admission
          completion:(void (^)(BOOL appended, BOOL pending))completion baseline:(NSData *(^)(void))baseline {
@@ -291,10 +292,15 @@ static NSString *FTScheduledKey(NSString *identifier, NSString *destination) {
     }
 }
 
+- (NSTimeInterval)latestClearTime {
+    return self.latestClearTimeProvider ? self.latestClearTimeProvider() : 0;
+}
+
 - (BOOL)containsResource:(NSString *)identifier sampleState:(FTRecordingSampleState)sampleState {
     NSString *destination = self.resourceAvailabilityStore.currentDestination;
     @synchronized (_scheduledIdentifiers) {
-        if (!(sampleState == FTRecordingSampleStateNormal && _wasErrorSampled) &&
+        if ((!self.clearInProgress || !self.clearInProgress()) &&
+            !(sampleState == FTRecordingSampleStateNormal && _wasErrorSampled) &&
             [_scheduledIdentifiers containsObject:FTScheduledKey(identifier, destination)]) return YES;
     }
     return [self.resourceAvailabilityStore containsResource:identifier destination:destination];

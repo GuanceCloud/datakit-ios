@@ -37,7 +37,7 @@
     }
     return self;
 }
-- (void)process:(NSArray<id<FTSRResource>> *)resources context:(FTSRContext *)context{
+- (void)process:(NSArray<id<FTSRResource>> *)resources context:(FTSRContext *)context captureTime:(NSTimeInterval)captureTime {
     if (!resources.count) return;
     NSArray *batch = [resources copy];
     NSString *appId = [context.applicationID copy];
@@ -52,6 +52,7 @@
                 if (!identifier.length || encoded[identifier]) continue;
                 FTEnrichedResource *resource = [FTEnrichedResource new];
                 resource.identifier = identifier;
+                resource.captureTime = captureTime;
                 resource.appId = appId;
                 resource.mimeType = image.mimeType;
                 resource.bindInfo = tags;

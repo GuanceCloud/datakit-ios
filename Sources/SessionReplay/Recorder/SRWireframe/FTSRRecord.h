@@ -95,6 +95,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) NSData *data;
 @property (nonatomic, copy) NSString *type;
 @property (nonatomic, copy) NSString *mimeType;
+/// Local ordering metadata. Explicit accessors keep it out of model serialization.
+- (NSTimeInterval)captureTime;
+- (void)setCaptureTime:(NSTimeInterval)captureTime;
 @property (nonatomic, copy) NSString *appId;
 @property (nonatomic, copy, nullable) NSDictionary *bindInfo;
 -(instancetype)initWithData:(NSData *)data;

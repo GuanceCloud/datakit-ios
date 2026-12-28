@@ -1862,7 +1862,6 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     XCTAssertEqual([XCTWaiter waitForExpectations:@[drained] timeout:2], XCTWaiterResultCompleted);
 }
 
-#if TARGET_OS_IOS
 - (void)testWebViewReplayWritesFollowFileQueueConsentOrder {
     FTModuleManager *modules = FTModuleManager.sharedInstance;
     NSObject *rumSource = [NSObject new];
@@ -1888,7 +1887,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         FTWKWebViewHandler *handler = [FTWKWebViewHandler new];
         [handler startWithEnableTraceWebView:YES rumDelegate:(id)self];
         FTBindInfo *info = [FTBindInfo new];
-        void (^enqueueWebRecord)(NSString *, NSNumber *) = ^(NSString *viewID, NSNumber *timestamp) {
+        void (^enqueueWebRecord)(NSString *, id) = ^(NSString *viewID, id timestamp) {
             [handler processWebViewBridgeEvent:@{
                 @"name": @"session_replay", @"view": @{@"id": viewID},
                 @"data": @{@"type": @2, @"timestamp": timestamp}
@@ -1926,11 +1925,42 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         XCTAssertEqualObjects(record[@"applicationID"], @"web-app");
         XCTAssertEqualObjects(record[@"sessionID"], @"web-session");
         XCTAssertEqualObjects(record[@"records"], (@[@{@"type": @2, @"timestamp": @1250, @"slotId": @"17"}]));
+
+        // Browser timestamps use Unix milliseconds. Keep an old event in the producer
+        // until after both file deletion and the native clear completion.
+        NSNumber *oldTimestamp = @([NSDate ft_currentMillisecondTimeStamp] - 1000);
+        // The Core received this event before deletion, but the Replay processor is held.
+        dispatch_suspend(processors);
+        @try {
+            [handler processWebViewBridgeEvent:@{@"name":@"session_replay", @"view":@{@"id":@"old-view"},
+                @"data":@{@"type":@2, @"timestamp":@1500}} slotId:17 bindInfo:info];
+            [modules syncProcess];
+            [self clearRuntime:self.replay expecting:YES];
+        } @finally {
+            dispatch_resume(processors);
+        }
+        dispatch_sync(processors, ^{});
+        [self drainFiles];
+        XCTAssertEqual([self payloads:self.records.granted].count, 0u);
+        enqueueWebRecord(@"late-browser-view", oldTimestamp);
+        enqueueWebRecord(@"undated-browser-view", NSNull.null);
+        [self drainFiles];
+        XCTAssertEqual([self payloads:self.records.granted].count, 0u);
+
+        NSNumber *freshTimestamp = @([NSDate ft_currentMillisecondTimeStamp]);
+        enqueueWebRecord(@"fresh-view", freshTimestamp);
+        [self drainFiles];
+        NSArray<NSData *> *fresh = [self payloads:self.records.granted];
+        XCTAssertEqual(fresh.count, 1u);
+        if (fresh.count == 1) {
+            NSDictionary *saved = [NSJSONSerialization JSONObjectWithData:fresh.firstObject options:0 error:nil];
+            XCTAssertEqualObjects(saved[@"viewID"], @"fresh-view");
+            XCTAssertEqualObjects(saved[@"records"][0][@"timestamp"], freshTimestamp);
+        }
     } @finally {
         [modules unregisterRUMContextSource:rumSource];
     }
 }
-#endif
 
 - (void)stagePayload:(NSData *)payload inDirectory:(FTDirectory *)directory epochMillis:(long long)timestamp {
     NSTimeInterval fileTime = [NSDate dateWithTimeIntervalSince1970:timestamp / 1000.0].timeIntervalSinceReferenceDate;
@@ -2274,6 +2304,8 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
             FTTouchCircle *touch = [FTTouchCircle new];
             touch.phase = TouchMoved;
             touch.timestamp = 2000;
+            touch.captureTime = FTDateUtil.systemUptime;
+            frame.captureTime = touch.captureTime;
             [processor process:frame touchSnapshot:[[FTTouchSnapshot alloc] initWithTouches:@[touch]]];
             drain();
             NSArray *rows = [self payloads:self.records.granted];
@@ -4272,6 +4304,141 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     NSArray<FTTLV *> *entries = reader.all;
     XCTAssertEqual(entries.count, 1u);
     XCTAssertEqualObjects(entries.firstObject.value, nextPayload);
+}
+
+- (void)testClearDiscardsExternalRecordsAndImagesWaitingOnProcessorQueue {
+    [self startWithConsent:FTReplayAuthorizationGranted];
+    FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
+    FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+    for (id store in [[self.replay valueForKey:@"stores"] allValues]) {
+        [[store valueForKey:@"upload"] cancel];
+    }
+    [FTModuleManager.sharedInstance syncProcess];
+    [self drainMainQueue];
+    [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"session", FT_KEY_VIEW_ID:@"view-A"}];
+    [self drainMainQueue];
+    dispatch_queue_t processors = [feature valueForKey:@"processorsQueue"];
+    NSData *image = [@"uncached image" dataUsingEncoding:NSUTF8StringEncoding];
+    __block NSString *imageID;
+    dispatch_suspend(processors);
+    @try {
+        [self.replay writeExternalSegment:@"old record" viewID:@"view-A"];
+        imageID = [self.replay saveExternalImageResourceData:image mimeType:@"image/png"];
+        XCTAssertNotNil(imageID);
+        [self clearRuntime:self.replay expecting:YES];
+    } @finally {
+        dispatch_resume(processors);
+    }
+    dispatch_sync(processors, ^{});
+    [self drainFiles];
+    XCTAssertEqual([self payloads:self.records.granted].count, 0u);
+    XCTAssertEqual([self payloads:self.resources.granted].count, 0u);
+
+    [self.replay writeExternalSegment:@"fresh record" viewID:@"view-A"];
+    XCTAssertEqualObjects([self.replay saveExternalImageResourceData:image mimeType:@"image/png"], imageID);
+    dispatch_sync(processors, ^{});
+    [self drainFiles];
+    XCTAssertEqualObjects([self payloads:self.records.granted], (@[[@"fresh record" dataUsingEncoding:NSUTF8StringEncoding]]));
+    NSArray *images = [self payloads:self.resources.granted];
+    XCTAssertEqual(images.count, 1u);
+    XCTAssertEqualObjects([[FTEnrichedResource alloc] initWithData:images.firstObject].identifier, imageID);
+}
+
+- (void)testClearRejectsAnOlderNativeFrameAndKeepsOnlyFreshTouches {
+    [self startWithConsent:FTReplayAuthorizationGranted];
+    id store = [self.replay valueForKey:@"stores"][@"session-replay"];
+    [[store valueForKey:@"upload"] cancel];
+    FTFeatureStorage *storage = [store valueForKey:@"storage"];
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage
+        sampleStateProvider:^{ return FTRecordingSampleStateNormal; }];
+    dispatch_queue_t processors = dispatch_queue_create("replay.test.clear.frames", DISPATCH_QUEUE_SERIAL);
+    FTRecordWriter *writer = [[FTRecordWriter alloc] initWithFeatureScope:scope];
+    FTSnapshotProcessor *processor = [[FTSnapshotProcessor alloc] initWithQueue:processors recordWriter:writer
+        resourceProcessor:[[FTResourceProcessor alloc] initWithQueue:processors
+            resourceWriter:[[FTResourcesWriter alloc] initWithFeatureScope:scope]]];
+
+    FTTouchCircle *(^makeTouch)(NSTimeInterval, long long, CGFloat) =
+        ^FTTouchCircle *(NSTimeInterval uptime, long long timestamp, CGFloat x) {
+        FTTouchCircle *touch = [FTTouchCircle new];
+        touch.captureTime = uptime;
+        touch.timestamp = timestamp;
+        touch.phase = TouchMoved;
+        touch.position = CGPointMake(x, 22);
+        return touch;
+    };
+    void (^capture)(NSTimeInterval, NSInteger, NSArray<FTTouchCircle *> *) =
+        ^(NSTimeInterval uptime, NSInteger second, NSArray<FTTouchCircle *> *touches) {
+        FTSRContext *context = [FTSRContext new];
+        context.applicationID = @"app";
+        context.sessionID = @"session";
+        context.viewID = @"view-A";
+        context.date = [NSDate dateWithTimeIntervalSince1970:second];
+        FTViewTreeSnapshot *frame = [FTViewTreeSnapshot new];
+        frame.context = context;
+        frame.date = context.date;
+        frame.captureTime = uptime;
+        frame.viewportSize = CGSizeMake(300, 600);
+        frame.nodes = @[];
+        [processor process:frame touchSnapshot:[[FTTouchSnapshot alloc] initWithTouches:touches]];
+    };
+
+    NSTimeInterval oldTime = FTDateUtil.systemUptime - 1;
+    FTTouchCircle *oldTouch = makeTouch(oldTime, 1000, 10);
+    dispatch_suspend(processors);
+    @try {
+        capture(oldTime, 1, @[oldTouch]);
+        [self clearRuntime:self.replay expecting:YES];
+    } @finally {
+        dispatch_resume(processors);
+    }
+    dispatch_sync(processors, ^{});
+    [self drainFiles];
+    XCTAssertEqual([self payloads:self.records.granted].count, 0u);
+
+    NSTimeInterval cutoff = storage.latestClearTime;
+    XCTAssertTrue(cutoff > oldTime);
+    capture(cutoff, 2, @[oldTouch, makeTouch(cutoff, 2000, 20)]);
+    dispatch_sync(processors, ^{});
+    [self drainFiles];
+    NSArray<NSData *> *stored = [self payloads:self.records.granted];
+    XCTAssertEqual(stored.count, 1u);
+    if (!stored.count) return;
+    NSArray *records = [NSJSONSerialization JSONObjectWithData:stored.firstObject options:0 error:nil][@"records"];
+    XCTAssertEqualObjects([records valueForKey:@"type"], (@[@4, @6, @10, @11]));
+    XCTAssertEqualObjects([records valueForKey:@"timestamp"], (@[@2000, @2000, @2000, @2000]));
+    XCTAssertEqualObjects(records.lastObject[@"data"][@"x"], @20);
+}
+
+- (void)testClearRejectsAnOlderImageBeforeReservingItsIdentifier {
+    [self startWithConsent:FTReplayAuthorizationGranted];
+    id store = [self.replay valueForKey:@"stores"][@"session-replay-resources"];
+    [[store valueForKey:@"upload"] cancel];
+    FTFeatureStorage *storage = [store valueForKey:@"storage"];
+    FTFeatureScope *scope = [[FTFeatureScope alloc] initWithStorage:storage
+        sampleStateProvider:^{ return FTRecordingSampleStateNormal; }];
+    FTResourcesWriter *writer = [[FTResourcesWriter alloc] initWithFeatureScope:scope];
+    FTEnrichedResource *image = [self resourceForApp:@"app"];
+    image.captureTime = FTDateUtil.systemUptime - 1;
+    [writer write:@[image]];
+    [self drainFiles];
+    XCTAssertEqual([self payloads:self.resources.granted].count, 1u);
+
+    dispatch_suspend(self.files);
+    @try {
+        [self.replay clearAllSessionReplayData];
+        XCTAssertFalse([writer canSkipEncodingResource:image]);
+        [writer write:@[image]];
+    } @finally {
+        dispatch_resume(self.files);
+    }
+    [self drainFiles];
+    XCTAssertEqual([self payloads:self.resources.granted].count, 0u);
+    XCTAssertFalse([writer canSkipEncodingResource:image]);
+    image.captureTime = storage.latestClearTime;
+    XCTAssertNil([image toDictionary][@"captureTime"]);
+    [writer write:@[image, image]];
+    [self drainFiles];
+    XCTAssertEqual([self payloads:self.resources.granted].count, 1u);
 }
 
 - (void)testActiveClearResetsScheduledImagesAndPreservesRecording {

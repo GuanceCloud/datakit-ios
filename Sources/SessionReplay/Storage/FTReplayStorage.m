@@ -26,6 +26,7 @@
 #import "FTResourceCheckRequest.h"
 #import "FTTLV.h"
 #import <CommonCrypto/CommonDigest.h>
+#import <math.h>
 
 static const NSTimeInterval FTReplayErrorSamplingWindow = 60;
 static const NSTimeInterval FTReplayPreviousFatalRecoveryInterval = 3;
@@ -221,6 +222,11 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
 @property (atomic, strong, readwrite) FTReplayAuthorizationState *authorizationState;
 @property (nonatomic, strong, readonly) dispatch_queue_t filesQueue;
 @property (nonatomic, strong, readonly) dispatch_queue_t contextQueue;
+// Process uptime at the latest clear request and at its file-queue completion.
+@property (atomic, assign) NSTimeInterval latestClearTime;
+@property (atomic, assign) NSTimeInterval completedClearTime;
+// Browser Replay timestamps are Unix milliseconds, independent of native uptime.
+@property (atomic, assign) long long latestClearEpochMillis;
 // Recovery state is owned by filesQueue and lasts across recorder restarts.
 @property (nonatomic, assign) NSUInteger errorRevision;
 @property (nonatomic, assign) long long restoredTimeline;
@@ -269,6 +275,8 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
         return state ? state.authorization : FTReplayAuthorizationNotGranted;
     };
     store.canUsePendingFiles = ^BOOL{ return weakSelf.pendingStorageState == FTPendingStorageReady; };
+    store.latestClearTimeProvider = ^NSTimeInterval{ return weakSelf.latestClearTime; };
+    store.clearInProgress = ^BOOL{ return weakSelf.latestClearTime > weakSelf.completedClearTime; };
     store.errorRevision = ^NSUInteger{ return weakSelf.errorRevision; };
     return store;
 }
@@ -526,8 +534,21 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
     });
 }
 
+- (BOOL)allowsWebRecordAtTimestamp:(NSNumber *)timestamp {
+    long long cutoff = self.latestClearEpochMillis;
+    if (cutoff == 0) return YES;
+    if (![timestamp isKindOfClass:NSNumber.class]) return NO;
+    double milliseconds = timestamp.doubleValue;
+    return isfinite(milliseconds) && milliseconds >= cutoff;
+}
+
 - (void)clearAllData:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages
           completion:(void (^)(BOOL))completion {
+    // Called under the Replay lifecycle lock. Captures made during deletion can
+    // still enqueue writes behind it, while older work is rejected at append.
+    NSTimeInterval clearTime = FTDateUtil.systemUptime;
+    self.latestClearTime = clearTime;
+    self.latestClearEpochMillis = [NSDate ft_currentMillisecondTimeStamp];
     [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
         BOOL success = YES;
         [self.errorsDuringRecovery removeAllObjects];
@@ -551,6 +572,7 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
         } @catch (NSException *exception) {
             success = NO;
         }
+        self.completedClearTime = clearTime;
         if (!success) FTInnerLogError(@"[Session Replay] Failed to clear local data.");
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(success); });
     }];

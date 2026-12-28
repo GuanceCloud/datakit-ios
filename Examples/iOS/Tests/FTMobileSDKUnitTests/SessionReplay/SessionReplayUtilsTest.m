@@ -872,7 +872,7 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     context.applicationID = @"app-id";
     context.bindInfo = @{@"user_id":@"123"};
     
-    [processor process:@[resource] context:context];
+    [processor process:@[resource] context:context captureTime:0];
     dispatch_sync(queue, ^{
     });
     
@@ -924,9 +924,9 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     secondContext.applicationID = @"app-id";
     secondContext.bindInfo = @{@"wgtid": @"widget-2"};
 
-    [processor process:@[resource] context:firstContext];
-    [processor process:@[resource] context:secondContext];
-    [processor process:@[resource] context:firstContext];
+    [processor process:@[resource] context:firstContext captureTime:0];
+    [processor process:@[resource] context:secondContext captureTime:0];
+    [processor process:@[resource] context:firstContext captureTime:0];
     dispatch_sync(queue, ^{
     });
 
@@ -983,11 +983,11 @@ static void *FTExternalSegmentProcessorQueueKey = &FTExternalSegmentProcessorQue
     FTSRContext *context = [FTSRContext new];
     context.applicationID = second.appId;
     context.bindInfo = first.bindInfo;
-    [processor process:@[image] context:context];
+    [processor process:@[image] context:context captureTime:0];
     dispatch_sync(processing, ^{});
     XCTAssertEqual(image.dataRequests, 0u);
     context.applicationID = first.appId;
-    [processor process:@[image, image] context:context];
+    [processor process:@[image, image] context:context captureTime:0];
     dispatch_sync(processing, ^{});
     dispatch_sync(queue, ^{});
     XCTAssertEqual(image.dataRequests, 1u);

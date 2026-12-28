@@ -26,6 +26,7 @@ NS_ASSUME_NONNULL_BEGIN
 @optional
 /// Only for native frames. Build the current frame's baseline on the file queue if a prior write was lost.
 - (void)writeNativeData:(nullable NSData *)data forceNewFile:(BOOL)force
+              admission:(nullable BOOL (^)(void))admission
                baseline:(NSData * _Nullable (^)(void))baseline;
 /// Internal guarded route. Completion reports append success, not upload success.
 - (void)writeAdmittedData:(NSData *)data forceNewFile:(BOOL)force

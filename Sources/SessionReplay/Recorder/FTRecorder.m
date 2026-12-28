@@ -28,6 +28,7 @@
 #import "FTNodesFlattener.h"
 #import "FTSnapshotProcessor.h"
 #import "FTViewTreeSnapshotBuilder.h"
+#import "FTViewTreeSnapshot.h"
 #import "FTResourcesWriter.h"
 @interface FTRecorder()
 @property (nonatomic, strong) FTWindowObserver *windowObserver;
@@ -52,6 +53,7 @@
 -(void)taskSnapShot:(FTSRContext *)context touchSnapshot:(FTTouchSnapshot *)touchSnapshot{
 
     NSAssert(NSThread.isMainThread, @"Session Replay view capture must run on the main thread.");
+    NSTimeInterval captureTime = FTDateUtil.systemUptime;
     NSArray<FTSRPlatformView *> *rootViews = self.windowObserver.rootViews;
     FTSRPlatformView *referenceView = self.windowObserver.referenceView;
     if(rootViews == nil || rootViews.count == 0 || referenceView == nil){
@@ -59,6 +61,7 @@
     }
     // 1.Collect view snap shot
     FTViewTreeSnapshot *viewTreeSnapshot = [self.viewSnapShotBuilder takeSnapshot:rootViews referenceView:referenceView context:context];
+    viewTreeSnapshot.captureTime = captureTime;
     [self.snapshotProcessor process:viewTreeSnapshot touchSnapshot:touchSnapshot];
 }
 -(void)forceFullSnapshot{
