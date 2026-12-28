@@ -1,6 +1,12 @@
-# Unreleased
+# 1.6.11-alpha.2
 
-1. Deprecated the Session Replay writer controls introduced in 1.6.11-alpha.1 (`FTSessionReplayTrackingConsent`, `trackingConsent`, and `setTrackingConsent:`). Existing calls remain supported. Start Replay only after obtaining user consent. On withdrawal or account changes, block new starts and submissions, call `shutDown`, then wait for `clearAllSessionReplayDataWithCompletion:` to succeed. Retry failed cleanup while stopped. Recheck consent and recording preferences before restarting.
+1. Added `FTMetrics` for custom counters and numeric metrics, with optional RUM context linking via `FTMetricsConfig`.
+2. Added opt-in stability, activity, and performance metrics via `FTRumConfig.rumMetrics`. Enabled RUM collectors report these metrics independently of RUM session sampling.
+3. Deprecated the Session Replay consent controls introduced in 1.6.11-alpha.1. Existing calls remain supported. Start Replay after obtaining user consent. On withdrawal or account changes, stop new submissions, shut down Replay, and wait for local cleanup to succeed before restarting.
+4. Fixed local Session Replay cleanup so older queued captures cannot recreate deleted files. WebView records captured before cleanup are discarded even when they reach the SDK afterward.
+5. Fixed Replay activity reporting when recording ownership changes and preserved external image writes across sampling changes.
+6. Improved the reliability of local caching, upload retries, and error-sampled RUM recovery. Remote configuration ignores late responses from an earlier SDK instance after shutdown or restart.
+7. Fixed automatic AppKit View callbacks interfering with manual View tracking after restart. Skipped long-task diagnostics for unsampled RUM sessions.
 
 ---
 
