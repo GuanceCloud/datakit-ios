@@ -78,6 +78,7 @@
         self.updateTime = 0;
 
         self.view_id = model.view_id;
+        self.lifecycleViewID = model.view_id;
         self.view_name = model.view_name;
         self.view_referrer = model.view_referrer;
         self.loading_time = model.loading_time;
@@ -100,10 +101,19 @@
         _context.view_id = self.view_id;
         _context.view_referrer = self.view_referrer;
         if (needsMonitoring) {
-            self.monitorItem = [[FTMonitorItem alloc]initWithCpuMonitor:rumDependencies.monitor.cpuMonitor memoryMonitor:rumDependencies.monitor.memoryMonitor displayRateMonitor:rumDependencies.monitor.displayMonitor frequency:rumDependencies.monitor.frequency];
+            FTRUMMonitor *monitor = rumDependencies.monitor;
+            self.monitorItem = [[FTMonitorItem alloc] initWithCpuMonitor:monitor.cpuMonitor
+                                                          memoryMonitor:monitor.memoryMonitor
+                                                     displayRateMonitor:monitor.displayMonitor
+                                                          displayHelper:model.displayHelper
+                                                              frequency:monitor.frequency];
         }
     }
     return self;
+}
+- (void)setIsActiveView:(BOOL)isActiveView {
+    _isActiveView = isActiveView;
+    if (!isActiveView) [self.monitorItem stopDisplayMonitoring];
 }
 - (void)setFallbackView:(BOOL)fallbackView {
     _fallbackView = fallbackView;
@@ -140,7 +150,8 @@
     if (model.type == FTRUMDataViewStop) {
         FTRUMViewModel *stopModel = (FTRUMViewModel *)model;
         // A duplicate or unrelated Stop must not affect this View or its Action.
-        if (!self.isActiveView || ![self.view_id isEqualToString:stopModel.view_id]) {
+        if (!self.isActiveView || (![self.view_id isEqualToString:stopModel.view_id] &&
+                                   ![self.lifecycleViewID isEqualToString:stopModel.view_id])) {
             return self.isActiveView || self.resourceHandlers.count > 0;
         }
     }
@@ -171,12 +182,10 @@
             break;
         case FTRUMDataViewStop:{
             FTRUMViewModel *viewModel = (FTRUMViewModel *)model;
-            if (self.view_id && [self.view_id isEqualToString:viewModel.view_id]) {
-                self.needUpdateView = YES;
-                self.isActiveView = NO;
-                if(viewModel.fields && viewModel.fields.allKeys.count>0){
-                    FTRUMMergeProperties(self.viewProperty, self.viewCustomKeys, viewModel.fields, viewModel.customFieldKeys);
-                }
+            self.needUpdateView = YES;
+            self.isActiveView = NO;
+            if (viewModel.fields.count > 0) {
+                FTRUMMergeProperties(self.viewProperty, self.viewCustomKeys, viewModel.fields, viewModel.customFieldKeys);
             }
         }
             break;

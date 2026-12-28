@@ -42,6 +42,8 @@
         lastSessionState:context.lastSessionState lastViewContext:context.lastViewContext
         dynamicPropertySnapshot:context.dynamicPropertySnapshot globalPropertySnapshot:context.globalPropertySnapshot
         errorMonitorInfo:context.errorMonitorInfo];
+    _errorContextModel.metricTags = context.metricTags;
+    _errorContextModel.metricFreezeThresholdNs = context.metricFreezeThresholdNs;
 }
 
 - (long long)durationNs {
@@ -57,7 +59,7 @@
 }
 
 - (BOOL)needsAllThreadsBacktrace {
-    return self.allThreadsBacktrace.length == 0;
+    return !self.timingOnly && self.allThreadsBacktrace.length == 0;
 }
 
 - (FTLongTaskANRData *)anrData {
@@ -102,7 +104,7 @@
     }
     // Retain an ended interval's stack for End, but do no further collection or I/O.
     if (!intervalActive()) return;
-    if (!event.hasPersistedANRData) {
+    if (!event.hasPersistedANRData && event.errorContextModel.lastSessionState) {
         [event updateErrorContext:self.dependencies.fatalErrorContext.currentContextModel];
     }
     // Recheck collection admission after context/capture work.
@@ -129,35 +131,50 @@
     if (event.needsAllThreadsBacktrace) next = MIN(next, event.nextFullStackAttemptNs);
     return MAX(next, d + NSEC_PER_MSEC);
 }
-// longTask, ANR, View
 - (void)reportPreviousANRIfFound {
     __weak __typeof(self) weakSelf = self;
     dispatch_async(self.dataStore.queue, ^{
         long long errorDate = 0;
         __strong __typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || strongSelf.dataStore.isClosed) return;
+        FTLongTaskANRData *data = nil;
+        long long duration = 0;
         @try {
-            FTLongTaskANRData *anrData = [strongSelf.dataStore readANRData];
-            if (anrData) {
-                errorDate = [strongSelf reportANRData:anrData];
+            data = [strongSelf.dataStore readANRData];
+            duration = [strongSelf eligibleDurationForData:data];
+            if (duration > 0) {
+                errorDate = [strongSelf reportANRData:data duration:duration];
             }
         } @catch (NSException *exception) {
             FTInnerLogError(@"[LongTask] exception %@", exception);
         }
         if (strongSelf.dataStore.isClosed) return;
         [strongSelf.dataStore deleteFile];
+        if (duration > 0 && data.errorContextModel && strongSelf.dependencies.onLongTaskInterval) {
+            strongSelf.dependencies.onLongTaskInterval(data.errorContextModel, data.startTimeNs, duration);
+        }
         [strongSelf.dependencies.writer lastFatalErrorIfFound:errorDate];
     });
 }
 
-- (long long)reportANRData:(FTLongTaskANRData *)anrData {
-    if (self.dataStore.isClosed) return 0;
-    long long startTime = anrData.startTimeNs;
-    long long duration = anrData.usesEffectiveDuration ? anrData.durationNs :
-        (anrData.lastUpdateTimeNs > startTime ? anrData.lastUpdateTimeNs - startTime : anrData.durationNs);
-    if (duration <= 0) {
-        return 0;
+- (long long)eligibleDurationForData:(FTLongTaskANRData *)data {
+    if (!data || self.dataStore.isClosed) return 0;
+    NSString *situation = data.errorContextModel.appState;
+    if (_ignoreBackgroundLongTaskAndANR && [situation isKindOfClass:NSString.class] &&
+        [situation isEqualToString:@"background"]) return 0;
+    if (!data.usesEffectiveDuration && data.lastUpdateTimeNs > data.startTimeNs) {
+        return data.lastUpdateTimeNs - data.startTimeNs;
     }
+    return data.durationNs;
+}
+
+- (long long)reportANRData:(FTLongTaskANRData *)anrData {
+    long long duration = [self eligibleDurationForData:anrData];
+    return duration > 0 ? [self reportANRData:anrData duration:duration] : 0;
+}
+
+- (long long)reportANRData:(FTLongTaskANRData *)anrData duration:(long long)duration {
+    long long startTime = anrData.startTimeNs;
     long long longTaskEndTime = anrData.usesEffectiveDuration ? MAX(startTime, anrData.endTimeNs) : startTime + duration;
     BOOL isAnr = duration > FT_ANR_THRESHOLD_NS;
     FTFatalErrorContextModel *contextModel = anrData.errorContextModel;
@@ -166,7 +183,6 @@
         [@[@"startup", @"run", @"background", @"unknown"] containsObject:savedSituation];
     // V2 saved a sampling-time point, so it cannot establish the producer start.
     NSString *errorSituation = anrData.usesEffectiveDuration && validSituation ? savedSituation : @"unknown";
-    if (_ignoreBackgroundLongTaskAndANR && validSituation && [savedSituation isEqualToString:@"background"]) return 0;
     NSDictionary *tags = [contextModel.lastSessionState sessionTags];
     NSString *backtrace = anrData.mainThreadBacktrace.length > 0 ? anrData.mainThreadBacktrace : nil;
 
@@ -180,7 +196,7 @@
     if (sessionOnError && isAnr) {
         [fields setValue:@(startTime) forKey:FT_SESSION_ERROR_TIMESTAMP];
     }
-    if (lastViews) {
+    if (contextModel.lastSessionState && lastViews) {
         NSMutableDictionary *lastViewsFields = [NSMutableDictionary dictionaryWithDictionary:lastViews[@"fields"]];
         NSSet *viewCustomKeys = FTRUMDecodeCustomKeys(lastViews[@"customFieldKeys"] ?: lastViews[@"tags"][FT_RUM_CUSTOM_KEYS]);
         long long viewStartTime = [lastViews[@"time"] longLongValue];
@@ -221,10 +237,12 @@
         [self.dependencies.writer writeRUMData:viewData];
     }
     if (self.dataStore.isClosed) return 0;
-    FTRUMWriteData *longTaskData = [[FTRUMWriteData alloc] initWithSource:FT_RUM_SOURCE_LONG_TASK tags:tags fields:fields
-        context:contextModel.globalPropertySnapshot customTagKeys:[NSSet set] customFieldKeys:[NSSet set] time:startTime];
-    longTaskData.cache = @(sessionOnError);
-    [self.dependencies.writer writeRUMData:longTaskData];
+    if (contextModel.lastSessionState) {
+        FTRUMWriteData *longTaskData = [[FTRUMWriteData alloc] initWithSource:FT_RUM_SOURCE_LONG_TASK tags:tags fields:fields
+            context:contextModel.globalPropertySnapshot customTagKeys:[NSSet set] customFieldKeys:[NSSet set] time:startTime];
+        longTaskData.cache = @(sessionOnError);
+        [self.dependencies.writer writeRUMData:longTaskData];
+    }
 
     if (isAnr && !self.dataStore.isClosed) {
         NSString *allBacktrace = anrData.allThreadsBacktrace.length > 0 ? anrData.allThreadsBacktrace : nil;
@@ -245,7 +263,7 @@
         [anrFields addEntriesFromDictionary:[contextModel.lastSessionState sessionFields]];
         [anrFields setValue:@"ios_anr" forKey:FT_KEY_ERROR_MESSAGE];
         [anrFields setValue:allBacktrace ?: backtrace forKey:FT_KEY_ERROR_STACK];
-        if (self.dependencies.issueFieldEnricher) {
+        if (self.dependencies.issueFieldEnricher && self.dependencies.collectANRIssues) {
             FTIssueInfo *issue = [[FTIssueInfo alloc]
                 initWithCategory:FTIssueCategoryANR
                 errorType:@"anr_error"
@@ -262,7 +280,7 @@
                                                          reservedKeys:reservedKeys];
             FTRUMMergeProperties(anrFields, anrFieldKeys, customFields, FTRUMDecodeCustomKeys(customFields.allKeys));
         }
-        if (self.dataStore.isClosed) return 0;
+        if (self.dataStore.isClosed || !contextModel.lastSessionState) return 0;
         FTRUMWriteData *errorData = [[FTRUMWriteData alloc] initWithSource:FT_RUM_SOURCE_ERROR tags:anrTags fields:anrFields
             context:nil customTagKeys:anrTagKeys customFieldKeys:anrFieldKeys time:startTime];
         errorData.cache = @NO;

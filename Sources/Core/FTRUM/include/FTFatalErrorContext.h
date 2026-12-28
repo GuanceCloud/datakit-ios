@@ -28,6 +28,9 @@ typedef void (^FTCrashContextChange)(NSDictionary *context);
 
 
 @interface FTFatalErrorContextModel : NSObject<FTDictionaryConvertible>
+@property (nonatomic, copy, nullable) NSDictionary *metricTags;
+/// Zero disables long task counting for this incident.
+@property (nonatomic, assign) int64_t metricFreezeThresholdNs;
 @property (nonatomic, strong) FTRUMPropertySnapshot *globalPropertySnapshot;
 @property (nonatomic, strong) FTRUMPropertySnapshot *dynamicPropertySnapshot;
 
@@ -60,7 +63,11 @@ typedef void (^FTCrashContextChange)(NSDictionary *context);
 @interface FTFatalErrorContext : NSObject
 
 
-@property (nonatomic, copy) FTCrashContextChange onChange;
+@property (atomic, copy, nullable) FTCrashContextChange onChange;
+@property (nonatomic, copy, nullable) NSDictionary *metricTags;
+@property (nonatomic, assign) int64_t metricFreezeThresholdNs;
+/// Publish the initial snapshot even if the current session was dropped.
+- (void)publishCurrentContext;
 
 - (instancetype)initWithErrorInfoProvider:(nullable id<FTErrorMonitorInfoProvider>)provider;
 - (instancetype)init NS_UNAVAILABLE;

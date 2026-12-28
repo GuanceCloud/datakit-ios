@@ -33,11 +33,16 @@ typedef void (^LogDataWriteDBCallback)(void);
 - (void)setLogCacheLimitCount:(int)count discardNew:(BOOL)discardNew;
 - (void)setRumCacheLimitCount:(int)count discardNew:(BOOL)discardNew;
 - (void)addLogData:(id)data;
+- (BOOL)addMetricData:(id)data;
 - (BOOL)addRumData:(id)data;
 /// Determine whether log storage has reached half capacity
 - (BOOL)reachHalfLimit;
 - (void)insertCacheToDB;
 - (void)insertCacheToDBWithoutCallback;
+/// Called within an ordered storage operation.
+@property (nonatomic, readonly) BOOL closed;
+- (void)resetPersistedCounts;
+- (void)close;
 @end
 
 NS_ASSUME_NONNULL_END

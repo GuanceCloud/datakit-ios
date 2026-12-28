@@ -116,6 +116,7 @@
 - (instancetype)copyWithZone:(NSZone *)zone {
     FTRumConfig *options = [[[self class] allocWithZone:zone] init];
     options.launchPrewarmInterval = self.launchPrewarmInterval;
+    options.rumMetrics = self.rumMetrics;
     options.enableTrackAppCrash = self.enableTrackAppCrash;
     options->_sessionSamplingRate = _sessionSamplingRate;
     options.enableTrackAppFreeze = self.enableTrackAppFreeze;

@@ -515,6 +515,7 @@ static Class FTPresetExpectedValueClass(id value) {
 @property (nonatomic, strong) FTUserInfo *userInfo;
 @property (nonatomic, strong) FTRUMPropertySnapshot *cachedRUMPropertySnapshot;
 @property (nonatomic, assign) NSUInteger userRevision;
+@property (nonatomic, assign) NSUInteger publishedUserRevision;
 @end
 @implementation FTPresetProperty{
     pthread_rwlock_t _rwLock;
@@ -585,6 +586,10 @@ static Class FTPresetExpectedValueClass(id value) {
          sampleRate:(float)sampleRate
  sessionOnErrorSampleRate:(float)sessionOnErrorSampleRate
    rumGlobalContext:(NSDictionary *)rumGlobalContext {
+    pthread_rwlock_rdlock(&_rwLock);
+    FTBasePropertyModel *installation = _basePropertyModel;
+    FTDataModifier modifier = _dataModifier;
+    pthread_rwlock_unlock(&_rwLock);
     [self removeRUMScreenSizeActiveRetryIfNeeded];
     BOOL isAppExtension = FTPresetIsAppExtension();
     FTRUMPropertyModel *rumModel = [FTRUMPropertyModel new];
@@ -602,20 +607,26 @@ static Class FTPresetExpectedValueClass(id value) {
     rumModel.rumGlobalContext = FTPresetOptionalDictionary(rumGlobalContext);
 
     BOOL needsScreenSizeRetry = !isAppExtension && rumModel.screenSize.length == 0;
-    [rumModel ft_applyModifier:self.dataModifier];
+    [rumModel ft_applyModifier:modifier];
     // A user callback may bind/unbind while the new RUM model is being prepared.
     // Retry outside the lock, then publish only the matching user revision.
     __block BOOL installed = NO;
     while (!installed) {
         pthread_rwlock_rdlock(&_rwLock);
+        // Retry user changes only within the base installation that started RUM.
+        if (installation != _basePropertyModel) {
+            pthread_rwlock_unlock(&_rwLock);
+            return;
+        }
         NSDictionary *userInfo = [self->_userInfo userInfoDict];
         NSSet *extraKeys = [NSSet setWithArray:self->_userInfo.extra.allKeys ?: @[]];
         NSUInteger revision = self->_userRevision;
         pthread_rwlock_unlock(&_rwLock);
-        NSDictionary *effectiveUser = FTPresetApplyModifierToDictionary(userInfo, self.dataModifier);
+        NSDictionary *effectiveUser = FTPresetApplyModifierToDictionary(userInfo, modifier);
         [rumModel updateUserInfo:effectiveUser customKeys:extraKeys];
         [self safeWrite:^{
-            if (revision == self->_userRevision) {
+            if (installation == self->_basePropertyModel && revision == self->_userRevision) {
+                self->_publishedUserRevision = revision;
                 self->_rumPropertyModel = rumModel;
                 self->_cachedRUMPropertySnapshot = nil;
                 installed = YES;
@@ -635,12 +646,28 @@ static Class FTPresetExpectedValueClass(id value) {
     }];
 }
 - (void)setLogGlobalContext:(NSDictionary *)logGlobalContext {
-    FTLogPropertyModel *logModel = [FTLogPropertyModel new];
-    logModel.logGlobalContext = FTPresetOptionalDictionary(logGlobalContext);
-    [logModel ft_applyModifier:self.dataModifier];
-    [self safeWrite:^{
-        self->_logPropertyModel = logModel;
-    }];
+    [self logGlobalContextUpdate:logGlobalContext]();
+}
+- (dispatch_block_t)logGlobalContextUpdate:(NSDictionary *)logGlobalContext {
+    pthread_rwlock_rdlock(&_rwLock);
+    FTBasePropertyModel *installation = _basePropertyModel;
+    FTDataModifier modifier = _dataModifier;
+    pthread_rwlock_unlock(&_rwLock);
+    return ^{
+        FTLogPropertyModel *logModel = [FTLogPropertyModel new];
+        logModel.logGlobalContext = FTPresetOptionalDictionary(logGlobalContext);
+        if (modifier) {
+            [logModel ft_applyModifier:^id(NSString *key, id value) {
+                pthread_rwlock_rdlock(&self->_rwLock);
+                BOOL current = installation == self->_basePropertyModel;
+                pthread_rwlock_unlock(&self->_rwLock);
+                return current ? modifier(key, value) : nil;
+            }];
+        }
+        [self safeWrite:^{
+            if (installation == self->_basePropertyModel) self->_logPropertyModel = logModel;
+        }];
+    };
 }
 #pragma mark ----property setter/getter thread safe ----
 -(NSDictionary *)loggerTags{
@@ -736,6 +763,28 @@ static Class FTPresetExpectedValueClass(id value) {
     }
     return snapshot;
 }
+- (NSDictionary *)metricTagsIncludingDevice:(BOOL)device user:(BOOL)includeUser {
+    NSMutableDictionary *tags = [NSMutableDictionary dictionary];
+    pthread_rwlock_rdlock(&_rwLock);
+    @try {
+        FTBasePropertyModel *base = _basePropertyModel;
+        FTRUMPropertyModel *rum = _rumPropertyModel;
+        if (rum.appId.length) {
+            tags[FT_APP_ID] = rum.appId;
+            if (base.version.length) tags[FT_VERSION] = base.version;
+            if (base.env.length) tags[FT_ENV] = base.env;
+            if (base.service.length) tags[FT_KEY_SERVICE] = base.service;
+            if (device && base.deviceUUID.length) tags[FT_COMMON_PROPERTY_DEVICE_UUID] = base.deviceUUID;
+            NSString *user = includeUser ? rum.userInfo[FT_USER_ID] : nil;
+            if (includeUser && _publishedUserRevision == _userRevision && _userInfo.isSignIn && ![rum.userExtraKeys containsObject:FT_USER_ID] &&
+                [user isKindOfClass:NSString.class] && user.length) tags[FT_USER_ID] = [user copy];
+        }
+    } @finally {
+        pthread_rwlock_unlock(&_rwLock);
+    }
+    return [tags copy];
+}
+
 -(NSDictionary *)rumTags{
     return [[self rumPropertySnapshot] legacyTags];
 }
@@ -764,11 +813,12 @@ static Class FTPresetExpectedValueClass(id value) {
     [self updateUserState:^{ return [self->_userInfo clearUser]; }];
 }
 - (void)updateUserState:(NSDictionary *(^)(void))update {
-    FTDataModifier modifier = self.dataModifier;
+    __block FTDataModifier modifier;
     __block NSDictionary *userInfo;
     __block NSSet *extraKeys;
     __block NSUInteger revision;
     [self safeWrite:^{
+        modifier = self->_dataModifier;
         userInfo = update();
         extraKeys = [NSSet setWithArray:self->_userInfo.extra.allKeys ?: @[]];
         revision = ++self->_userRevision;
@@ -776,6 +826,7 @@ static Class FTPresetExpectedValueClass(id value) {
     NSDictionary *effectiveUser = FTPresetApplyModifierToDictionary(userInfo, modifier);
     [self safeWrite:^{
         if (revision != self->_userRevision) return;
+        self->_publishedUserRevision = revision;
         [self->_rumPropertyModel updateUserInfo:effectiveUser customKeys:extraKeys];
         self->_cachedRUMPropertySnapshot = nil;
     }];
@@ -816,17 +867,27 @@ static Class FTPresetExpectedValueClass(id value) {
         [self->_logPropertyModel appendLogGlobalContext:modifiedContext];
     }];
 }
-- (NSDictionary *)applyModifier:(NSDictionary *)dict{
-    NSDictionary *normalizedDict = [NSObject ft_normalizedDictionaryWithObject:dict];
-    FTDataModifier tempModifier = self.dataModifier;
-    if (tempModifier == nil || normalizedDict.count == 0) return normalizedDict;
-    return FTPresetApplyModifierToDictionary(normalizedDict, tempModifier);
+- (void)getDataModifier:(FTDataModifier *)data lineDataModifier:(FTLineDataModifier *)line {
+    pthread_rwlock_rdlock(&_rwLock);
+    *data = _dataModifier;
+    *line = _lineDataModifier;
+    pthread_rwlock_unlock(&_rwLock);
+}
++ (NSDictionary *)applyModifier:(FTDataModifier)modifier toDictionary:(NSDictionary *)dict {
+    return FTPresetApplyModifierToDictionary(dict, modifier);
+}
+- (NSDictionary *)applyModifier:(NSDictionary *)dict {
+    return FTPresetApplyModifierToDictionary(dict, self.dataModifier);
 }
 - (NSArray<NSDictionary *> *)applyLineModifier:(NSString *)measurement
                                          tags:(NSDictionary *)tags
                                        fields:(NSDictionary *)fields {
-    // Quick termination condition: when lineDataModifier is nil, return original data directly (defensive handling)
-    FTLineDataModifier tempLineModifier = self.lineDataModifier;
+    return [FTPresetProperty applyLineModifier:self.lineDataModifier measurement:measurement tags:tags fields:fields];
+}
++ (NSArray<NSDictionary *> *)applyLineModifier:(FTLineDataModifier)tempLineModifier
+                                   measurement:(NSString *)measurement
+                                          tags:(NSDictionary *)tags
+                                        fields:(NSDictionary *)fields {
     if (!tempLineModifier) {
         return nil;
     }
@@ -1341,6 +1402,8 @@ static uintptr_t firstCmdAfterHeader(const struct mach_header* const header) {
     [[FTNetworkConnectivity sharedInstance] removeNetworkObserver:self];
     [self removeRUMScreenSizeActiveRetryIfNeeded];
     [self safeWrite:^{
+        // A pending user modifier belongs to the installation that captured it.
+        self->_userRevision++;
         self->_basePropertyModel = nil;
         self->_rumPropertyModel = nil;
         self->_cachedRUMPropertySnapshot = nil;

@@ -89,7 +89,7 @@ NSTimeInterval FTIntervalFromMonitorFrequency(MonitorFrequency frequency) {
 }
 
 NSString * const FT_BLACK_LIST_VIEW = @"FT_BLACK_LIST_VIEW";
-
+NSString * const FT_DATA_TYPE_METRIC = @"metric";
 
 NSUInteger const FT_LOGGING_CONTENT_SIZE = 30720;
 NSUInteger const FT_TIME_INTERVAL = 100;

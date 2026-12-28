@@ -57,8 +57,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setRUMAppID:(NSString *)appID sampleRate:(float)sampleRate sessionOnErrorSampleRate:(float)sessionOnErrorSampleRate rumGlobalContext:(nullable NSDictionary *)rumGlobalContext;
 
 -(void)setLogGlobalContext:(nullable NSDictionary *)logGlobalContext;
+/// Capture the current installation and modifier. Invoke once outside lifecycle locks.
+- (dispatch_block_t)logGlobalContextUpdate:(nullable NSDictionary *)logGlobalContext;
 
 - (FTRUMPropertySnapshot *)rumPropertySnapshot;
+/// Selected SDK-owned values only, with the existing data modifier already applied.
+- (NSDictionary<NSString *, NSString *> *)metricTagsIncludingDevice:(BOOL)device user:(BOOL)includeUser;
 - (NSDictionary *)rumTags;
 - (NSDictionary *)rumDynamicTags;
 
@@ -73,6 +77,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)appendLogGlobalContext:(NSDictionary *)context;
 
+/// Capture both callbacks under the same lock. Invoke them only after unlocking.
+- (void)getDataModifier:(FTDataModifier _Nullable * _Nonnull)data
+       lineDataModifier:(FTLineDataModifier _Nullable * _Nonnull)line;
++ (NSDictionary *)applyModifier:(nullable FTDataModifier)modifier toDictionary:(NSDictionary *)dict;
++ (nullable NSArray<NSDictionary *> *)applyLineModifier:(nullable FTLineDataModifier)modifier
+                                            measurement:(NSString *)measurement
+                                                   tags:(nullable NSDictionary *)tags
+                                                 fields:(nullable NSDictionary *)fields;
 - (NSDictionary *)applyModifier:(nullable NSDictionary *)dict;
 
 - (nullable NSArray<NSDictionary *> *)applyLineModifier:(NSString *)measurement

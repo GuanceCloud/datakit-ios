@@ -1,0 +1,49 @@
+//  Copyright 2026 Shanghai Guance Information Technology Co., Ltd.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
+#import <Foundation/Foundation.h>
+#import "FTMetricsConfig.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Custom metric points. The measurement rum_metrics is reserved for the SDK.
+/// Names must be nonempty. Tags are strings and fields are integers or finite floats.
+/// nil link keys inherit the configured defaults. An empty array disables linking.
+@interface FTMetrics : NSObject
++ (instancetype)sharedInstance;
+- (instancetype)init NS_UNAVAILABLE;
+
+- (void)addMetricCount:(NSString *)measurement fieldName:(NSString *)fieldName;
+- (void)addMetricCount:(NSString *)measurement fieldName:(NSString *)fieldName
+                  tags:(nullable NSDictionary<NSString *, NSString *> *)tags;
+- (void)addMetricCount:(NSString *)measurement fieldName:(NSString *)fieldName
+                  tags:(nullable NSDictionary<NSString *, NSString *> *)tags
+           rumLinkKeys:(nullable NSArray<NSString *> *)rumLinkKeys;
+
+- (void)addMetric:(NSString *)measurement tags:(nullable NSDictionary<NSString *, NSString *> *)tags
+           fields:(NSDictionary<NSString *, NSNumber *> *)fields;
+- (void)addMetric:(NSString *)measurement tags:(nullable NSDictionary<NSString *, NSString *> *)tags
+           fields:(NSDictionary<NSString *, NSNumber *> *)fields
+      rumLinkKeys:(nullable NSArray<NSString *> *)rumLinkKeys;
+
+/// Positive Unix nanoseconds. Historical writes never inherit a live device identity.
+- (void)addMetric:(NSString *)measurement tags:(nullable NSDictionary<NSString *, NSString *> *)tags
+           fields:(NSDictionary<NSString *, NSNumber *> *)fields timestamp:(int64_t)timestamp;
+- (void)addMetric:(NSString *)measurement tags:(nullable NSDictionary<NSString *, NSString *> *)tags
+           fields:(NSDictionary<NSString *, NSNumber *> *)fields timestamp:(int64_t)timestamp
+      rumLinkKeys:(nullable NSArray<NSString *> *)rumLinkKeys;
+@end
+
+NS_ASSUME_NONNULL_END

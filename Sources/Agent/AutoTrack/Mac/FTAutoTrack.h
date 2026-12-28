@@ -26,6 +26,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface FTAutoTrack : NSObject
 @property (nonatomic,weak) id<FTRumDatasProtocol> addRumDatasDelegate;
+@property (nonatomic, weak, nullable) id<FTRumDatasProtocol> viewDelegate;
 /// Singleton
 + (instancetype)sharedInstance;
 - (void)startHookView:(BOOL)enableView action:(BOOL)enableAction;

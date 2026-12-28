@@ -202,7 +202,7 @@ static NSDictionary *g_registerOrders;
 
     g_rfc3339DateFormatter = [[NSDateFormatter alloc] init];
     [g_rfc3339DateFormatter setLocale:[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"]];
-    [g_rfc3339DateFormatter setDateFormat:@"yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'SSSSSS'Z'"];
+    [g_rfc3339DateFormatter setDateFormat:@"yyyy'-'MM'-'dd'T'HH':'mm':'ss'Z'"];
     [g_rfc3339DateFormatter setTimeZone:[NSTimeZone timeZoneForSecondsFromGMT:0]];
 
     NSArray *armOrder = [NSArray arrayWithObjects:@"r0", @"r1", @"r2", @"r3", @"r4", @"r5", @"r6", @"r7", @"r8", @"r9",
@@ -248,7 +248,16 @@ static NSDictionary *g_registerOrders;
 }
 - (void)filterReports:(NSArray<id<FTCrashReport>> *)reports
          onCompletion:(nullable FTCrashReportFilterCompletion)onCompletion{
+    [self filterReports:reports admitDetails:nil onCompletion:onCompletion];
+}
+- (void)filterReports:(NSArray<id<FTCrashReport>> *)reports
+         admitDetails:(BOOL (^)(NSArray<id<FTCrashReport>> *))admitDetails
+         onCompletion:(FTCrashReportFilterCompletion)onCompletion {
     NSMutableArray<id<FTCrashReport>> *filteredReports = [NSMutableArray arrayWithCapacity:[reports count]];
+    FTCrashRecoveryHandler onCrashRecovered = self.onCrashRecovered;
+    NSMutableArray<dispatch_block_t> *recoveries = onCrashRecovered ? [NSMutableArray array] : nil;
+    FTIssueFieldEnricher *issueFieldEnricher = self.issueFieldEnricher;
+    NSMutableSet *seen = [NSMutableSet set];
     for (FTCrashReportDictionary *report in reports) {
         if ([report isKindOfClass:[FTCrashReportDictionary class]] == NO) {
             FTInnerLogError(@"Unexpected non-dictionary report: %@", report);
@@ -261,11 +270,19 @@ static NSDictionary *g_registerOrders;
             }
             
             NSDictionary *userInfo = report.value[FTCrashField_User];
+            if ([userInfo[@"collectionDisabled"] isEqual:@YES]) continue;
             if (userInfo != nil) {
+                // All consumers share the same incident identity within this recovery batch.
+                NSString *identifier = [self infoReport:report.value][FTCrashField_ID];
+                id key = [identifier isKindOfClass:NSString.class] && identifier.length ? (id)identifier : report.value;
+                if ([seen containsObject:key]) continue;
+                [seen addObject:key];
                 FTFatalErrorContextModel *errorContext = [[FTFatalErrorContextModel alloc] initWithDict:userInfo];
-                if(!errorContext.lastSessionState){
-                    continue;
+                if (onCrashRecovered) {
+                    int64_t time = self.crashDate;
+                    [recoveries addObject:^{ onCrashRecovered(errorContext, time); }];
                 }
+                if (!errorContext.lastSessionState && !issueFieldEnricher) continue;
                 NSMutableDictionary *extra = [NSMutableDictionary new];
                 NSString *registers = [self crashedThreadCPUStateStringForReport:report.value cpuArch:[self cpuArchForReport:report.value]];
                 [extra setValue:registers forKey:@"registers"];
@@ -307,8 +324,7 @@ static NSDictionary *g_registerOrders;
                 [errorFields setValue:FTCrashFreeDurationNanoseconds(appStats[FTCrashField_BGTimeSinceCrash])
                                forKey:FT_KEY_BACKGROUND_CRASH_FREE_DURATION];
                 [errorFields setValue:extra forKey:@"crash_extra"];
-                FTIssueFieldEnricher *issueFieldEnricher = self.issueFieldEnricher;
-                if (issueFieldEnricher) {
+                if (issueFieldEnricher && issueFieldEnricher == self.issueFieldEnricher) {
                     NSDictionary *crashedThread = [self crashedThread:report.value];
                     NSString *threadName = crashedThread[FTCrashField_Name];
                     if (threadName.length == 0) {
@@ -329,6 +345,7 @@ static NSDictionary *g_registerOrders;
                                                                        reservedKeys:reservedKeys];
                     FTRUMMergeProperties(errorFields, errorFieldKeys, customFields, [NSSet setWithArray:customFields.allKeys]);
                 }
+                if (!errorContext.lastSessionState) continue;
                 errorModel.source = FT_RUM_SOURCE_ERROR;
                 
                 if(errorContext.lastViewContext){
@@ -383,6 +400,9 @@ static NSDictionary *g_registerOrders;
         }
         
     }
+    // The store removes a whole batch. Admit its metrics and details together.
+    if (admitDetails && !admitDetails(filteredReports)) return;
+    for (dispatch_block_t recover in recoveries) recover();
     ftcrash_callCompletion(onCompletion, filteredReports, nil);
 }
 #pragma mark ----- FTBacktraceReporting -----
@@ -721,13 +741,35 @@ static NSDictionary *g_registerOrders;
     cpu_subtype_t cpuSubType = [[system objectForKey:FTCrashField_BinaryCPUSubType] intValue];
     return [self CPUArchForMajor:cpuType minor:cpuSubType];
 }
+// The report fixer writes UTC seconds (legacy) or six fractional digits.
+// NSDateFormatter loses sub-millisecond precision. Parse only whole seconds with it.
+static int64_t FTCrashTimestampNanoseconds(NSString *timestamp) {
+    if (![timestamp isKindOfClass:NSString.class] || ![timestamp hasSuffix:@"Z"]) return 0;
+    int64_t fraction = 0;
+    if (timestamp.length == 27 && [timestamp characterAtIndex:19] == '.') {
+        for (NSUInteger i = 20; i < 26; i++) {
+            unichar digit = [timestamp characterAtIndex:i];
+            if (digit < '0' || digit > '9') return 0;
+            fraction = fraction * 10 + (digit - '0');
+        }
+        fraction *= NSEC_PER_USEC;
+        timestamp = [[timestamp substringToIndex:19] stringByAppendingString:@"Z"];
+    } else if (timestamp.length != 20) {
+        return 0;
+    }
+    NSDate *date = [g_rfc3339DateFormatter dateFromString:timestamp];
+    int64_t seconds = (int64_t)date.timeIntervalSince1970;
+    if (!date || seconds < 0 || seconds > (INT64_MAX - fraction) / NSEC_PER_SEC) return 0;
+    return seconds * NSEC_PER_SEC + fraction;
+}
+
 - (NSString *)headerStringForReport:(NSDictionary *)report
 {
     NSDictionary *system = [self systemReport:report];
     NSDictionary *reportInfo = [self infoReport:report];
     NSString *reportID = [reportInfo objectForKey:FTCrashField_ID];
-    NSDate *crashTime = [g_rfc3339DateFormatter dateFromString:[reportInfo objectForKey:FTCrashField_Timestamp]];
-    self.crashDate = [crashTime ft_nanosecondTimeStamp];
+    self.crashDate = FTCrashTimestampNanoseconds(reportInfo[FTCrashField_Timestamp]);
+    NSDate *crashTime = self.crashDate > 0 ? [NSDate dateWithTimeIntervalSince1970:self.crashDate / 1e9] : nil;
     return [self headerStringForSystemInfo:system reportID:reportID crashTime:crashTime];
 }
 - (NSString *)headerStringForSystemInfo:(NSDictionary<NSString *, id> *)system

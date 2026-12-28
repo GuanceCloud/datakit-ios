@@ -33,6 +33,8 @@
 #import "FTLogger.h"
 #import "FTTrackDataManager+Test.h"
 #import "FTDataUploadWorker.h"
+#import "FTHTTPClient.h"
+#import "FTInternalConstants.h"
 #import "XCTestCase+Utils.h"
 #import "FTRemoteConfigModel+Test.h"
 #import "FTRemoteConfigError.h"
@@ -61,16 +63,49 @@
 @interface FTRemoteConfigManager (Testing)
 @property (atomic, assign, readonly) BOOL isFetching;
 @property (nonatomic, strong) FTRemoteConfigModel *lastRemoteModel;
-- (void)saveRemoteConfig:(NSDictionary<NSString *, id> *)remoteConfig;
-- (void)saveLastFetchedTime:(NSTimeInterval)lastFetchedTime;
+@property (nonatomic, strong, readonly) dispatch_queue_t cacheQueue;
 - (NSDictionary *)getLastFetchedRemoteConfig;
-- (void)handleRemoteConfigResponse:(NSHTTPURLResponse *)httpResponse
-                              data:(NSData *)data
-                             error:(NSError *)error
-                        completion:(FTRemoteConfigFetchCompletionBlock)completion;
 @end
 
 @interface FTSDKAgent (Testing) <FTRemoteConfigurationProtocol>
+@end
+
+// Keep the real shared HTTP client and deliver transport callbacks in a controlled order.
+@interface FTRemoteTestTask : NSObject
+@property (nonatomic, copy) void (^reply)(NSData *, NSURLResponse *, NSError *);
+@property (nonatomic) BOOL resumed;
+@property (nonatomic) BOOL cancelled;
+@end
+@implementation FTRemoteTestTask
+- (void)resume { self.resumed = YES; }
+- (void)cancel { self.cancelled = YES; }
+- (void)deliverPageSize:(NSInteger)size {
+    [self deliverContent:@{FT_R_SYNC_PAGE_SIZE:@(size)}];
+}
+- (void)deliverContent:(NSDictionary *)content {
+    NSURL *url = [NSURL URLWithString:@"https://example.invalid/v1/env_variable"];
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:nil headerFields:nil];
+    self.reply([NSJSONSerialization dataWithJSONObject:@{@"content":content} options:0 error:nil], response, nil);
+}
+@end
+
+@interface FTRemoteTestSession : NSObject
+@property (nonatomic, strong) FTRemoteTestTask *lastTask;
+@property (nonatomic, copy) dispatch_block_t onCreate;
+@property (nonatomic) BOOL failCreation;
+@property (nonatomic) BOOL cancelled;
+@end
+@implementation FTRemoteTestSession
+- (id)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))reply {
+    if (self.failCreation) return nil;
+    FTRemoteTestTask *task = [FTRemoteTestTask new];
+    task.reply = reply;
+    self.lastTask = task;
+    if (self.onCreate) self.onCreate();
+    return task;
+}
+- (void)invalidateAndCancel { self.cancelled = YES; }
+- (void)finishTasksAndInvalidate {}
 @end
 
 @interface FTRemoteConfigTest : XCTestCase<FTRemoteConfigurationProtocol>
@@ -93,9 +128,15 @@
     self.expectation = nil;
     [FTMobileAgent shutDown];
     [[FTRemoteConfigManager sharedInstance] shutDown];
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
-    [[FTRemoteConfigManager sharedInstance] saveLastFetchedTime:0];
+    [self clearRemoteConfigCache];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"FT_REMOTE_CONFIG_LAST_FETCHED_TIME"];
     [[FTNetworkInfoManager sharedInstance] clearUploadInfo];
+}
+- (void)clearRemoteConfigCache {
+    dispatch_sync(FTRemoteConfigManager.sharedInstance.cacheQueue, ^{});
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults removeObjectForKey:@"FT_REMOTE_CONFIG_CACHE"];
+    [defaults removeObjectForKey:@"FT_REMOTE_CONFIG"];
 }
 - (NSDictionary *)waitForLastFetchedRemoteConfigMatching:(BOOL (^)(NSDictionary *dict))predicate timeout:(NSTimeInterval)timeout {
     NSTimeInterval deadline = [NSDate timeIntervalSinceReferenceDate] + timeout;
@@ -109,6 +150,182 @@
     } while ([NSDate timeIntervalSinceReferenceDate] < deadline);
     return dict;
 }
+- (FTRemoteTestSession *)startWithControlledTransport {
+    FTSDKConfig *config = [[FTSDKConfig alloc] initWithDatakitUrl:@"https://example.invalid"];
+    config.remoteConfiguration = YES;
+    config.autoSync = NO;
+    [FTMobileAgent startWithConfigOptions:config];
+    FTNetworkInfoManager.sharedInstance.setAppId(@"test-app");
+    FTHTTPClient *client = FTTrackDataManager.sharedInstance.httpClient;
+    [[client valueForKey:@"session"] finishTasksAndInvalidate];
+    FTRemoteTestSession *session = [FTRemoteTestSession new];
+    [client setValue:session forKey:@"session"];
+    return session;
+}
+
+- (void)testShutdownCancelsOnlyRemoteTaskAndIgnoresLateReplies {
+    FTRemoteConfigManager *manager = FTRemoteConfigManager.sharedInstance;
+    [NSUserDefaults.standardUserDefaults setObject:@{FT_R_SYNC_PAGE_SIZE:@12} forKey:@"FT_REMOTE_CONFIG"];
+    [NSUserDefaults.standardUserDefaults setDouble:42 forKey:@"FT_REMOTE_CONFIG_LAST_FETCHED_TIME"];
+    FTRemoteTestSession *old = [self startWithControlledTransport];
+    FTRequest *upload = [FTRequest createRequestWithEvents:@[@{@"data":@"metric n=1i 42"}] type:FT_DATA_TYPE_METRIC];
+    __block NSUInteger uploads = 0;
+    [FTTrackDataManager.sharedInstance.httpClient sendRequest:upload completion:^(NSHTTPURLResponse *response, NSData *data, NSError *error) {
+        XCTAssertNil(error);
+        uploads++;
+    }];
+    FTRemoteTestTask *other = old.lastTask;
+    __block NSUInteger calls = 0;
+    [FTMobileAgent updateRemoteConfigWithMiniUpdateInterval:0 completion:^FTRemoteConfigModel *(BOOL ok, NSError *error, FTRemoteConfigModel *model, NSDictionary *raw) {
+        calls++;
+        return nil;
+    }];
+    FTRemoteTestTask *fetch = old.lastTask;
+    XCTAssertTrue(other.resumed);
+    XCTAssertTrue(fetch.resumed);
+    XCTAssertNotEqual(other, fetch);
+    [FTMobileAgent shutDown];
+    XCTAssertTrue(fetch.cancelled);
+    XCTAssertFalse(other.cancelled);
+    XCTAssertFalse(old.cancelled);
+    other.reply(nil, nil, nil);
+    XCTAssertEqual(uploads, 1u);
+
+    FTRemoteTestSession *next = [self startWithControlledTransport];
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [fetch deliverPageSize:91];
+    fetch.reply(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]);
+    XCTAssertEqual(calls, 0u);
+    XCTAssertTrue(manager.isFetching);
+    XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @12);
+    XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][FT_R_SYNC_PAGE_SIZE], @12);
+    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"FT_REMOTE_CONFIG_LAST_FETCHED_TIME"], @42);
+    [next.lastTask deliverPageSize:27];
+    XCTAssertFalse(manager.isFetching);
+    XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @27);
+    XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][FT_R_SYNC_PAGE_SIZE], @27);
+    [fetch deliverPageSize:90];
+    XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @27);
+}
+
+- (void)testRestartInsideRemoteCompletionDiscardsOldResult {
+    FTRemoteConfigManager *manager = FTRemoteConfigManager.sharedInstance;
+    [NSUserDefaults.standardUserDefaults setDouble:42 forKey:@"FT_REMOTE_CONFIG_LAST_FETCHED_TIME"];
+    FTRemoteTestSession *old = [self startWithControlledTransport];
+    __block FTRemoteTestSession *next;
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:^FTRemoteConfigModel *(BOOL ok, NSError *error, FTRemoteConfigModel *model, NSDictionary *raw) {
+        XCTAssertTrue(ok);
+        [FTMobileAgent shutDown];
+        next = [self startWithControlledTransport];
+        [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+        model.syncPageSize = @88;
+        return model;
+    }];
+    [old.lastTask deliverPageSize:17];
+    XCTAssertTrue(next.lastTask.resumed);
+    XCTAssertTrue(manager.isFetching);
+    XCTAssertNil(manager.lastRemoteModel.syncPageSize);
+    XCTAssertNil([manager getLastFetchedRemoteConfig]);
+    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"FT_REMOTE_CONFIG_LAST_FETCHED_TIME"], @42);
+    [next.lastTask deliverPageSize:32];
+    XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @32);
+}
+
+- (void)testShutdownDuringRemoteTaskCreation {
+    FTRemoteTestSession *session = [self startWithControlledTransport];
+    session.onCreate = ^{ [FTMobileAgent shutDown]; };
+    [FTRemoteConfigManager.sharedInstance updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    XCTAssertTrue(session.lastTask.cancelled);
+    XCTAssertFalse(session.lastTask.resumed);
+    XCTAssertFalse(FTRemoteConfigManager.sharedInstance.isFetching);
+}
+
+- (void)testShutdownAndRestartWhileCacheObserverIsRunning {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setDouble:42 forKey:@"FT_REMOTE_CONFIG_LAST_FETCHED_TIME"];
+    FTRemoteConfigManager *manager = FTRemoteConfigManager.sharedInstance;
+    FTRemoteTestSession *first = [self startWithControlledTransport];
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+
+    XCTestExpectation *entered = [self expectationWithDescription:@"Defaults observer entered"];
+    XCTestExpectation *stopped = [self expectationWithDescription:@"Shutdown completed while observer was running"];
+    dispatch_semaphore_t releaseObserver = dispatch_semaphore_create(0);
+    __block BOOL handled = NO;
+    id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
+                object:defaults queue:nil usingBlock:^(NSNotification *notification) {
+        NSDictionary *saved = [defaults dictionaryForKey:@"FT_REMOTE_CONFIG_CACHE"];
+        if (![saved[@"model"][FT_R_SYNC_PAGE_SIZE] isEqual:@61]) return;
+        @synchronized (entered) {
+            if (handled) return;
+            handled = YES;
+        }
+        [entered fulfill];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            [FTMobileAgent shutDown];
+            [stopped fulfill];
+        });
+        // A slow host observer must not hold up SDK shutdown or persist a stale model.
+        dispatch_semaphore_wait(releaseObserver, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    }];
+    @try {
+        [first.lastTask deliverPageSize:61];
+        XCTWaiterResult result = [XCTWaiter waitForExpectations:@[entered, stopped] timeout:4 enforceOrder:YES];
+        XCTAssertEqual(result, XCTWaiterResultCompleted);
+        if (result != XCTWaiterResultCompleted) return;
+        FTRemoteTestSession *second = [self startWithControlledTransport];
+        XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @61);
+        XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][FT_R_SYNC_PAGE_SIZE], @61);
+        __block NSError *rejection;
+        [manager updateRemoteConfigWithMinimumUpdateInterval:3600 completion:^FTRemoteConfigModel *(BOOL ok, NSError *error, FTRemoteConfigModel *model, NSDictionary *raw) {
+            rejection = error;
+            return nil;
+        }];
+        XCTAssertEqual(rejection.code, FTRemoteConfigErrorCodeIntervalNotMet);
+        XCTAssertNil(second.lastTask);
+        [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+        [second.lastTask deliverPageSize:72];
+        XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][FT_R_SYNC_PAGE_SIZE], @72);
+        XCTAssertEqualObjects([defaults dictionaryForKey:@"FT_REMOTE_CONFIG_CACHE"][@"model"][FT_R_SYNC_PAGE_SIZE], @61);
+        [FTMobileAgent shutDown];
+        [self startWithControlledTransport];
+        XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @72);
+    } @finally {
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        dispatch_semaphore_signal(releaseObserver);
+    }
+    dispatch_sync(manager.cacheQueue, ^{});
+    NSDictionary *saved = [defaults dictionaryForKey:@"FT_REMOTE_CONFIG_CACHE"];
+    XCTAssertEqualObjects(saved[@"model"][FT_R_SYNC_PAGE_SIZE], @72);
+    XCTAssertGreaterThan([saved[@"fetchedAt"] doubleValue], 42.0);
+}
+
+- (void)testInvalidCombinedCacheFallsBackToLegacyCache {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:@{@"model":@[], @"fetchedAt":@{}} forKey:@"FT_REMOTE_CONFIG_CACHE"];
+    [defaults setObject:@{FT_R_SYNC_PAGE_SIZE:@15} forKey:@"FT_REMOTE_CONFIG"];
+    [self startWithControlledTransport];
+    XCTAssertEqualObjects(FTRemoteConfigManager.sharedInstance.lastRemoteModel.syncPageSize, @15);
+}
+
+- (void)testRemoteTaskCreationFailureReleasesRequest {
+    FTRemoteTestSession *session = [self startWithControlledTransport];
+    FTRemoteConfigManager *manager = FTRemoteConfigManager.sharedInstance;
+    session.failCreation = YES;
+    __block NSUInteger failures = 0;
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:^FTRemoteConfigModel *(BOOL ok, NSError *error, FTRemoteConfigModel *model, NSDictionary *raw) {
+        XCTAssertFalse(ok);
+        XCTAssertEqual(error.code, FTRemoteConfigErrorCodeNetworkFailed);
+        failures++;
+        return nil;
+    }];
+    XCTAssertEqual(failures, 1u);
+    XCTAssertFalse(manager.isFetching);
+    session.failCreation = NO;
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [session.lastTask deliverPageSize:23];
+    XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @23);
+}
+
 - (void)testRequestFormat{
     NSString *datakit = @"http://datakit-test.com";
     NSString *dataWay = @"http://dataway-test.com";
@@ -166,7 +383,7 @@
     [self remoteConfigMiniUpdateIntervalWithLess:NO];
 }
 - (void)remoteConfigMiniUpdateIntervalWithLess:(BOOL)less{
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     __block int rCount = 0;
     id<OHHTTPStubsDescriptor> stubs = [self mockRemoteDataCallBack:^(int count) {
         rCount = count;
@@ -466,40 +683,24 @@
 
 - (void)testSamplingRateHotUpdateCacheInvalidUpdateAndDeletion{
     FTRemoteConfigManager *manager = [FTRemoteConfigManager sharedInstance];
-    [manager enable:YES updateInterval:0 remoteConfigFetchCompletionBlock:nil];
-    manager.delegate = nil;
-    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:[NSURL URLWithString:@"https://example.com"]
-                                                              statusCode:200
-                                                             HTTPVersion:@"HTTP/1.1"
-                                                            headerFields:nil];
-
-    NSData *(^responseData)(NSDictionary *) = ^NSData *(NSDictionary *content) {
-        return [NSJSONSerialization dataWithJSONObject:@{@"content": content} options:0 error:nil];
-    };
-
-    [manager handleRemoteConfigResponse:response
-                                   data:responseData(@{FT_R_LOG_SAMPLING_RATE: @12.5, @"unknownKey": @"value"})
-                                  error:nil
-                             completion:nil];
+    FTRemoteTestSession *session = [self startWithControlledTransport];
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [session.lastTask deliverContent:@{FT_R_LOG_SAMPLING_RATE: @12.5, @"unknownKey": @"value"}];
     NSDictionary *cached = [manager getLastFetchedRemoteConfig];
     XCTAssertEqualObjects(manager.lastRemoteModel.logSamplingRate, @12.5);
     XCTAssertEqualObjects(cached[FT_R_LOG_SAMPLING_RATE], @12.5);
     XCTAssertEqualObjects(cached[@"unknownKey"], @"value");
 
-    [manager handleRemoteConfigResponse:response
-                                   data:responseData(@{FT_R_LOG_SAMPLING_RATE: @101, FT_R_LOG_SAMPLERATE: @0.8})
-                                  error:nil
-                             completion:nil];
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [session.lastTask deliverContent:@{FT_R_LOG_SAMPLING_RATE: @101, FT_R_LOG_SAMPLERATE: @0.8}];
     cached = [manager getLastFetchedRemoteConfig];
     XCTAssertEqualObjects(manager.lastRemoteModel.logSamplingRate, @12.5);
     XCTAssertNil(manager.lastRemoteModel.logSampleRate);
     XCTAssertEqualObjects(cached[FT_R_LOG_SAMPLING_RATE], @12.5);
     XCTAssertNil(cached[FT_R_LOG_SAMPLERATE]);
 
-    [manager handleRemoteConfigResponse:response
-                                   data:responseData(@{@"unknownKey": @"after-delete"})
-                                  error:nil
-                             completion:nil];
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [session.lastTask deliverContent:@{@"unknownKey": @"after-delete"}];
     cached = [manager getLastFetchedRemoteConfig];
     XCTAssertNil(manager.lastRemoteModel.logSamplingRate);
     XCTAssertNil(cached[FT_R_LOG_SAMPLING_RATE]);
@@ -640,7 +841,7 @@
     NSString *appId = @"appid-test";
     id<OHHTTPStubsDescriptor> stubs = [self mockRemoteData];
     self.expectation = [self expectationWithDescription:@"UpdateRemoteConfig"];
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     dispatch_semaphore_t allowRemoteConfig = dispatch_semaphore_create(0);
     
     FTSDKConfig *config = [[FTSDKConfig alloc]initWithDatakitUrl:datakit];
@@ -777,7 +978,7 @@
     [self updateRemoteConfigWithMiniUpdateIntervalWithEnable:YES];
 }
 - (void)testUpdateRemoteConfigWithMiniUpdateInterval_enable_lessThenInterval{
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     id<OHHTTPStubsDescriptor> stubs = [self mockRemoteData];
     [self sdkInitWithRemoteConfiguration:YES interval:60];
     [self waitForTimeInterval:1];
@@ -794,7 +995,7 @@
     [FTMobileAgent shutDown];
 }
 - (void)testUpdateRemoteConfigWithMiniUpdateInterval_enable_isFetching{
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     id<OHHTTPStubsDescriptor> stubs = [self mockRemoteData];
     [self sdkInitWithRemoteConfiguration:YES interval:60];
     [self waitForTimeInterval:1];
@@ -816,7 +1017,7 @@
     [FTMobileAgent shutDown];
 }
 - (void)testUpdateRemoteConfigCallBack_configFormat{
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     NSDictionary *remoteDict = @{
         FT_R_AUTO_SYNC: @YES,
         FT_R_SYNC_PAGE_SIZE: @20,
@@ -881,7 +1082,7 @@
 }
 
 - (void)updateRemoteConfigWithMiniUpdateIntervalWithEnable:(BOOL)enable{
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     id<OHHTTPStubsDescriptor> stubs = [self mockRemoteData];
     [self sdkInitWithRemoteConfiguration:enable interval:60];
     [self waitForTimeInterval:1];
@@ -1043,7 +1244,7 @@
 - (void)waitForRemoteConfigApplication {
     FTRemoteConfigManager *manager = [FTRemoteConfigManager sharedInstance];
     // isFetching becomes NO after the callback returns, the delegate applies the
-    // model and persistence completes. Callback fulfillment alone is too early.
+    // model and the manager queues its cache snapshot. Callback fulfillment alone is too early.
     NSPredicate *idle = [NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary *bindings) {
         return !manager.isFetching;
     }];
@@ -1182,7 +1383,7 @@
 
 #pragma mark  ================== Network Configured ========================
 - (void)testIsNetworkConfiguredForRemote_WithoutAppId {
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     
     NSString *datakit = @"http://datakit-test.com";
     
@@ -1215,7 +1416,7 @@
 }
 
 - (void)testInnerUpdateRemoteConfig_NoNetworkConfigured {
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     
     NSString *datakit = @"http://datakit-test.com";
     NSString *appId = @"appid-test";
@@ -1252,7 +1453,7 @@
 }
 
 - (void)testInnerUpdateRemoteConfig_NoAppId {
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     
     NSString *datakit = @"http://datakit-test.com";
     
@@ -1285,7 +1486,7 @@
 }
 
 - (void)testInnerUpdateRemoteConfig_TriggeredBySetDatakitURL {
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     
     NSString *datakit = @"http://datakit-test.com";
     NSString *appId = @"appid-test";
@@ -1336,7 +1537,7 @@
 }
 
 - (void)testInnerUpdateRemoteConfig_TriggeredBySetDatawayURL {
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     
     NSString *dataway = @"http://dataway-test.com";
     NSString *token = @"test-token";
@@ -1389,7 +1590,7 @@
 }
 
 - (void)testInnerUpdateRemoteConfig_AlreadyConfigured {
-    [[FTRemoteConfigManager sharedInstance] saveRemoteConfig:nil];
+    [self clearRemoteConfigCache];
     
     NSString *datakit = @"http://datakit-test.com";
     NSString *appId = @"appid-test";

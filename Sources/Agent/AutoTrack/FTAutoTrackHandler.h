@@ -91,6 +91,9 @@ heatmapIdentifierRegistry:(nullable id<FTHeatmapIdentifierRegistry>)heatmapIdent
 @interface FTAutoTrackHandler : NSObject
 
 @property (nonatomic, weak, nullable, readonly) id<FTRumDatasProtocol> addRumDatasDelegate;
+/// Called synchronously on the AppKit thread at the first key transition.
+/// Installed with RUM and cleared on shutdown. Time is Unix nanoseconds.
+@property (atomic, copy, nullable) void (^onWindowFirstKey)(int64_t durationNs, int64_t timeNs);
 
 /// Singleton
 + (instancetype)sharedInstance;

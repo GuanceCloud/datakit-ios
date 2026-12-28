@@ -421,6 +421,7 @@ typedef FTRUMAction* _Nullable (^FTLaunchActionTrackingBlock)(FTLaunchType type)
 
 #if TARGET_OS_IOS || TARGET_OS_TV
 @interface FTAutoTrackHandler (SwiftUIRUMViewTest)
+- (void)applicationWillEnterForeground;
 - (void)notifyOnAppearWithIdentity:(NSString *)identity name:(NSString *)name property:(nullable NSDictionary *)property loadTime:(NSNumber *)loadTime;
 - (void)notifyOnDisappearWithIdentity:(NSString *)identity;
 #if TARGET_OS_IOS
@@ -1252,7 +1253,7 @@ static void FTStartAutoTrackActionTest(AddRumDatasHandlerMock *mock,
     [[FTAutoTrackHandler sharedInstance].viewControllerHandler notify_viewDidAppear:vc animated:YES];
     
     [[FTAutoTrackHandler sharedInstance].viewControllerHandler notify_viewDidAppear:modalVC animated:YES];
-    [self waitForTimeInterval:0.1];
+    [[FTAutoTrackHandler sharedInstance] applicationWillEnterForeground];
     [[FTAutoTrackHandler sharedInstance].viewControllerHandler notify_viewDidDisappear:modalVC animated:YES];
     
     [[FTGlobalRumManager sharedInstance].rumManager syncProcess];

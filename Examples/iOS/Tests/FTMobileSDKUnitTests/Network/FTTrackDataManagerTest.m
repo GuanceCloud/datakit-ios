@@ -1121,7 +1121,6 @@
     FTTrackDataManager *dataManager = [FTTrackDataManager startWithAutoSync:NO syncPageSize:10 syncSleepTime:0];
     FTRetryUploadProbe *worker = [[FTRetryUploadProbe alloc] initWithSyncPageSize:10 syncSleepTime:0];
     worker.retryDelays = [NSMutableArray array];
-    worker.counter = dataManager.dataUploadWorker.counter;
     worker.errorSampledConsume = dataManager.dataUploadWorker.errorSampledConsume;
     [dataManager.dataUploadWorker invalidateAndCancelPendingUploads];
     dataManager.dataUploadWorker = worker;

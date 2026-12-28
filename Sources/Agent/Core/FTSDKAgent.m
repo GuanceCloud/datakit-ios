@@ -22,6 +22,7 @@
 #error This file must be compiled with ARC. Either turn on ARC for the project or use -fobjc-arc flag on this file.
 #endif
 #import "FTSDKAgent.h"
+#import "FTMetrics+Private.h"
 #include <stdatomic.h>
 #import "FTLoggerConfig.h"
 #import "FTRecordModel.h"
@@ -69,11 +70,17 @@
 #import "FTWKWebViewHandler+Private.h"
 #endif
 
+@interface FTExtensionDataManager (HostIntegration)
+- (NSArray *)consumeEventsForGroup:(NSString *)group consumer:(BOOL (^)(NSArray *events))consumer;
+- (void)enqueueLoggerConfig:(NSDictionary *)loggerConfig;
+@end
+
 @interface FTSDKAgent ()<FTAppLifeCycleDelegate,FTRemoteConfigurationProtocol>
 @property (nonatomic, strong) FTLoggerConfig *loggerConfig;
 @property (nonatomic, strong) FTRumConfig *rumConfig;
 @property (nonatomic, strong) FTTraceConfig *traceConfig;
 @property (nonatomic, strong) FTSDKConfig *sdkConfig;
+@property (nonatomic, strong) FTSDKMetricPointWriter *metricWriter;
 - (nullable NSArray *)effectiveAllowWebViewHost;
 @end
 @implementation FTSDKAgent
@@ -135,6 +142,10 @@ static atomic_bool sdkInitialized;
     }
     return self;
 }
+- (void)startMetricsWithConfigOptions:(FTMetricsConfig *)config {
+    self.metricWriter.linkKeys = config.rumLinkKeys;
+}
+
 - (void)startRumWithConfigOptions:(FTRumConfig *)rumConfigOptions{
     NSAssert((rumConfigOptions.appid.length!=0 ), @"Please set appid for user access monitoring application ID");
     @try {
@@ -160,13 +171,18 @@ static atomic_bool sdkInitialized;
 }
 - (void)startLoggerWithConfigOptions:(FTLoggerConfig *)loggerConfigOptions{
     @try {
-        if (!_loggerConfig) {
+        dispatch_block_t updateContext;
+        @synchronized (sharedInstanceLock) {
+            if (sharedInstance != self || _loggerConfig || !loggerConfigOptions) return;
             _loggerConfig = [loggerConfigOptions copy];
             if (_sdkConfig.remoteConfiguration) {
-                [_loggerConfig mergeWithRemoteConfigModel:[FTRemoteConfigManager sharedInstance].lastRemoteModel];
+                [_loggerConfig mergeWithRemoteConfigModel:FTRemoteConfigManager.sharedInstance.lastRemoteModel];
             }
-            [self applyLogConfig:_loggerConfig];
+            updateContext = [FTPresetProperty.sharedInstance logGlobalContextUpdate:_loggerConfig.globalContext];
         }
+        // A customer modifier may stop this installation and configure another Logger.
+        updateContext();
+        [self applyLogConfig:_loggerConfig];
     } @catch (NSException *exception) {
         FTInnerLogError(@"exception: %@",exception);
     }
@@ -186,27 +202,32 @@ static atomic_bool sdkInitialized;
 }
 #pragma mark ========== remote ==========
 - (void)remoteConfigurationDidChange{
-    FTRemoteConfigModel *model = [FTRemoteConfigManager sharedInstance].lastRemoteModel;
-    [self.sdkConfig mergeWithRemoteConfigModel:model];
-    [self.rumConfig mergeWithRemoteConfigModel:model];
-    [self.traceConfig mergeWithRemoteConfigModel:model];
-    [[FTGlobalRumManager sharedInstance] updateSampleRate:self.rumConfig.sessionSamplingRate sessionOnErrorSampleRate:self.rumConfig.sessionOnErrorSamplingRate];
-    [[FTURLSessionInstrumentation sharedInstance] updateTraceSamplingRate:self.traceConfig.traceSamplingRate];
-    FTURLConnectionInstrumentation *urlConnectionInstrumentation = [FTURLConnectionInstrumentation existingInstance];
-    [urlConnectionInstrumentation updateTraceSamplingRate:self.traceConfig.traceSamplingRate];
-    [urlConnectionInstrumentation updateResourceEnabled:self.rumConfig.enableTraceURLConnectionResource];
-    [urlConnectionInstrumentation updateTraceEnabled:self.traceConfig.enableAutoTraceURLConnection];
-    [FTNetworkInfoManager sharedInstance].setCompressionIntakeRequests(self.sdkConfig.compressIntakeRequests);
-    [[FTTrackDataManager sharedInstance] updateAutoSync:self.sdkConfig.autoSync syncPageSize:self.sdkConfig.syncPageSize syncSleepTime:self.sdkConfig.syncSleepTime];
-    [self.loggerConfig mergeWithRemoteConfigModel:[FTRemoteConfigManager sharedInstance].lastRemoteModel];
-    [[FTLogger sharedInstance] updateLoggerConfiguration:self.loggerConfig];
+    // Publish to one installation. Shutdown must not replace individual modules
+    // between validating this delegate and applying the same model to them.
+    @synchronized (sharedInstanceLock) {
+        if (sharedInstance != self) return;
+        FTRemoteConfigModel *model = [FTRemoteConfigManager sharedInstance].lastRemoteModel;
+        [self.sdkConfig mergeWithRemoteConfigModel:model];
+        [self.rumConfig mergeWithRemoteConfigModel:model];
+        [self.traceConfig mergeWithRemoteConfigModel:model];
+        [[FTGlobalRumManager sharedInstance] updateSampleRate:self.rumConfig.sessionSamplingRate sessionOnErrorSampleRate:self.rumConfig.sessionOnErrorSamplingRate];
+        [[FTURLSessionInstrumentation sharedInstance] updateTraceSamplingRate:self.traceConfig.traceSamplingRate];
+        FTURLConnectionInstrumentation *urlConnectionInstrumentation = [FTURLConnectionInstrumentation existingInstance];
+        [urlConnectionInstrumentation updateTraceSamplingRate:self.traceConfig.traceSamplingRate];
+        [urlConnectionInstrumentation updateResourceEnabled:self.rumConfig.enableTraceURLConnectionResource];
+        [urlConnectionInstrumentation updateTraceEnabled:self.traceConfig.enableAutoTraceURLConnection];
+        [FTNetworkInfoManager sharedInstance].setCompressionIntakeRequests(self.sdkConfig.compressIntakeRequests);
+        [[FTTrackDataManager sharedInstance] updateAutoSync:self.sdkConfig.autoSync syncPageSize:self.sdkConfig.syncPageSize syncSleepTime:self.sdkConfig.syncSleepTime];
+        if (_loggerConfig) {
+            [_loggerConfig mergeWithRemoteConfigModel:model];
+            [FTLogger.sharedInstance updateLoggerConfiguration:_loggerConfig];
 #if !TARGET_OS_TV
-    if (self.loggerConfig) {
-        [[FTWKWebViewHandler sharedInstance] startWithEnableWebViewLog:self.loggerConfig.enableWebViewLog
-                                                         logDelegate:[FTLogger sharedInstance]];
-    }
+            [FTWKWebViewHandler.sharedInstance startWithEnableWebViewLog:_loggerConfig.enableWebViewLog
+                                                            logDelegate:FTLogger.sharedInstance];
 #endif
-    [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeySRSampleRateUpdate message:@{}];
+        }
+        [[FTModuleManager sharedInstance] postMessageWithKey:FTMessageKeySRSampleRateUpdate message:@{}];
+    }
 }
 + (void)updateRemoteConfig{
     if (![self checkInstallState]) {
@@ -256,6 +277,8 @@ static atomic_bool sdkInitialized;
     // Start data processing manager
     [FTTrackerEventDBTool sharedManagerWithEnableLimitWithDbSize:config.enableLimitWithDbSize];
     [FTTrackDataManager startWithAutoSync:autoSync syncPageSize:config.syncPageSize syncSleepTime:config.syncSleepTime];
+    self.metricWriter = [[FTSDKMetricPointWriter alloc] initWithWriter:[FTTrackDataManager sharedInstance].dataWriterWorker];
+    [FTMetrics sharedInstance].writer = self.metricWriter;
     [[FTTrackDataManager sharedInstance] setEnableLimitWithDb:config.enableLimitWithDbSize size:config.dbCacheLimit discardNew:config.dbDiscardType == FTDBDiscard];
 
     [[FTExtensionDataManager sharedInstance] writeMobileConfig:[config convertToDictionary]];
@@ -280,6 +303,10 @@ static atomic_bool sdkInitialized;
                   } : nil];
     [[FTURLSessionInstrumentation sharedInstance] setVisitorIDEnabled:visitorConfig != nil];
     [[FTPresetProperty sharedInstance] setRUMAppID:rumConfig.appid sampleRate:rumConfig.sessionSamplingRate sessionOnErrorSampleRate:rumConfig.sessionOnErrorSamplingRate rumGlobalContext:rumConfig.globalContext];
+    // The user modifier can synchronously shut down and replace this installation.
+    @synchronized (sharedInstanceLock) {
+        if (sharedInstance != self) return;
+    }
     [[FTTrackDataManager sharedInstance] setRUMCacheLimitCount:rumConfig.rumCacheLimitCount discardNew:rumConfig.rumDiscardType == FTRUMDiscard];
     [[FTGlobalRumManager sharedInstance] setRumConfig:rumConfig writer:[FTTrackDataManager sharedInstance].dataWriterWorker];
     [[FTURLSessionInstrumentation sharedInstance]setEnableAutoRumTrace:rumConfig.enableTraceUserResource
@@ -308,15 +335,18 @@ static atomic_bool sdkInitialized;
     FTInnerLogInfo(@"Init RUM Config Success: \n%@",rumConfig.debugDescription);
 }
 - (void)applyLogConfig:(FTLoggerConfig *)loggerConfig{
-    [[FTPresetProperty sharedInstance] setLogGlobalContext:loggerConfig.globalContext];
-    [[FTTrackDataManager sharedInstance] setLogCacheLimitCount:loggerConfig.logCacheLimitCount discardNew:loggerConfig.discardType == FTDiscard];
-    [[FTExtensionDataManager sharedInstance] writeLoggerConfig:[loggerConfig convertToDictionary]];
-    [[FTLogger sharedInstance] startWithLoggerConfig:loggerConfig writer:[FTTrackDataManager sharedInstance].dataWriterWorker];
-    [FTLogger sharedInstance].linkRumDataProvider = [FTGlobalRumManager sharedInstance].rumManager;
+    @synchronized (sharedInstanceLock) {
+        if (sharedInstance != self) return;
+        FTTrackDataManager *manager = FTTrackDataManager.sharedInstance;
+        [manager setLogCacheLimitCount:loggerConfig.logCacheLimitCount discardNew:loggerConfig.discardType == FTDiscard];
+        [FTExtensionDataManager.sharedInstance enqueueLoggerConfig:[loggerConfig convertToDictionary]];
+        [FTLogger.sharedInstance startWithLoggerConfig:[loggerConfig copy] writer:manager.dataWriterWorker];
+        FTLogger.sharedInstance.linkRumDataProvider = FTGlobalRumManager.sharedInstance.rumManager;
 #if !TARGET_OS_TV
-    [[FTWKWebViewHandler sharedInstance] startWithEnableWebViewLog:loggerConfig.enableWebViewLog
-                                                     logDelegate:[FTLogger sharedInstance]];
+        [FTWKWebViewHandler.sharedInstance startWithEnableWebViewLog:loggerConfig.enableWebViewLog
+                                                        logDelegate:FTLogger.sharedInstance];
 #endif
+    }
     FTInnerLogInfo(@"Init Logger Config Success: \n%@",loggerConfig.debugDescription);
 }
 - (NSArray *)effectiveAllowWebViewHost {
@@ -447,43 +477,19 @@ static atomic_bool sdkInitialized;
         if (groupIdentifier == nil || [groupIdentifier isEqualToString:@""]) {
             return;
         }
-        NSArray *eventArray = [[FTExtensionDataManager sharedInstance] readAllEventsWithGroupIdentifier:groupIdentifier];
-        if (eventArray) {
-            for (NSDictionary *dict in eventArray) {
-                NSString *dataType = dict[@"dataType"];
-                NSNumber *time = dict[@"tm"];
-                if([dataType isEqualToString:FT_DATA_TYPE_LOGGING]){
-                    NSMutableDictionary *tags = [NSMutableDictionary new];
-                    [tags addEntriesFromDictionary:dict[@"tags"]];
-                    id status = dict[@"status"];
-                    if (status) {
-                        NSString *statusStr;
-                        if([status isKindOfClass:NSNumber.class]){
-                            statusStr = FTStringFromLogStatus((LogStatus)[status integerValue]);
-                        }else{
-                            statusStr = status;
-                        }
-                        tags[FT_KEY_STATUS] = statusStr;
-                    }
-
-                    NSMutableDictionary *fields = [NSMutableDictionary new];
-                    [fields addEntriesFromDictionary:dict[@"fields"]];
-                    if (dict[@"content"]) {
-                        fields[FT_KEY_MESSAGE] = dict[@"content"];
-                    }
-                    [[FTTrackDataManager sharedInstance].dataWriterWorker loggingTags:tags.copy field:fields.copy time:time.longLongValue linkRum:self.loggerConfig.enableLinkRumData];
-                }else if([dataType isEqualToString:FT_DATA_TYPE_RUM]){
-                    NSString *eventType = dict[@"eventType"];
-                    [[FTTrackDataManager sharedInstance].dataWriterWorker extensionRumWrite:eventType tags:dict[@"tags"] fields:dict[@"fields"] time:time.longLongValue];
-                }
-            }
-            [[FTExtensionDataManager sharedInstance] deleteEventsWithGroupIdentifier:groupIdentifier];
-            if (completion) {
-                completion(groupIdentifier, eventArray);
-            }
+        FTDataWriterWorker *writer;
+        BOOL linkRum;
+        @synchronized (sharedInstanceLock) {
+            if (sharedInstance != self) return;
+            writer = FTTrackDataManager.sharedInstance.dataWriterWorker;
+            linkRum = self.loggerConfig.enableLinkRumData;
         }
+        NSArray *events = [FTExtensionDataManager.sharedInstance consumeEventsForGroup:groupIdentifier consumer:^BOOL(NSArray *batch) {
+            return [writer writeExtensionEvents:batch linkRum:linkRum];
+        }];
+        if (events && completion) completion(groupIdentifier, events);
     } @catch (NSException *exception) {
-        FTInnerLogError(@"%@ error: %@", self, exception);
+        FTInnerLogError(@"Failed to import extension events");
     }
 }
 - (void)flushSyncData{
@@ -530,7 +536,6 @@ static atomic_bool sdkInitialized;
     [[FTGlobalRumManager sharedInstance] shutDown];
     [[FTURLSessionInstrumentation sharedInstance] shutDown];
     [[FTVisitorIDManager sharedInstance] shutDown];
-    [[FTRemoteConfigManager sharedInstance] shutDown];
     [[FTDataFilterManager sharedInstance] shutDown];
     [FTTrackDataManager shutDown];
     [[FTPresetProperty sharedInstance] shutDown];
@@ -544,19 +549,16 @@ static atomic_bool sdkInitialized;
             return;
         }
         atomic_store(&sdkInitialized, false);
+        [[FTRemoteConfigManager sharedInstance] shutDown];
+        [sharedInstance.metricWriter stop];
+        [FTMetrics sharedInstance].writer = nil;
         [sharedInstance releaseInternalResources];
         sharedInstance = nil;
     }
 }
 + (void)clearAllData{
     @try {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            if([[FTTrackerEventDBTool sharedManager] deleteAllDatas]){
-                FTInnerLogInfo(@"[SDK] Clear All Data Success!!!");
-            }else{
-                FTInnerLogInfo(@"[SDK] Clear All Data Error!!!");
-            }
-        });
+        [FTTrackDataManager clearAllData];
     }
     @catch (NSException *exception) {
         FTInnerLogError(@"%@ error: %@", self, exception);
@@ -571,6 +573,7 @@ static atomic_bool sdkInitialized;
 - (void)syncProcess{
     [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
     [[FTLogger sharedInstance] syncProcess];
+    [[FTMetrics sharedInstance].writer syncProcess];
 }
 - (void)additionalConfigurationWithSource:(NSString *)source{
     [FTPresetProperty sharedInstance].sessionReplaySource = source;

@@ -29,6 +29,8 @@
 #endif
 #import "FTSDKCompat.h"
 #import "FTLongTaskManager.h"
+#import "FTMetrics+Private.h"
+#import "FTPresetProperty.h"
 #import "FTLongTaskEvent.h"
 #import "FTAutoTrackHandler.h"
 #import "FTRUMManager.h"
@@ -37,6 +39,7 @@
 #import "FTRUMMonitor.h"
 #import "FTExternalDataManager+Private.h"
 #import "FTInternalConstants.h"
+#import "FTConstants.h"
 #import "FTCrash.h"
 #import "FTTrackDataManager.h"
 #import "FTFatalErrorContext.h"
@@ -45,6 +48,26 @@
 #import "FTHeatmapIdentifierStore.h"
 #import "NSDate+FTUtil.h"
 #import "NSDictionary+FTCopyProperties.h"
+
+#if TARGET_OS_OSX
+static NSString * const FTMetricPlatform = @"macos";
+#elif TARGET_OS_TV
+static NSString * const FTMetricPlatform = @"tvos";
+#else
+// Mac Catalyst uses the same RUM platform tag as iOS.
+static NSString * const FTMetricPlatform = @"ios";
+#endif
+
+// Saved incidents may contain tags from older SDKs. Only Active can identify a user or device.
+static NSDictionary *FTRUMMetricTags(NSDictionary *source, BOOL active) {
+    NSMutableDictionary *tags = [NSMutableDictionary dictionaryWithObject:FTMetricPlatform forKey:@"platform"];
+    for (NSString *key in @[FT_APP_ID, FT_ENV, FT_VERSION, FT_KEY_SERVICE]) tags[key] = source[key];
+    if (active) {
+        tags[FT_COMMON_PROPERTY_DEVICE_UUID] = source[FT_COMMON_PROPERTY_DEVICE_UUID];
+        tags[FT_USER_ID] = source[FT_USER_ID];
+    }
+    return [tags copy];
+}
 
 @interface FTGlobalRumManager ()<FTRunloopDetectorDelegate>
 @property (nonatomic, strong) FTRUMManager *rumManager;
@@ -176,12 +199,60 @@ static NSObject *sharedInstanceLock;
     dependencies.errorMonitorInfoWrapper = errorInfoWrapper;
     dependencies.fatalErrorContext = [[FTFatalErrorContext alloc]initWithErrorInfoProvider:errorInfoWrapper];
     dependencies.issueDataProvider = rumConfig.issueDataProvider;
+    FTSDKMetricPointWriter *metrics = [FTMetrics sharedInstance].writer;
+    FTRumMetric groups = rumConfig.rumMetrics;
+    if (metrics && groups) {
+        FTPresetProperty *preset = [FTPresetProperty sharedInstance];
+        NSDictionary *tags = FTRUMMetricTags([preset metricTagsIncludingDevice:NO user:NO], NO);
+        if (rumConfig.enableTraceUserAction && (groups & (FTRumMetricActive | FTRumMetricVital))) {
+            dependencies.launchMetric = ^(NSString *type, NSNumber *duration, int64_t time) {
+                if (groups & FTRumMetricActive) {
+                    [metrics writeRumFields:@{@"launch":@1} tags:FTRUMMetricTags([preset metricTagsIncludingDevice:YES user:YES], YES) time:time];
+                }
+                if ((groups & FTRumMetricVital) && duration.longLongValue > 0 &&
+                    ([type isEqualToString:FT_LAUNCH_COLD] || [type isEqualToString:FT_LAUNCH_HOT])) {
+                    [metrics writeRumFields:@{type:@(duration.longLongValue)} tags:tags time:time];
+                }
+            };
+        }
+        BOOL loading = rumConfig.enableTraceUserViewLoadingTime;
+        if (rumConfig.enableTraceUserView && (groups & FTRumMetricVital) && (loading || monitor.displayMonitor)) {
+            dependencies.viewMetric = ^(NSDictionary *fields, int64_t time) {
+                if (!loading && fields[@"loading_time"]) return;
+                [metrics writeRumFields:fields tags:tags time:time];
+            };
+        }
+        if (groups & FTRumMetricStability) {
+            dependencies.fatalErrorContext.metricTags = tags;
+            BOOL freeze = rumConfig.enableTrackAppFreeze;
+            BOOL anr = rumConfig.enableTrackAppANR;
+            if (freeze) {
+                dependencies.fatalErrorContext.metricFreezeThresholdNs = (int64_t)rumConfig.freezeDurationMs * NSEC_PER_MSEC;
+            }
+            if (freeze || anr) {
+                dependencies.onLongTaskInterval = ^(FTFatalErrorContextModel *context, int64_t startTimeNs, int64_t durationNs) {
+                    if (!context.metricTags.count || startTimeNs <= 0) return;
+                    int64_t threshold = context.metricFreezeThresholdNs;
+                    NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithCapacity:2];
+                    if (freeze && threshold > 0 && durationNs > threshold) fields[@"long_task"] = @1;
+                    if (anr && durationNs > FT_ANR_THRESHOLD_NS) fields[@"anr"] = @1;
+                    if (fields.count) [metrics writeRumFields:fields tags:FTRUMMetricTags(context.metricTags, NO) time:startTimeNs];
+                };
+            }
+        }
+    }
     return dependencies;
 }
 #if TARGET_OS_OSX
 - (void)setupAutoTrackWithRumConfig:(FTRumConfig *)rumConfig{
     self.heatmapIdentifierStore = [[FTHeatmapIdentifierStore alloc] init];
     [[FTModuleManager sharedInstance] registerService:@protocol(FTHeatmapIdentifierRegistry) instance:self.heatmapIdentifierStore];
+    void (^viewMetric)(NSDictionary *, int64_t) = self.dependencies.viewMetric;
+    if (viewMetric) {
+        [FTAutoTrackHandler sharedInstance].onWindowFirstKey = ^(int64_t durationNs, int64_t timeNs) {
+            viewMetric(@{FT_KEY_LOADING_TIME: @(durationNs)}, timeNs);
+        };
+    }
     [[FTAutoTrackHandler sharedInstance] startWithTrackView:rumConfig.enableTraceUserView
                                                      action:rumConfig.enableTraceUserAction
                                         addRumDatasDelegate:self.rumManager];
@@ -201,17 +272,30 @@ static NSObject *sharedInstanceLock;
                     dependencies:(FTRUMDependencies *)dependencies{
     BOOL lastSessionHadCrash = NO;
     if(rumConfig.enableTrackAppCrash){
+        FTSDKMetricPointWriter *metrics = [FTMetrics sharedInstance].writer;
+        FTCrashRecoveryHandler recovery = nil;
+        if (metrics && (rumConfig.rumMetrics & FTRumMetricStability)) {
+            recovery = ^(FTFatalErrorContextModel *context, int64_t time) {
+                if (context.metricTags.count && time > 0) {
+                    [metrics writeRumFields:@{@"crash": @1} tags:FTRUMMetricTags(context.metricTags, NO) time:time];
+                }
+            };
+        }
+        // Cover installation without waiting for the context queue or sampling device monitors.
+        NSMutableDictionary *initial = [NSMutableDictionary dictionary];
+        initial[@"appState"] = FTStringFromAppState(self.rumManager.appState);
+        initial[@"metricTags"] = dependencies.fatalErrorContext.metricTags;
+        [[FTCrash shared] observeContext:dependencies.fatalErrorContext initialInfo:initial];
         [FTCrash setupWithMonitoringType:(FTCrashCMonitorType)rumConfig.crashMonitoring
                                   writer:writer
                      enableMonitorMemory:[errorInfoWrapper enableMonitorMemory]
                         enableMonitorCpu:[errorInfoWrapper enableMonitorCpu]
-                       issueDataProvider:rumConfig.issueDataProvider];
+                       issueDataProvider:rumConfig.issueDataProvider
+                         recoveryHandler:recovery];
 #if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
         [[FTTrackDataManager sharedInstance] updatePreviousEarlyCrash:[FTCrash shared].previousEarlyCrash];
 #endif
-        dependencies.fatalErrorContext.onChange = ^(NSDictionary * _Nonnull context) {
-            [FTCrash shared].userInfo = context;
-        };
+        [dependencies.fatalErrorContext publishCurrentContext];
         // for sessionOnErrorSampled
         if([FTCrash shared].crashedLastLaunch){
             lastSessionHadCrash = YES;

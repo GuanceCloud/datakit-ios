@@ -30,6 +30,9 @@
 #import "FTDataFilterManager.h"
 #import "FTJSONUtil.h"
 #import <objc/runtime.h>
+@interface FTMetricRequest : FTRequest <FTRequestBodyProtocol>
+@end
+
 @interface FTRequest()
 - (BOOL)shouldAppendDisableServerFilter;
 @end
@@ -40,6 +43,9 @@
     self.serialGenerator = [[FTSerialNumberGenerator alloc] initWithPrefix:prefix];
 }
 +(FTRequest * _Nullable)createRequestWithEvents:(NSArray *)events type:(NSString *)type{
+    if ([type isEqualToString:FT_DATA_TYPE_METRIC]) {
+        return [[FTMetricRequest alloc] initWithEvents:events];
+    }
     if ([type isEqualToString:FT_DATA_TYPE_RUM]) {
         return [[FTRumRequest alloc]initWithEvents:events];
     }else if ([type isEqualToString:FT_DATA_TYPE_LOGGING]){
@@ -171,6 +177,27 @@
     return request;
 }
 @end
+@implementation FTMetricRequest
+- (NSString *)path {
+    return @"/v1/write/metric";
+}
+- (NSURL *)absoluteURL {
+    NSURL *url = [super absoluteURL];
+    if (!url) return nil;
+    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSURLQueryItem *precision = [NSURLQueryItem queryItemWithName:@"precision" value:@"n"];
+    components.queryItems = [(components.queryItems ?: @[]) arrayByAddingObject:precision];
+    return components.URL;
+}
+- (id<FTRequestBodyProtocol>)requestBody {
+    return self;
+}
+- (NSString *)getRequestBodyWithEventArray:(NSArray *)events packageId:(NSString *)packageId enableIntegerCompatible:(BOOL)compatible {
+    // These are complete lines. Retries must not add a package tag or reformat numbers.
+    return [[events valueForKey:@"data"] componentsJoinedByString:@"\n"];
+}
+@end
+
 @implementation FTLoggingRequest
 -(id<FTRequestBodyProtocol>)requestBody{
     return [[FTRequestLineBody alloc]init];

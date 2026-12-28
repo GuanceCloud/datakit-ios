@@ -20,11 +20,19 @@
 #import <Foundation/Foundation.h>
 #import "FTCrashReportFilter.h"
 #import "FTIssueDataProvider.h"
+#import "FTCrash.h"
 #import "FTErrorDataProtocol.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
 @interface FTCrashReportWrapper : NSObject<FTCrashReportFilter>
+
+@property (atomic, copy, nullable) FTCrashRecoveryHandler onCrashRecovered;
+
+/// Synchronous on the recovery queue. Only an admitted batch can emit metrics and be removed.
+- (void)filterReports:(NSArray<id<FTCrashReport>> *)reports
+         admitDetails:(BOOL (^_Nullable)(NSArray<id<FTCrashReport>> *details))admitDetails
+         onCompletion:(nullable FTCrashReportFilterCompletion)onCompletion;
 
 -(void)setEnableMemory:(BOOL)enableMemory;
 

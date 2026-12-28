@@ -40,6 +40,9 @@
 #import "FTRUMContext.h"
 #import "FTMessageReceiver.h"
 #import "FTRUMViewHandler.h"
+#import "FTDisplayRateMonitor.h"
+#import "FTReadWriteHelper.h"
+#import "FTMonitorValue.h"
 #import "FTAppLifeCycle.h"
 #import "FTVisitorIDManager+Private.h"
 #if FT_HAS_UIKIT
@@ -73,12 +76,40 @@ static NSString *FTRUMIntervalState(FTAppState state) {
 }
 void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
 
+// Only rumQueue freezes and reads the result. Main can still submit an in-flight frame.
+@interface FTViewFPSAccumulator : FTReadWriteHelper<FTMonitorValue *>
+- (FTMonitorValue *)freeze;
+@end
+@implementation FTViewFPSAccumulator {
+    FTMonitorValue *_finalValue;
+}
+- (FTMonitorValue *)freeze {
+    if (!_finalValue) _finalValue = [super currentValue];
+    return _finalValue;
+}
+- (FTMonitorValue *)currentValue {
+    return _finalValue ?: [super currentValue];
+}
+@end
+
+// One automatic View can span multiple RUM sessions.
+@interface FTMetricViewWindow : NSObject
+@property (nonatomic, copy) NSString *viewID;
+@property (nonatomic, strong) NSDate *start;
+@property (nonatomic, strong, nullable) FTViewFPSAccumulator *display;
+@property (nonatomic, assign) BOOL loadingSent;
+@end
+@implementation FTMetricViewWindow
+@end
+
 @interface FTRUMManager()<FTRUMSessionProtocol,FTMessageReceiver,FTRUMAppStateHistoryDelegate>
 @property (nonatomic, strong) FTRUMDependencies *rumDependencies;
 @property (nonatomic, assign) BOOL initialBackground;
 @property (nonatomic, strong) FTRUMSessionHandler *sessionHandler;
 // Accessed only on rumQueue; loading data is consumed by the next matching ViewStart.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *preViewDuration;
+// Owned by rumQueue, including when the session has no sampled View handler.
+@property (nonatomic, strong, nullable) FTMetricViewWindow *metricWindow;
 @property (nonatomic, strong) dispatch_queue_t rumQueue;
 @property (atomic,copy,readwrite) NSString *viewReferrer;
 @property (atomic,copy,nullable) NSString *viewReferrerId;
@@ -264,8 +295,8 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
         return;
     }
     // Capture event data before queueing so a busy rumQueue cannot shift the boundary.
+    viewId = [viewId copy];
     NSDate *time = [NSDate date];
-
     NSString *name = [viewName copy];
     dispatch_async(self.rumQueue, ^{
         @try {
@@ -276,7 +307,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
             FTRUMPropertySnapshot *context = [self rumDynamicProperty];
             FTRUMViewModel *viewModel = [[FTRUMViewModel alloc]initWithViewID:viewId viewName:name viewReferrer:self.viewReferrer];
             viewModel.time = time;
-            viewModel.loading_time = duration?:@0;
+            viewModel.loading_time = duration;
             viewModel.loading_start_epoch_ns = duration.longLongValue > 0 && loadingStartEpochNs.longLongValue < [time ft_nanosecondTimeStamp] ? loadingStartEpochNs : nil;
             viewModel.trackingType = trackingType;
             viewModel.type = FTRUMDataViewStart;
@@ -291,12 +322,11 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
         }
     });
 }
--(void)updateViewLoadingTime:(NSNumber *)duration{
 
+-(void)updateViewLoadingTime:(NSNumber *)duration{
+    FTRUMViewLoadingModel *viewModel = [[FTRUMViewLoadingModel alloc]initWithDuration:duration];
     dispatch_async(self.rumQueue, ^{
         @try {
-            FTRUMViewLoadingModel *viewModel = [[FTRUMViewLoadingModel alloc]initWithDuration:duration];
-
             [self process:viewModel context:[[FTRUMPropertySnapshot alloc] initWithTags:nil customKeys:nil]];
         } @catch (NSException *exception) {
             FTInnerLogError(@"exception %@",exception);
@@ -312,11 +342,13 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
 }
 -(void)stopViewWithViewID:(NSString *)viewId property:(nullable NSDictionary *)property{
     NSDate *time = [NSDate date];
-
+    viewId = [viewId copy];
     dispatch_async(self.rumQueue, ^{
         @try {
             FTRUMPropertySnapshot *context = [self rumDynamicProperty];
-            NSString *stopViewId = viewId?viewId:[self.sessionHandler getCurrentViewID];
+            // A fallback detail can have a different ID, or sampling can leave no detail.
+            if (!viewId) [self finishMetricView];
+            NSString *stopViewId = viewId ?: [self.sessionHandler currentViewLifecycleID];
             if(!stopViewId){
                 return;
             }
@@ -377,7 +409,9 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     [self addLaunch:name type:type launchTime:time duration:duration property:property endDate:[time dateByAddingTimeInterval:MAX(0, duration.doubleValue / 1e9)]];
 }
 - (void)addLaunch:(NSString *)name type:(NSString *)type launchTime:(NSDate *)time duration:(NSNumber *)duration property:(nullable NSDictionary *)property endDate:(NSDate *)endDate {
-
+    if (self.rumDependencies.launchMetric) {
+        self.rumDependencies.launchMetric(type, duration, time.ft_nanosecondTimeStamp);
+    }
     dispatch_async(self.rumQueue, ^{
         @try {
             FTRUMPropertySnapshot *context = [self rumDynamicProperty];
@@ -754,6 +788,73 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     });
 }
 
+#pragma mark - View Metrics -
+
+- (void)processViewMetric:(FTRUMDataModel *)model {
+    if (!self.rumDependencies.viewMetric) return;
+    switch (model.type) {
+        case FTRUMDataViewStart: {
+            FTRUMViewModel *view = (FTRUMViewModel *)model;
+            if (![self.metricWindow.viewID isEqualToString:view.view_id]) {
+                [self finishMetricView];
+            }
+            if (view.trackingType != FTRUMViewTrackingTypeAutomatic) return;
+            if (!self.metricWindow) {
+                FTMetricViewWindow *window = [FTMetricViewWindow new];
+                window.viewID = view.view_id;
+                window.start = view.time;
+                FTDisplayRateMonitor *monitor = self.rumDependencies.monitor.displayMonitor;
+                if (monitor) {
+                    window.display = [[FTViewFPSAccumulator alloc] initWithValue:[FTMonitorValue new]];
+                    [monitor addMonitorItem:window.display];
+                }
+                self.metricWindow = window;
+            }
+            view.displayHelper = self.metricWindow.display;
+            [self recordMetricLoading:view.loading_time];
+            break;
+        }
+        case FTRUMDataViewUpdateLoadingTime:
+            [self recordMetricLoading:((FTRUMViewLoadingModel *)model).duration];
+            break;
+        case FTRUMDataViewStop:
+            if ([self.metricWindow.viewID isEqualToString:((FTRUMViewModel *)model).view_id]) {
+                [self finishMetricView];
+            }
+            break;
+        case FTRUMDataAppStateChange: {
+            FTRUMAppStateChangeModel *change = (FTRUMAppStateChangeModel *)model;
+            if (self.metricWindow && change.appState == FTRUMAppStateBackgroundOnly &&
+                (!change.timeComparable || [change.time compare:self.metricWindow.start] != NSOrderedAscending)) {
+                [self finishMetricView];
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+- (void)recordMetricLoading:(NSNumber *)duration {
+    FTMetricViewWindow *window = self.metricWindow;
+    if (!window || window.loadingSent || duration.longLongValue <= 0) return;
+    window.loadingSent = YES;
+    self.rumDependencies.viewMetric(@{FT_KEY_LOADING_TIME:@(duration.longLongValue)}, window.start.ft_nanosecondTimeStamp);
+}
+
+- (void)finishMetricView {
+    FTMetricViewWindow *window = self.metricWindow;
+    self.metricWindow = nil;
+    if (!window.display) return;
+    [self.rumDependencies.monitor.displayMonitor removeMonitorItem:window.display];
+    FTMonitorValue *fps = [window.display freeze];
+    if (fps.sampleValueCount <= 0) return;
+    NSMutableDictionary *fields = [NSMutableDictionary dictionary];
+    if (isfinite(fps.meanValue) && fps.meanValue > 0) fields[FT_FPS_AVG] = @(fps.meanValue);
+    if (isfinite(fps.minValue) && fps.minValue > 0) fields[FT_FPS_MINI] = @(fps.minValue);
+    if (fields.count) self.rumDependencies.viewMetric([fields copy], window.start.ft_nanosecondTimeStamp);
+}
+
 #pragma mark - FTRUMSessionProtocol -
 -(BOOL)process:(FTRUMDataModel *)model context:(nonnull FTRUMPropertySnapshot *)context{
     if (model.type != FTRUMDataWebViewJSBData) {
@@ -773,6 +874,8 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
             }
         }
     }
+    // Attach the shared FPS helper before sampling or renewing the session.
+    [self processViewMetric:model];
     FTRUMSessionHandler *current  = self.sessionHandler;
     if (!current && model.type == FTRUMDataAppStateChange) return YES;
     if (current) {
@@ -802,6 +905,10 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     return YES;
 }
 - (void)shutDown {
+    dispatch_async(self.rumQueue, ^{
+        if (self.metricWindow.display) [self.rumDependencies.monitor.displayMonitor removeMonitorItem:self.metricWindow.display];
+        self.metricWindow = nil;
+    });
     [[FTModuleManager sharedInstance] unregisterRUMContextSource:self];
     [[FTModuleManager sharedInstance] removeMessageReceiver:self];
 }

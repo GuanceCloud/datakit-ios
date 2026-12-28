@@ -1428,7 +1428,11 @@
 
     [types enumerateObjectsUsingBlock:^(NSNumber *type, NSUInteger index, BOOL *stop) {
         NSDate *eventTime = [startTime dateByAddingTimeInterval:index + 1];
-        FTRUMDataModel *model = [[FTRUMDataModel alloc] initWithType:type.unsignedIntegerValue time:eventTime];
+        FTRUMDataModel *model = type.unsignedIntegerValue == FTRUMDataViewStart
+            ? [[FTRUMViewModel alloc] initWithViewID:@"view" viewName:@"Home" viewReferrer:@""]
+            : [[FTRUMActionModel alloc] initWithActionName:@"Tap" actionType:@"click"];
+        model.type = type.unsignedIntegerValue;
+        model.time = eventTime;
         XCTAssertTrue([self processModel:model inTestSession:session]);
         XCTAssertEqualObjects([session valueForKey:@"lastInteractionTime"], eventTime);
     }];
@@ -4203,6 +4207,34 @@
     XCTAssertEqualObjects(model.source, FT_RUM_SOURCE_ERROR);
     XCTAssertEqualObjects(model.fields[FT_KEY_FOREGROUND_CRASH_FREE_DURATION], @12300000000LL);
     XCTAssertEqualObjects(model.fields[FT_KEY_BACKGROUND_CRASH_FREE_DURATION], @45600000000LL);
+}
+
+- (void)testMetricsUnsampledCrashInvokesProviderWithoutDetails {
+    FTCrashReportWrapper *wrapper = [self mockCrashReportWrapper];
+    [wrapper setValue:@1797811260000000123LL forKey:@"crashDate"];
+    NSMutableDictionary *report = [[self mockCrashReportWithAppStats:nil] mutableCopy];
+    report[FTCrashField_User] = @{@"appState": @"startup", @"metricTags":@{@"app_id":@"original"}};
+    __block NSUInteger recoveries = 0;
+    wrapper.onCrashRecovered = ^(FTFatalErrorContextModel *context, int64_t time) {
+        recoveries++;
+        XCTAssertEqualObjects(context.metricTags, (@{@"app_id":@"original"}));
+        XCTAssertEqual(time, 1797811260000000123LL);
+    };
+    __block NSUInteger calls = 0;
+    [wrapper setIssueDataProvider:^NSDictionary *(FTIssueInfo *issue) {
+        calls++;
+        XCTAssertEqual(issue.category, FTIssueCategoryCrash);
+        XCTAssertTrue(issue.isHistorical);
+        XCTAssertEqualObjects(issue.appState, @"startup");
+        XCTAssertEqual(issue.occurredAtNanoseconds, 1797811260000000123LL);
+        return nil;
+    }];
+    [wrapper filterReports:@[[FTCrashReportDictionary reportWithValue:report]]
+              onCompletion:^(NSArray *reports, NSError *error) {
+        XCTAssertEqual(reports.count, 0u);
+    }];
+    XCTAssertEqual(calls, 1u);
+    XCTAssertEqual(recoveries, 1u);
 }
 
 - (void)testCrashIssueDataProviderUsesHistoricalFactsAndProtectsReservedFields{

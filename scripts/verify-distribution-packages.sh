@@ -437,6 +437,14 @@ validate_framework_package() {
     zipinfo -1 "${zip_path}" "${xcframework_name}/Info.plist" > /dev/null || return 1
 
     case "${zip_name}" in
+      GuanceSDK*.xcframework.zip)
+        if ! unzip -p "${zip_path}" "${xcframework_name}/Info.plist" \
+          | plutil -p - \
+          | grep -q '"SupportedPlatformVariant" => "maccatalyst"'; then
+          error "SDK XCFramework is missing a Mac Catalyst slice: ${zip_path}"
+          return 1
+        fi
+        ;;
       GuanceSessionReplay.xcframework.zip|GuanceSessionReplay-Dynamic.xcframework.zip)
         if ! unzip -p "${zip_path}" "${xcframework_name}/Info.plist" \
           | plutil -p - \

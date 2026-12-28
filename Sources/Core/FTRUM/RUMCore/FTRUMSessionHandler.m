@@ -62,6 +62,8 @@ static NSString *FTRUMSessionStartReasonForCause(FTRUMSessionRenewalCause cause)
 @property (nonatomic, strong) NSDate *sessionStartTime;
 @property (nonatomic, strong) NSDate *lastInteractionTime;
 @property (nonatomic, strong) NSMutableArray<FTRUMHandler*> *viewHandlers;
+// Only for dropped sessions. No custom properties, detail handlers or monitors.
+@property (nonatomic, strong, nullable) FTRUMViewModel *unsampledView;
 @property (nonatomic, assign) BOOL sampling;
 @property (nonatomic, assign) BOOL sessionOnErrorSampling;
 @property (nonatomic, assign) FTRUMSessionRenewalCause renewalCause;
@@ -106,6 +108,9 @@ static NSString *FTRUMSessionStartReasonForCause(FTRUMSessionRenewalCause cause)
         self.viewHandlers = [NSMutableArray new];
         self.resourceViewIDs = [NSMutableDictionary new];
         self.startedResourceKeys = [NSMutableSet new];
+        // A renewed View must publish its own link properties, even before its first write.
+        self.rumDependencies.lastViewUserCustomDatas = nil;
+        FTRUMViewModel *page = expiredSession.unsampledView;
         for (FTRUMViewHandler *viewHandler in expiredSession.viewHandlers) {
             if (!viewHandler.isActiveView) {
                 continue;
@@ -120,12 +125,20 @@ static NSString *FTRUMSessionStartReasonForCause(FTRUMSessionRenewalCause cause)
                 [viewHandler.assistant process:viewStopModel context:[[FTRUMPropertySnapshot alloc] initWithTags:nil customKeys:nil]];
                 continue;
             }
-            FTRUMViewModel *viewModel = [[FTRUMViewModel alloc]initWithViewID:[FTBaseInfoHandler randomUUID]
-                                                                     viewName:viewHandler.view_name viewReferrer:viewHandler.view_referrer];
-            viewModel.time = time;
-            viewModel.loading_time = viewHandler.loading_time;
-            viewModel.trackingType = viewHandler.trackingType;
-            [self startView:viewModel];
+            page = [[FTRUMViewModel alloc] initWithViewID:viewHandler.lifecycleViewID
+                                                 viewName:viewHandler.view_name viewReferrer:viewHandler.view_referrer];
+            page.time = viewHandler.viewStartTime;
+            page.loading_time = viewHandler.loading_time;
+            page.trackingType = viewHandler.trackingType;
+        }
+        if (!self.sampling && !self.sessionOnErrorSampling) {
+            self.unsampledView = page;
+        } else if (page) {
+            NSString *lifecycleID = page.view_id;
+            page.view_id = [FTBaseInfoHandler randomUUID];
+            page.time = time;
+            FTRUMViewHandler *renewed = [self startView:page];
+            renewed.lifecycleViewID = lifecycleID;
         }
     }
     return  self;
@@ -159,6 +172,12 @@ static NSString *FTRUMSessionStartReasonForCause(FTRUMSessionRenewalCause cause)
 - (BOOL)process:(FTRUMDataModel *)model context:(nonnull FTRUMPropertySnapshot *)context{
     // Lifecycle control closes existing Views without renewing or extending the Session.
     if (model.type == FTRUMDataAppStateChange) {
+        FTRUMAppStateChangeModel *change = (FTRUMAppStateChangeModel *)model;
+        if (self.unsampledView && self.unsampledView.trackingType == FTRUMViewTrackingTypeAutomatic &&
+            change.appState == FTRUMAppStateBackgroundOnly &&
+            (!change.timeComparable || [change.time compare:self.unsampledView.time] != NSOrderedAscending)) {
+            self.unsampledView = nil;
+        }
         [self propagateDataToViews:model context:context];
         return YES;
     }
@@ -185,13 +204,14 @@ static NSString *FTRUMSessionStartReasonForCause(FTRUMSessionRenewalCause cause)
     }
     if (!self.sampling) {
         if(self.sessionOnErrorSampling == NO){
+            [self updateUnsampledView:model];
             return YES;
         }else if(model.type == FTRUMDataError || model.type == FTRUMDataResourceError){
             long long timestamp = model.tm;
             self.context.sessionState.session_error_timestamp = timestamp;
             FTRUMViewHandler *lastViewHandler = (FTRUMViewHandler *)self.viewHandlers.lastObject;
             lastViewHandler.context.sessionState.session_error_timestamp = timestamp;
-            [self.rumDependencies.fatalErrorContext setLastSessionState:[self.context.sessionState copy]];
+            [self.rumDependencies.fatalErrorContext setLastSessionState:self.context.sessionState];
         }
     }
     NSString *contextVisitorID = model.type == FTRUMDataWebViewJSBData ? nil : [FTVisitorIDManager sharedInstance].snapshot.value;
@@ -364,11 +384,12 @@ static NSString *FTRUMSessionStartReasonForCause(FTRUMSessionRenewalCause cause)
     [self.viewHandlers addObject:viewHandler];
     return viewHandler;
 }
--(void)startView:(FTRUMDataModel *)model{
+-(FTRUMViewHandler *)startView:(FTRUMDataModel *)model{
     FTRUMViewHandler *viewHandler = [[FTRUMViewHandler alloc]initWithModel:(FTRUMViewModel *)model context:self.context rumDependencies:self.rumDependencies];
     viewHandler.previousViewMetrics = self.lastViewMetrics;
     self.lastViewMetrics = viewHandler.metrics;
     [self.viewHandlers addObject:viewHandler];
+    return viewHandler;
 }
 - (FTRUMSessionRenewalCause)renewalCauseAtTime:(NSDate *)eventTime{
     NSDate *effectiveTime = [eventTime compare:self.lastInteractionTime] == NSOrderedAscending
@@ -397,6 +418,25 @@ static NSString *FTRUMSessionStartReasonForCause(FTRUMSessionRenewalCause cause)
     FTRUMWriteData *writeData = [[FTRUMWriteData alloc] initWithSource:data.measurement tags:tags fields:fields
         context:context customTagKeys:[NSSet set] customFieldKeys:data.customFieldKeys ?: [NSSet set] time:data.tm];
     [self.rumDependencies.writer writeRUMData:writeData];
+}
+- (void)updateUnsampledView:(FTRUMDataModel *)model {
+    if (model.type == FTRUMDataViewStart) {
+        FTRUMViewModel *view = (FTRUMViewModel *)model;
+        FTRUMViewModel *page = [[FTRUMViewModel alloc] initWithViewID:view.view_id
+                                                             viewName:view.view_name viewReferrer:view.view_referrer];
+        page.time = view.time;
+        page.loading_time = view.loading_time;
+        page.trackingType = view.trackingType;
+        self.unsampledView = page;
+    } else if (model.type == FTRUMDataViewStop &&
+               [self.unsampledView.view_id isEqualToString:((FTRUMViewModel *)model).view_id]) {
+        self.unsampledView = nil;
+    } else if (model.type == FTRUMDataViewUpdateLoadingTime) {
+        self.unsampledView.loading_time = ((FTRUMViewLoadingModel *)model).duration;
+    }
+}
+- (NSString *)currentViewLifecycleID {
+    return self.unsampledView.view_id ?: self.activeViewHandler.lifecycleViewID;
 }
 -(NSString *)getCurrentViewID{
     FTRUMViewHandler *view = (FTRUMViewHandler *)[self.viewHandlers lastObject];

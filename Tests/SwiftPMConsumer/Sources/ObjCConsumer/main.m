@@ -5,6 +5,13 @@ int main(void) {
         [FTLog enableCrashMonitorLog:YES];
         FTSDKConfig *config = [[FTSDKConfig alloc] initWithDatakitUrl:@"https://example.com"];
         FTRumConfig *rum = [[FTRumConfig alloc] initWithAppid:@"app"];
+        rum.rumMetrics = FTRumMetricStability | FTRumMetricActive | FTRumMetricVital;
+        FTMetricsConfig *metrics = [FTMetricsConfig new];
+        metrics.rumLinkKeys = @[@"app_id", @"version"];
+        if ([FTSDKAgent isInitialized]) {
+            [[FTSDKAgent sharedInstance] startMetricsWithConfigOptions:metrics];
+            [[FTMetrics sharedInstance] addMetricCount:@"business" fieldName:@"share"];
+        }
         rum.nextViewActionPredicate = [[FTRUMTimeBasedNextViewActionPredicate alloc] initWithMaxTimeNs:5000000000LL];
         rum.networkSettledResourcePredicate = [[FTRUMTimeBasedNetworkSettledPredicate alloc] initWithThresholdNs:200000000];
         rum.nextViewActionPredicate = nil;

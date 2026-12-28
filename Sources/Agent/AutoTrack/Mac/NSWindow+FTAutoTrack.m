@@ -23,9 +23,9 @@
 #import "NSWindow+FTAutoTrack.h"
 #import "FTAutoTrackProtocol.h"
 #import "FTSwizzler.h"
-#import "FTConstants.h"
+#import "NSDate+FTUtil.h"
 #import <objc/runtime.h>
-#import "FTGlobalRumManager.h"
+#import "FTAutoTrackHandler.h"
 #import "FTAutoTrack.h"
 @implementation NSWindow (FTAutoTrack)
 #pragma mark - Rum Data -
@@ -76,31 +76,37 @@ static char *viewControllerUUID = "viewControllerUUID";
     self.datakit_viewLoadStartTime = [NSDate date];
     return win;
 }
+// Refocusing a window reuses its cached duration without repeating the first-key event.
+- (void)datakit_recordFirstKeyAtDate:(NSDate *)date {
+    NSDate *start = self.datakit_viewLoadStartTime;
+    if (!start) return;
+    self.datakit_viewLoadStartTime = nil;
+    int64_t duration = (int64_t)([date timeIntervalSinceDate:start] * NSEC_PER_SEC);
+    if ([self isKindOfClass:NSPanel.class] && ((NSPanel *)self).becomesKeyOnlyIfNeeded) {
+        duration = 0;
+    }
+    self.datakit_loadDuration = @(duration);
+    void (^onFirstKey)(int64_t, int64_t) = [FTAutoTrackHandler sharedInstance].onWindowFirstKey;
+    if (onFirstKey && duration > 0) {
+        onFirstKey(duration, date.ft_nanosecondTimeStamp);
+    }
+}
 -(void)datakit_becomeKeyWindow{
     [self datakit_becomeKeyWindow];
-    //window
-    //Record the time difference between init - keyWindow as window display loading duration
-    //Only record the first time becoming keyWindow
-    if(self.datakit_viewLoadStartTime){
-        self.datakit_loadDuration = @((long long)([[NSDate date] timeIntervalSinceDate:self.datakit_viewLoadStartTime] * 1000000000.0));
+    id<FTRumDatasProtocol> delegate = [FTAutoTrack sharedInstance].viewDelegate;
+    if (!delegate) {
         self.datakit_viewLoadStartTime = nil;
-        if([self isKindOfClass:NSPanel.class]){
-            NSPanel *panel = (NSPanel *)self;
-            if(panel.becomesKeyOnlyIfNeeded){
-                self.datakit_loadDuration = @0;
-            }
-        }
+        return;
+    }
+    if (self.datakit_viewLoadStartTime) {
+        [self datakit_recordFirstKeyAtDate:NSDate.date];
     }
     self.datakit_viewUUID = [NSUUID UUID].UUIDString;
-    if([FTAutoTrack sharedInstance].addRumDatasDelegate){
-        if([self.datakit_loadDuration intValue]>0){
-            if( [[FTAutoTrack sharedInstance].addRumDatasDelegate respondsToSelector:@selector(onCreateView:loadTime:)]){
-                [[FTAutoTrack sharedInstance].addRumDatasDelegate onCreateView:self.datakit_windowName loadTime:self.datakit_loadDuration];
-            }
-        }
-        if( [[FTAutoTrack sharedInstance].addRumDatasDelegate respondsToSelector:@selector(startViewWithName:)]){
-            [[FTAutoTrack sharedInstance].addRumDatasDelegate startViewWithName:self.datakit_windowName];
-        }
+    if (self.datakit_loadDuration.longLongValue > 0 && [delegate respondsToSelector:@selector(onCreateView:loadTime:)]) {
+        [delegate onCreateView:self.datakit_windowName loadTime:self.datakit_loadDuration];
+    }
+    if ([delegate respondsToSelector:@selector(startViewWithName:)]) {
+        [delegate startViewWithName:self.datakit_windowName];
     }
 }
 -(void)datakit_resignKeyWindow{
@@ -108,8 +114,9 @@ static char *viewControllerUUID = "viewControllerUUID";
     if([self isKindOfClass:NSClassFromString(@"NSPopupMenuWindow")]){
         return;
     }
-    if([FTAutoTrack sharedInstance].addRumDatasDelegate && [[FTAutoTrack sharedInstance].addRumDatasDelegate respondsToSelector:@selector(stopView)]){
-        [[FTAutoTrack sharedInstance].addRumDatasDelegate stopView];
+    id<FTRumDatasProtocol> delegate = [FTAutoTrack sharedInstance].viewDelegate;
+    if ([delegate respondsToSelector:@selector(stopView)]) {
+        [delegate stopView];
     }
 }
 @end

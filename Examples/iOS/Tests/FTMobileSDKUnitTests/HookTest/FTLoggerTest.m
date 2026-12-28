@@ -200,6 +200,31 @@ static long long FTWebViewLogTestNanosecondTime;
     XCTAssertEqualObjects(mapped.status, @"info");
     XCTAssertEqual(mapped.time, fallbackTime);
 }
+- (void)testQueuedLogsDoNotCrossLoggerRestart {
+    FTLogger *logger = FTLogger.sharedInstance;
+    FTLoggerConfig *config = [[FTLoggerConfig alloc] init];
+    config.enableCustomLog = YES;
+    config.enableWebViewLog = YES;
+    config.enableLinkRumData = NO;
+    config.sampleRate = 100;
+    [logger startWithLoggerConfig:config writer:self];
+    dispatch_queue_t queue = logger.loggerQueue;
+    dispatch_suspend(queue);
+    @try {
+        [logger info:@"previous" property:nil];
+        [logger logWebViewEvent:@{@"message":@"previous web"} linkToNativeRum:NO];
+        [logger shutDown];
+        [logger startWithLoggerConfig:config writer:self];
+    } @finally {
+        dispatch_resume(queue);
+    }
+    [logger syncProcess];
+    XCTAssertNil(self.lastLogFields);
+    [logger info:@"current" property:nil];
+    [logger syncProcess];
+    XCTAssertEqualObjects(self.lastLogFields[FT_KEY_MESSAGE], @"current");
+}
+
 - (void)testWebViewLogFallbackTimeIsCapturedBeforeAsynchronousMapping {
     FTLoggerConfig *config = [[FTLoggerConfig alloc] init];
     config.enableWebViewLog = YES;

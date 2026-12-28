@@ -22,8 +22,12 @@
 #import "FTErrorDataProtocol.h"
 #import "FTRUMDataWriteProtocol.h"
 #import "FTIssueDataProvider.h"
+#import "FTFatalErrorContext.h"
 
 NS_ASSUME_NONNULL_BEGIN
+
+/// Delivered once per unique report on the recovery queue before RUM filtering and completion.
+typedef void (^FTCrashRecoveryHandler)(FTFatalErrorContextModel *context, int64_t occurredAtNanoseconds);
 
 /// Crash collection tool
 @interface FTCrash : NSObject
@@ -74,8 +78,11 @@ NS_ASSUME_NONNULL_BEGIN
                     writer:(id<FTRUMDataWriteProtocol>)writer
        enableMonitorMemory:(BOOL)memory
           enableMonitorCpu:(BOOL)cpu
-         issueDataProvider:(nullable FTIssueDataProvider)issueDataProvider;
+         issueDataProvider:(nullable FTIssueDataProvider)issueDataProvider
+           recoveryHandler:(nullable FTCrashRecoveryHandler)handler;
 
+/// Publish only snapshots belonging to the current RUM installation.
+- (void)observeContext:(FTFatalErrorContext *)context initialInfo:(NSDictionary *)initialInfo;
 + (void)clearIssueDataProvider;
 /** Reinstalls enabled exception and signal handlers after the initial crash monitor installation. */
 + (void)reinstallHandlers;

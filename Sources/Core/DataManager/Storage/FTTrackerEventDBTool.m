@@ -9,9 +9,11 @@
 #import "FTDiagnosticsBridge.h"
 #import "FTTrackerEventDBTool.h"
 #import "ZY_FMDB.h"
+#import <sqlite3.h>
 #import "FTRecordModel.h"
 #import "FTInnerLog.h"
 #import "FTConstants.h"
+#import "FTInternalConstants.h"
 #import "FTSDKCompat.h"
 static NSString * const FT_DB_REMOTE_FILTER_CHECKED = @"remote_filter_checked";
 static NSInteger const FT_DB_AUTO_VACUUM_INCREMENTAL = 2;
@@ -19,11 +21,57 @@ static NSInteger const FT_DB_AUTO_VACUUM_INCREMENTAL = 2;
 @property (nonatomic, strong) NSString *dbPath;
 @property (nonatomic, strong) ZY_FMDatabaseQueue *dbQueue;
 @property (nonatomic, assign) BOOL incrementalAutoVacuumEnabled;
+/// Reuse the pressure check only on the same unchanged SQLite connection.
+@property (nonatomic, weak) ZY_FMDatabase *cacheSizeDatabase;
+@property (nonatomic) int cacheSizeRevision;
+@property (nonatomic) long long cachedProtectedBytes;
+@property (nonatomic) long long protectedPageBytes;
+/// Log may only evict older Log rows, so its remaining pages include RUM and Metric.
+@property (nonatomic) long long nonLogPageBytes;
 
 @end
 @implementation FTTrackerEventDBTool
 static FTTrackerEventDBTool *dbTool = nil;
 static dispatch_once_t onceToken;
+static dispatch_queue_t storageQueue;
+static NSMutableArray<dispatch_block_t> *pendingLifecycle;
+
++ (void)initialize {
+    if (self == FTTrackerEventDBTool.class) {
+        storageQueue = dispatch_queue_create("com.ft.storage", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(storageQueue, &storageQueue, &storageQueue, NULL);
+    }
+}
+
+// Never wait for SQLite on lifecycle callbacks. A synchronous caller can also
+// run this work if all GCD workers are already waiting to access storage.
++ (void)enqueueStorageOperation:(dispatch_block_t)operation {
+    @synchronized (self) {
+        if (!pendingLifecycle) pendingLifecycle = [NSMutableArray array];
+        [pendingLifecycle addObject:[operation copy]];
+        if (pendingLifecycle.count > 1) return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [self performStorageOperation:^{}];
+    });
+}
+
++ (void)performStorageOperation:(dispatch_block_t)operation {
+    if (dispatch_get_specific(&storageQueue)) {
+        operation();
+        return;
+    }
+    dispatch_sync(storageQueue, ^{
+        NSArray *pending;
+        @synchronized (self) {
+            pending = pendingLifecycle;
+            pendingLifecycle = nil;
+        }
+        for (dispatch_block_t work in pending) work();
+        operation();
+    });
+}
+
 #pragma mark --Create database
 + (instancetype)sharedManager
 {
@@ -54,8 +102,8 @@ static dispatch_once_t onceToken;
         if (dbQueue) {
             dbTool = [[FTTrackerEventDBTool alloc]init];
             dbTool.dbPath = path;
-            FTInnerLogDebug(@"db path:%@",path);
             dbTool.dbQueue = dbQueue;
+            // Schema setup runs under dispatch_once before any storage caller can use the connection.
             [dbTool createTableWithEnableLimitWithDbSize:enableLimitWithDbSize];
         }
     });
@@ -115,7 +163,7 @@ static dispatch_once_t onceToken;
     }];
 }
 - (void)migrateEventTableIfNeeded{
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
+    [self.dbQueue inDatabase:^(ZY_FMDatabase *db){
         if (![self table:FT_DB_TRACE_EVENT_TABLE_NAME hasColumn:FT_DB_REMOTE_FILTER_CHECKED database:db]) {
             NSString *sqlStr = [NSString stringWithFormat:@"ALTER TABLE %@ ADD COLUMN %@ INTEGER DEFAULT 0",FT_DB_TRACE_EVENT_TABLE_NAME,FT_DB_REMOTE_FILTER_CHECKED];
             BOOL success = [db executeUpdate:sqlStr];
@@ -138,7 +186,7 @@ static dispatch_once_t onceToken;
     return hasColumn;
 }
 -(void)enableWAL{
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
+    [self.dbQueue inDatabase:^(ZY_FMDatabase *db){
         ZY_FMResultSet *set = [db executeQuery:@"PRAGMA journal_mode=WAL;"];
         [set close];
     }];
@@ -155,26 +203,70 @@ static dispatch_once_t onceToken;
     return success;
 }
 -(BOOL)insertItemsWithDatas:(NSArray<FTRecordModel*> *)items{
-    if(items.count>0){
-        __block BOOL needRollback = NO;
-        [[self dbQueue] inTransaction:^(ZY_FMDatabase *db, BOOL *rollback) {
-            [items enumerateObjectsUsingBlock:^(FTRecordModel *item, NSUInteger idx, BOOL * _Nonnull stop) {
-                NSString *sqlStr = [NSString stringWithFormat:@"INSERT INTO %@ ( tm , data , op , %@) VALUES (  ? , ? , ? , ? );",FT_DB_TRACE_EVENT_TABLE_NAME,FT_DB_REMOTE_FILTER_CHECKED];
-                if(![db executeUpdate:sqlStr,@(item.tm),item.data,item.op,@(item.remoteFilterChecked)]){
-                    *stop = YES;
-                    needRollback = YES;
+    return [self insertItemsWithDatas:items makeRoomFirst:NO eviction:nil];
+}
+- (BOOL)insertItemsWithDatas:(NSArray<FTRecordModel *> *)items
+               makeRoomFirst:(BOOL)makeRoomFirst
+                    eviction:(NSInteger (^)(int64_t beforeID))evict {
+    if (!items.count) return NO;
+    __block BOOL committed = NO, noSpace = NO;
+    [FTTrackerEventDBTool performStorageOperation:^{
+        // Keep storage ownership throughout. The policy issues SQL outside
+        // FMDB's non-reentrant block, on this same serialized connection.
+        __block BOOL began = NO, inserted = NO;
+        __block int64_t firstID = 0;
+        @try {
+            // A provisional row can split a page even if it is later deleted.
+            // Measure an exhausted database before any insert can change its layout.
+            if (makeRoomFirst && evict) {
+                [self.dbQueue inDatabase:^(ZY_FMDatabase *db) { began = [db beginTransaction]; }];
+                if (!began) return;
+                NSInteger removed = evict(LLONG_MAX);
+                if (removed == FTEvictionNoSpace) {
+                    noSpace = YES;
+                    [self rememberExhaustedPagesForLogOnly:[items.firstObject.op isEqualToString:FT_DATA_TYPE_LOGGING]];
                 }
+                if (removed < 0) return;
+            }
+            [self.dbQueue inDatabase:^(ZY_FMDatabase *db) {
+                if (!began) began = [db beginTransaction];
+                if (!began || !db.sqliteHandle || sqlite3_get_autocommit(db.sqliteHandle)) return;
+                NSString *sql = [NSString stringWithFormat:@"INSERT INTO %@ (tm, data, op, %@) VALUES (?, ?, ?, ?)",
+                                 FT_DB_TRACE_EVENT_TABLE_NAME, FT_DB_REMOTE_FILTER_CHECKED];
+                for (FTRecordModel *item in items) {
+                    if (![db executeUpdate:sql, @(item.tm), item.data, item.op, @(item.remoteFilterChecked)]) return;
+                    if (!firstID) firstID = db.lastInsertRowId;
+                }
+                inserted = YES;
+                if (!evict) committed = [db commit];
             }];
-            *rollback = needRollback;
-        }];
-        if ([FTDiagnosticsBridge enabled]) for (FTRecordModel *item in items) {
-            [FTDiagnosticsBridge record:needRollback ? @"discard" : @"storage_write" channel:item.op count:1
-                                  bytes:needRollback ? -1 : [item.data lengthOfBytesUsingEncoding:NSUTF8StringEncoding]
-                                 reason:needRollback ? @"sqlite_rollback" : @"sqlite_insert"];
+            if (!inserted || !evict) return;
+            NSInteger removed = evict(firstID);
+            noSpace = removed == FTEvictionNoSpace;
+            if (removed < 0) return;
+            [self.dbQueue inDatabase:^(ZY_FMDatabase *db) {
+                if (!db.sqliteHandle || sqlite3_get_autocommit(db.sqliteHandle)) return;
+                committed = [db commit];
+                if (committed) [self didEvictRows:removed channel:@"other" database:db];
+            }];
+        } @finally {
+            if (began && !committed) {
+                __block BOOL close = NO;
+                [self.dbQueue inDatabase:^(ZY_FMDatabase *db) {
+                    // A failed statement may already have rolled back the transaction.
+                    if (!db.sqliteHandle || sqlite3_get_autocommit(db.sqliteHandle)) return;
+                    if (![db rollback]) close = YES;
+                }];
+                if (close) [self.dbQueue close];
+            }
         }
-        return !needRollback;
+    }];
+    if ([FTDiagnosticsBridge enabled]) for (FTRecordModel *item in items) {
+        [FTDiagnosticsBridge record:committed ? @"storage_write" : @"discard" channel:item.op count:1
+                              bytes:committed ? [item.data lengthOfBytesUsingEncoding:NSUTF8StringEncoding] : -1
+                             reason:committed ? @"sqlite_insert" : (noSpace ? @"cache_policy" : @"sqlite_rollback")];
     }
-    return NO;
+    return committed;
 }
 -(NSArray *)getAllDatas{
     NSString* sql = [NSString stringWithFormat:@"SELECT * FROM %@ ORDER BY tm ASC  ;",FT_DB_TRACE_EVENT_TABLE_NAME];
@@ -228,11 +320,31 @@ static dispatch_once_t onceToken;
     }];
     return count;
 }
+- (BOOL)hasRecordsWithType:(NSString *)type {
+    __block BOOL found = NO;
+    [self zy_inDatabase:^(ZY_FMDatabase *db) {
+        NSString *sql = [NSString stringWithFormat:@"SELECT 1 FROM %@ WHERE op = ? LIMIT 1", FT_DB_TRACE_EVENT_TABLE_NAME];
+        ZY_FMResultSet *rows = [db executeQuery:sql, type];
+        found = [rows next];
+        [rows close];
+    }];
+    return found;
+}
+- (BOOL)hasUploadData {
+    __block BOOL found = NO;
+    [self zy_inDatabase:^(ZY_FMDatabase *db) {
+        NSString *sql = [NSString stringWithFormat:@"SELECT 1 FROM %@ WHERE op IN (?, ?, ?) LIMIT 1", FT_DB_TRACE_EVENT_TABLE_NAME];
+        ZY_FMResultSet *rows = [db executeQuery:sql, FT_DATA_TYPE_LOGGING, FT_DATA_TYPE_RUM, FT_DATA_TYPE_METRIC];
+        found = [rows next];
+        [rows close];
+    }];
+    return found;
+}
 - (NSInteger)getUploadDatasCount{
     __block NSInteger count =0;
     [self zy_inDatabase:^(ZY_FMDatabase *db){
-        NSString *sqlStr = [NSString stringWithFormat:@"SELECT count(*) as 'count' FROM %@ WHERE op = ? or op = ?", FT_DB_TRACE_EVENT_TABLE_NAME];
-        ZY_FMResultSet *set = [db executeQuery:sqlStr,FT_DATA_TYPE_LOGGING,FT_DATA_TYPE_RUM];
+        NSString *sqlStr = [NSString stringWithFormat:@"SELECT count(*) as 'count' FROM %@ WHERE op IN (?, ?, ?)", FT_DB_TRACE_EVENT_TABLE_NAME];
+        ZY_FMResultSet *set = [db executeQuery:sqlStr,FT_DATA_TYPE_LOGGING,FT_DATA_TYPE_RUM,FT_DATA_TYPE_METRIC];
         while ([set next]) {
             count= [set intForColumn:@"count"];
         }
@@ -253,65 +365,92 @@ static dispatch_once_t onceToken;
     }];
     return count;
 }
--(BOOL)deleteItemWithType:(NSString *)type identify:(NSString *)identify count:(NSInteger)count{
-    __block BOOL is;
-    __weak __typeof(self) weakSelf = self;
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
-        NSString *sqlStr = [NSString stringWithFormat:@"DELETE FROM %@ WHERE op = ? AND _id <= ? ;",FT_DB_TRACE_EVENT_TABLE_NAME];
-        is = [db executeUpdate:sqlStr,type,identify];
-        if(is && [FTDiagnosticsBridge enabled]) [FTDiagnosticsBridge record:@"storage_remove" channel:type count:db.changes bytes:-1 reason:@"upload_cleanup"];
-        if(is && weakSelf.incrementalAutoVacuumEnabled){
-            NSString *str = [NSString stringWithFormat:@"PRAGMA incremental_vacuum(%ld)", (long)count];
-            ZY_FMResultSet *set = [db executeQuery:str];
-            [set close];
-        }
+- (NSInteger)deleteUploadedRowsWithType:(NSString *)type recordIDs:(NSArray<NSString *> *)recordIDs {
+    if (!recordIDs.count) return 0;
+    // Use only SQLite integer IDs. A single statement stays atomic even for pages
+    // larger than the connection's bind variable limit.
+    NSMutableString *ids = [NSMutableString string];
+    for (NSString *identifier in recordIDs) {
+        long long rowID = identifier.longLongValue;
+        if (rowID <= 0) return -1;
+        if (ids.length) [ids appendString:@","];
+        [ids appendFormat:@"%lld", rowID];
+    }
+    NSString *sql = [NSString stringWithFormat:@"DELETE FROM %@ WHERE op = ? AND _id IN (%@)", FT_DB_TRACE_EVENT_TABLE_NAME, ids];
+    __block NSInteger count = -1;
+    [FTTrackerEventDBTool performStorageOperation:^{
+        [self.dbQueue inDatabase:^(ZY_FMDatabase *db) {
+            if (![db executeUpdate:sql, type]) return;
+            count = db.changes;
+            if ([FTDiagnosticsBridge enabled]) [FTDiagnosticsBridge record:@"storage_remove" channel:type count:count bytes:-1 reason:@"upload_cleanup"];
+            [self reclaimPagesForRemovedRows:count database:db];
+        }];
+        // A late HTTP response belongs to the quota currently tracking these rows.
+        if (count <= 0) return;
+        if ([type isEqualToString:FT_DATA_TYPE_LOGGING]) [self.quota uploadLogCount:count];
+        if ([type isEqualToString:FT_DATA_TYPE_RUM]) [self.quota uploadRUMCount:count];
     }];
-    return is;
+    return count;
 }
 -(BOOL)deleteDataWithType:(NSString *)type count:(NSInteger)count{
-    __block BOOL is;
-    __weak __typeof(self) weakSelf = self;
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
-        NSString *sqlStr = [NSString stringWithFormat:@"DELETE FROM %@ WHERE _id in (SELECT _id from '%@' WHERE  op = ? ORDER by _id ASC LIMIT ? )",FT_DB_TRACE_EVENT_TABLE_NAME,FT_DB_TRACE_EVENT_TABLE_NAME];
-        is = [db executeUpdate:sqlStr,type,@(count)];
-        if(is && [FTDiagnosticsBridge enabled]) [FTDiagnosticsBridge record:@"storage_remove" channel:type count:db.changes bytes:-1 reason:@"capacity_cleanup"];
-        if(is && weakSelf.incrementalAutoVacuumEnabled){
-            NSString *str = [NSString stringWithFormat:@"PRAGMA incremental_vacuum(%ld)", (long)count];
-            ZY_FMResultSet *set = [db executeQuery:str];
-            [set close];
-        }
+    return [self deleteOldestRowsWithType:type count:count beforeID:LLONG_MAX] >= 0;
+}
+- (NSInteger)deleteOldestRowsWithType:(NSString *)type count:(NSInteger)count beforeID:(int64_t)firstID {
+    __block NSInteger removed = -1;
+    [self zy_inDatabase:^(ZY_FMDatabase *db) {
+        NSString *sql = [NSString stringWithFormat:@"DELETE FROM %@ WHERE _id IN (SELECT _id FROM %@ WHERE op = ? AND _id < ? ORDER BY _id LIMIT ?)", FT_DB_TRACE_EVENT_TABLE_NAME, FT_DB_TRACE_EVENT_TABLE_NAME];
+        if (![db executeUpdate:sql, type, @(firstID), @(count)]) return;
+        removed = db.changes;
+        if (!db.isInTransaction) [self didEvictRows:removed channel:type database:db];
     }];
-    return is;
+    return removed;
+}
+- (void)didEvictRows:(NSInteger)count channel:(NSString *)channel database:(ZY_FMDatabase *)db {
+    if (count <= 0) return;
+    if ([FTDiagnosticsBridge enabled]) [FTDiagnosticsBridge record:@"storage_remove" channel:channel count:count bytes:-1 reason:@"capacity_cleanup"];
+    [self reclaimPagesForRemovedRows:count database:db];
+}
+- (void)reclaimPagesForRemovedRows:(NSInteger)count database:(ZY_FMDatabase *)db {
+    if (count <= 0 || !self.incrementalAutoVacuumEnabled) return;
+    ZY_FMResultSet *set = [db executeQuery:[NSString stringWithFormat:@"PRAGMA incremental_vacuum(%ld)", (long)count]];
+    [set close];
 }
 -(BOOL)deleteDataWithCount:(NSInteger)count{
     __block BOOL is;
-    __weak __typeof(self) weakSelf = self;
     [self zy_inDatabase:^(ZY_FMDatabase *db){
         NSString *sqlStr = [NSString stringWithFormat:@"DELETE FROM %@ WHERE _id in (SELECT _id from '%@' ORDER by _id ASC LIMIT ?)",FT_DB_TRACE_EVENT_TABLE_NAME,FT_DB_TRACE_EVENT_TABLE_NAME];
         is = [db executeUpdate:sqlStr,@(count)];
-        if(is && [FTDiagnosticsBridge enabled]) [FTDiagnosticsBridge record:@"storage_remove" channel:@"other" count:db.changes bytes:-1 reason:@"capacity_cleanup"];
-        if(is && weakSelf.incrementalAutoVacuumEnabled){
-            NSString *str = [NSString stringWithFormat:@"PRAGMA incremental_vacuum(%ld)", (long)count];
-            ZY_FMResultSet *set = [db executeQuery:str];
-            [set close];
-        }
+        if (is) [self didEvictRows:db.changes channel:@"other" database:db];
     }];
     return is;
 }
--(BOOL)deleteUploadDataWithCount:(NSInteger)count{
-    __block BOOL is;
-    __weak __typeof(self) weakSelf = self;
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
-        NSString *sqlStr = [NSString stringWithFormat:@"DELETE FROM %@ WHERE _id in (SELECT _id from '%@' WHERE op = ? or op = ? ORDER by _id ASC LIMIT ?)",FT_DB_TRACE_EVENT_TABLE_NAME,FT_DB_TRACE_EVENT_TABLE_NAME];
-        is = [db executeUpdate:sqlStr,FT_DATA_TYPE_LOGGING,FT_DATA_TYPE_RUM,@(count)];
-        if(is && [FTDiagnosticsBridge enabled]) [FTDiagnosticsBridge record:@"storage_remove" channel:@"other" count:db.changes bytes:-1 reason:@"capacity_cleanup"];
-        if(is && weakSelf.incrementalAutoVacuumEnabled){
-            NSString *str = [NSString stringWithFormat:@"PRAGMA incremental_vacuum(%ld)", (long)count];
-            ZY_FMResultSet *set = [db executeQuery:str];
-            [set close];
+- (NSCountedSet<NSString *> *)deleteOldestUploadRows:(NSInteger)count beforeID:(int64_t)firstID cursor:(int64_t *)cursor {
+    __block NSCountedSet *removed = nil;
+    [self zy_inDatabase:^(ZY_FMDatabase *db) {
+        // Inspect only the batch being evicted, on the same connection as the delete.
+        NSString *query = [NSString stringWithFormat:@"SELECT _id, op FROM %@ WHERE op IN (?, ?, ?) AND _id > ? AND _id < ? ORDER BY _id LIMIT ?", FT_DB_TRACE_EVENT_TABLE_NAME];
+        ZY_FMResultSet *rows = [db executeQuery:query, FT_DATA_TYPE_LOGGING, FT_DATA_TYPE_RUM, FT_DATA_TYPE_METRIC, @(*cursor), @(firstID), @(count)];
+        if (!rows) return;
+        NSError *error = nil;
+        NSCountedSet *types = [NSCountedSet set];
+        long long lastID = 0;
+        while ([rows nextWithError:&error]) {
+            lastID = [rows longLongIntForColumn:@"_id"];
+            [types addObject:[rows stringForColumn:@"op"]];
         }
+        [rows close];
+        if (error) return;
+        if (!types.count) {
+            removed = types;
+            return;
+        }
+        NSString *sql = [NSString stringWithFormat:@"DELETE FROM %@ WHERE op IN (?, ?, ?) AND _id > ? AND _id <= ?", FT_DB_TRACE_EVENT_TABLE_NAME];
+        if (![db executeUpdate:sql, FT_DATA_TYPE_LOGGING, FT_DATA_TYPE_RUM, FT_DATA_TYPE_METRIC, @(*cursor), @(lastID)]) return;
+        *cursor = lastID;
+        removed = types;
+        if (!db.isInTransaction) [self didEvictRows:db.changes channel:@"other" database:db];
     }];
-    return is;
+    return removed;
 }
 -(BOOL)deleteAllDatas{
     __block BOOL is;
@@ -350,25 +489,65 @@ static dispatch_once_t onceToken;
     return is;
 }
 - (BOOL)updateDatasWithType:(NSString *)type toType:(NSString *)toType toTime:(long long)toTime{
-    __block BOOL is;
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
-        NSString *sqlStr = [NSString stringWithFormat:@"UPDATE %@ SET op = ?  WHERE  tm <= ?  AND op = ?",FT_DB_TRACE_EVENT_TABLE_NAME];
-        is = [db executeUpdate:sqlStr,toType,@(toTime),type];
-    }];
-    return is;
+    return [self updateDatasWithType:type toType:toType fromTime:LLONG_MIN toTime:toTime];
 }
 - (BOOL)updateDatasWithType:(NSString *)type toType:(NSString *)toType fromTime:(long long)fromTime toTime:(long long)toTime{
-    __block BOOL is;
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
-        NSString *sqlStr = [NSString stringWithFormat:@"UPDATE %@ SET op = ?  WHERE tm >= ? AND tm <= ?  AND op = ?",FT_DB_TRACE_EVENT_TABLE_NAME];
-        is = [db executeUpdate:sqlStr,toType,@(fromTime),@(toTime),type];
+    __block BOOL success = NO;
+    [FTTrackerEventDBTool performStorageOperation:^{
+        __block NSInteger changed = 0;
+        [self.dbQueue inDatabase:^(ZY_FMDatabase *db) {
+            NSString *sql = [NSString stringWithFormat:@"UPDATE %@ SET op = ? WHERE tm BETWEEN ? AND ? AND op = ?", FT_DB_TRACE_EVENT_TABLE_NAME];
+            success = [db executeUpdate:sql, toType, @(fromTime), @(toTime), type];
+            if (success) changed = db.changes;
+        }];
+        if (changed && [type isEqualToString:FT_DATA_TYPE_RUM_CACHE] && [toType isEqualToString:FT_DATA_TYPE_RUM]) {
+            [self.quota didPromoteRUMCount:changed];
+        }
     }];
-    return is;
+    return success;
 }
 - (void)close{
-    [[self dbQueue] close];
+    [FTTrackerEventDBTool performStorageOperation:^{ [self.dbQueue close]; }];
 }
 static long pageSize = 0;
+- (BOOL)protectedCacheBlocksBytes:(long long)bytes limit:(long long)limit logOnly:(BOOL)logOnly {
+    __block BOOL blocked = NO;
+    [self zy_inDatabase:^(ZY_FMDatabase *db) {
+        if (!db.sqliteHandle) return;
+        int revision = sqlite3_total_changes(db.sqliteHandle);
+        if (self.cacheSizeDatabase != db || self.cacheSizeRevision != revision) {
+            self.cacheSizeDatabase = nil;
+            self.protectedPageBytes = 0;
+            self.nonLogPageBytes = 0;
+            NSString *sql = [NSString stringWithFormat:@"SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) FROM %@ WHERE op = ?", FT_DB_TRACE_EVENT_TABLE_NAME];
+            ZY_FMResultSet *rows = [db executeQuery:sql, FT_DATA_TYPE_RUM_CACHE];
+            if ([rows next]) {
+                self.cachedProtectedBytes = [rows longLongIntForColumnIndex:0];
+                self.cacheSizeDatabase = db;
+                self.cacheSizeRevision = revision;
+            }
+            [rows close];
+            if (!self.cacheSizeDatabase) return;
+        }
+        // Free space on existing pages can fit a smaller batch. Do not add its bytes to page usage.
+        blocked = self.protectedPageBytes >= limit || (logOnly && self.nonLogPageBytes >= limit)
+            || self.cachedProtectedBytes + bytes >= limit;
+    }];
+    return blocked;
+}
+
+// Only a pre-insert attempt that exhausted all eligible rows can establish
+// this limit. SQLite counts rolled-back changes and ROLLBACK keeps the revision.
+- (void)rememberExhaustedPagesForLogOnly:(BOOL)logOnly {
+    long long bytes = [self checkDatabaseSize];
+    [self.dbQueue inDatabase:^(ZY_FMDatabase *db) {
+        if (self.cacheSizeDatabase != db || !db.sqliteHandle || sqlite3_get_autocommit(db.sqliteHandle)) return;
+        self.cacheSizeRevision = sqlite3_total_changes(db.sqliteHandle);
+        if (logOnly) self.nonLogPageBytes = bytes;
+        else self.protectedPageBytes = bytes;
+    }];
+}
+
 - (long long)checkDatabaseSize {
     __block long long actualUsedSize = -1;
     [self zy_inDatabase:^(ZY_FMDatabase *db){
@@ -406,7 +585,7 @@ static long pageSize = 0;
 }
 - (BOOL)zy_isExistTable:(NSString *)tableName{
     __block NSInteger count = 0;
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
+    [self.dbQueue inDatabase:^(ZY_FMDatabase *db){
         ZY_FMResultSet *set = [db executeQuery:@"SELECT count(*) as 'count' FROM sqlite_master "
                                "WHERE type ='table' and name = ?", tableName];
         while([set next]) {
@@ -418,8 +597,8 @@ static long pageSize = 0;
     return count > 0;
 }
 - (void)zy_inDatabase:(void (^)(ZY_FMDatabase *db))block{
-    [[self dbQueue] inDatabase:^(ZY_FMDatabase *db) {
-        block(db);
+    [FTTrackerEventDBTool performStorageOperation:^{
+        [self.dbQueue inDatabase:block];
     }];
 }
 
@@ -435,7 +614,7 @@ static long pageSize = 0;
 
 - (BOOL)enableIncrementalAutoVacuum{
     __block BOOL is;
-    [self zy_inDatabase:^(ZY_FMDatabase *db){
+    [self.dbQueue inDatabase:^(ZY_FMDatabase *db){
         is = [db executeUpdate:@"PRAGMA auto_vacuum = INCREMENTAL"];
         NSInteger mode = [self autoVacuumModeWithDatabase:db];
         self.incrementalAutoVacuumEnabled = mode == FT_DB_AUTO_VACUUM_INCREMENTAL;

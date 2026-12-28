@@ -45,6 +45,7 @@
 #import "FTIDFVProvider.h"
 #import "FTNetworkConnectivity.h"
 #import "FTFatalErrorContext.h"
+#import "FTRUMContext.h"
 @interface FTPresetProperty (Testing)
 - (FTUserInfo *)userInfo;
 - (void)connectivityChanged:(BOOL)connected typeDescription:(NSString *)typeDescription;
@@ -1316,8 +1317,23 @@ static void FTPropertyTestAssertMissingKeys(XCTestCase *testCase, NSDictionary *
     XCTAssertEqualObjects(legacy.tags, snapshot.tags);
     XCTAssertEqualObjects(legacy.customKeys, snapshot.customKeys);
 }
+- (void)testUnsampledFatalContextPersistsOnlyIncidentFacts {
+    FTFatalErrorContextModel *model = [[FTFatalErrorContextModel alloc] initWithAppState:@"run"
+        lastSessionState:nil lastViewContext:@{@"view_id":@"A"}
+        dynamicContext:@{FT_VISITOR_ID:@"visitor"} globalAttributes:@{@"custom":@1}
+        errorMonitorInfo:@{@"memory":@3}];
+    model.metricTags = @{@"app_id":@"app"};
+    model.metricFreezeThresholdNs = 250000000;
+    NSDictionary *expected = @{@"appState":@"run", @"metricTags":@{@"app_id":@"app"},
+                               @"metricFreezeThresholdNs":@250000000};
+    XCTAssertEqualObjects(model.toDictionary, expected);
+    FTFatalErrorContextModel *restored = [[FTFatalErrorContextModel alloc] initWithDict:expected];
+    XCTAssertNil(restored.lastSessionState);
+    XCTAssertEqualObjects(restored.toDictionary, expected);
+}
 - (void)testFatalContextReusesManagedVisitorUntilPresetOrVisitorChanges {
     FTFatalErrorContext *context = [[FTFatalErrorContext alloc] initWithErrorInfoProvider:nil];
+    [context setLastSessionState:[[FTRUMContext alloc] initWithSampleRate:100 sessionOnErrorSampleRate:0 appId:@"app"].sessionState];
     FTRUMPropertySnapshot *preset = [[FTRUMPropertySnapshot alloc] initWithTags:@{@"custom": @1}
         customKeys:[NSSet setWithObject:@"custom"]];
     NSMutableString *visitor = [@"event-visitor" mutableCopy];
@@ -1348,7 +1364,8 @@ static void FTPropertyTestAssertMissingKeys(XCTestCase *testCase, NSDictionary *
     FTRUMPropertySnapshot *dynamic = [[FTRUMPropertySnapshot alloc] initWithTags:@{@"dynamic": @2}
         customKeys:[NSSet setWithObject:@"dynamic"]];
     FTFatalErrorContextModel *model = [[FTFatalErrorContextModel alloc] initWithAppState:@"run"
-        lastSessionState:nil lastViewContext:nil dynamicPropertySnapshot:dynamic globalPropertySnapshot:global
+        lastSessionState:[[FTRUMContext alloc] initWithSampleRate:100 sessionOnErrorSampleRate:0 appId:@"app"].sessionState
+        lastViewContext:nil dynamicPropertySnapshot:dynamic globalPropertySnapshot:global
         errorMonitorInfo:@{@"memory": @3}];
     XCTAssertTrue(model.globalPropertySnapshot == global);
     XCTAssertTrue(model.dynamicPropertySnapshot == dynamic);

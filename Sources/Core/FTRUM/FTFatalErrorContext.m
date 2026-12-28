@@ -93,11 +93,21 @@ static BOOL FTObjectIsEqual(id a, id b) {
     if (self) {
         _dynamicContext = dynamicContext;
         _globalAttributes = globalAttributes;
+        if ([dict[@"metricTags"] isKindOfClass:NSDictionary.class]) _metricTags = [dict[@"metricTags"] copy];
+        if ([dict[@"metricFreezeThresholdNs"] isKindOfClass:NSNumber.class])
+            _metricFreezeThresholdNs = [dict[@"metricFreezeThresholdNs"] longLongValue];
     }
     return self;
 }
 - (NSDictionary *)toDictionary {
     NSMutableDictionary *dict = [NSMutableDictionary new];
+    dict[@"metricTags"] = self.metricTags;
+    if (self.metricFreezeThresholdNs > 0) dict[@"metricFreezeThresholdNs"] = @(self.metricFreezeThresholdNs);
+    if (!self.lastSessionState) {
+        // Unsampled incidents need no view, customer context or session identity.
+        dict[@"appState"] = self.appState;
+        return [dict copy];
+    }
     dict[@"globalCustomKeys"] = self.globalPropertySnapshot.customKeys.allObjects ?: @[];
     dict[@"dynamicCustomKeys"] = self.dynamicPropertySnapshot.customKeys.allObjects ?: @[];
     [dict setValue:self.lastViewContext forKey:@"lastViewContext"];
@@ -154,16 +164,20 @@ static BOOL FTObjectIsEqual(id a, id b) {
     });
 }
 -(void)setLastSessionState:(FTRUMSessionState *)lastSessionState{
+    FTRUMSessionState *snapshot = [lastSessionState copy];
     dispatch_async(self.queue, ^{
-          @try {
-              if (!FTObjectIsEqual(self.lastSessionState,lastSessionState)) {
-                  self->_lastSessionState = lastSessionState;
-                  [self triggerChangeCallbackIfNeeded];
-              }
-          } @catch (NSException *exception) {
-              FTInnerLogError(@"setLastSessionState exception: %@", exception);
-          }
-      });
+        @try {
+            if (FTObjectIsEqual(self.lastSessionState, snapshot)) return;
+            // Publish the session and its View together. Same-session error updates keep the View.
+            if (!FTObjectIsEqual(self.lastSessionState.session_id, snapshot.session_id)) {
+                self->_lastViewContext = nil;
+            }
+            self->_lastSessionState = snapshot;
+            [self triggerChangeCallbackIfNeeded];
+        } @catch (NSException *exception) {
+            FTInnerLogError(@"setLastSessionState exception: %@", exception);
+        }
+    });
 }
 -(void)setErrorMonitorInfo:(NSDictionary *)errorMonitorInfo{
     dispatch_async(self.queue, ^{
@@ -224,28 +238,31 @@ static BOOL FTObjectIsEqual(id a, id b) {
                                                        lastViewContext:self.lastViewContext
                                                dynamicPropertySnapshot:self.dynamicPropertySnapshot
                                                 globalPropertySnapshot:self.globalPropertySnapshot
-                                                      errorMonitorInfo:[self.provider errorMonitorInfo]];
+                                                      errorMonitorInfo:self.lastSessionState ? [self.provider errorMonitorInfo] : nil];
+            model.metricTags = self.metricTags;
+            model.metricFreezeThresholdNs = self.metricFreezeThresholdNs;
         } @catch (NSException *exception) {
             FTInnerLogError(@"currentContextModel exception: %@", exception);
         }
     });
     return model;
 }
+- (void)publishCurrentContext {
+    dispatch_async(self.queue, ^{ [self triggerChangeCallbackIfNeeded]; });
+}
 // call in async queue
 - (void)triggerChangeCallbackIfNeeded{
     @try {
-        // when lastSessionContext is nil, session not sampled
-        if (!self.lastSessionState) return;
-        
-        if (self.onChange) {
+        FTCrashContextChange publish = self.onChange;
+        if (publish) {
             FTFatalErrorContextModel *model = [[FTFatalErrorContextModel alloc] initWithAppState:self.appState
                                                                                 lastSessionState:self.lastSessionState
                                                                                  lastViewContext:self.lastViewContext
                                                                          dynamicPropertySnapshot:self.dynamicPropertySnapshot
                                                                           globalPropertySnapshot:self.globalPropertySnapshot
                                                                                 errorMonitorInfo:self.errorMonitorInfo];
-            NSDictionary *contextDict = [model toDictionary];
-            self.onChange(contextDict);
+            model.metricTags = self.metricTags;
+            publish([model toDictionary]);
         }
     } @catch (NSException *exception) {
         FTInnerLogError(@"triggerChangeCallbackIfNeeded exception: %@", exception);

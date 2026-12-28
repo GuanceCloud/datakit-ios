@@ -30,12 +30,21 @@
 #import "NSString+FTAdd.h"
 #import "FTRemoteConfigError.h"
 
-static NSString *const kFTRemoteConfigUserDefaultsKey = @"FT_REMOTE_CONFIG";
-static NSString *const kFTRemoteConfigLastFetchedTimeKey = @"FT_REMOTE_CONFIG_LAST_FETCHED_TIME";
+static NSString *const kFTRemoteConfigCacheKey = @"FT_REMOTE_CONFIG_CACHE";
+static NSString *const kFTRemoteConfigCacheModelKey = @"model";
+static NSString *const kFTRemoteConfigCacheTimeKey = @"fetchedAt";
+static NSString *const kFTRemoteConfigLegacyModelKey = @"FT_REMOTE_CONFIG";
+static NSString *const kFTRemoteConfigLegacyTimeKey = @"FT_REMOTE_CONFIG_LAST_FETCHED_TIME";
 
 @interface FTRemoteConfigManager()<FTAppLifeCycleDelegate>
-@property (atomic, assign) BOOL isFetching;
-@property (atomic, assign) NSTimeInterval lastRequestTimeInterval;
+// Guard admission, publication and shutdown with @synchronized(self).
+// The request owns the fetch slot from before task creation through delegate delivery.
+@property (nonatomic, strong) FTRemoteConfigurationRequest *currentRequest;
+@property (nonatomic, strong) NSURLSessionDataTask *task;
+@property (nonatomic, assign) NSTimeInterval lastRequestTimeInterval;
+// Enqueue commits under the manager lock. The queue writes defaults without it.
+@property (nonatomic, strong, readonly) dispatch_queue_t cacheQueue;
+@property (nonatomic, copy) NSDictionary<NSString *, id> *pendingCache;
 @property (nonatomic, assign) BOOL enable;
 @property (nonatomic, assign) int updateInterval;
 @property (nonatomic, strong) FTRemoteConfigModel *lastRemoteModel;
@@ -56,11 +65,10 @@ static dispatch_once_t onceToken;
     return sharedManager;
 }
 
--(instancetype)init{
+- (instancetype)init {
     self = [super init];
     if (self) {
-        _isFetching = NO;
-        _enable = NO;
+        _cacheQueue = dispatch_queue_create("com.ft.remote-config.cache", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -68,99 +76,99 @@ static dispatch_once_t onceToken;
 #pragma mark - Configuration
 
 - (void)enable:(BOOL)enable updateInterval:(int)updateInterval remoteConfigFetchCompletionBlock:(FTRemoteConfigFetchCompletionBlock)fetchCompletionBlock{
-    _enable = enable;
-    _updateInterval = updateInterval;
-    self.fetchCompletionBlock = fetchCompletionBlock;
-    if (enable) {
-        FTRemoteConfigModel *cachedModel = [[FTRemoteConfigModel alloc]initWithDict:[self getLastFetchedRemoteConfig]];
-        self.lastRemoteModel = [cachedModel modelByNormalizingSamplingWithPreviousModel:nil includeRawContext:YES];
-        self.lastRequestTimeInterval = [self getLastFetchedTime];
-        [[FTAppLifeCycle sharedInstance] addAppLifecycleDelegate:self];
+    if (!enable) {
+        [self shutDown];
+        return;
+    }
+    @synchronized (self) {
+        _enable = YES;
+        _updateInterval = updateInterval;
+        self.fetchCompletionBlock = fetchCompletionBlock;
+        NSDictionary *snapshot = [self cacheSnapshot];
+        FTRemoteConfigModel *cachedModel = [[FTRemoteConfigModel alloc] initWithDict:snapshot[kFTRemoteConfigCacheModelKey]];
+        _lastRemoteModel = [cachedModel modelByNormalizingSamplingWithPreviousModel:nil includeRawContext:YES];
+        _lastRequestTimeInterval = [snapshot[kFTRemoteConfigCacheTimeKey] doubleValue];
+    }
+    [[FTAppLifeCycle sharedInstance] addAppLifecycleDelegate:self];
+}
+
+- (BOOL)isFetching {
+    @synchronized (self) {
+        return _currentRequest != nil;
     }
 }
 
 #pragma mark - Public API
-/// SDK Inner API
-- (void)innerUpdateRemoteConfig{
-    if (!self.enable){
-        return;
-    }
-    if([[FTNetworkInfoManager sharedInstance] isNetworkConfiguredForRemote]) {
-        FTInnerLogDebug(@"[remote-config] innerUpdateRemoteConfig start");
-        if([self validateRemoteConfigRequestWithMinimumInterval:self.updateInterval completion:nil]){
-            [self performRemoteConfigRequestWithCompletion:self.fetchCompletionBlock];
-        }
-    }else{
-        FTInnerLogDebug(@"[remote-config] Skip update, appID not set or no upload address configured");
-    }
+
+- (void)innerUpdateRemoteConfig {
+    [self fetchWithInterval:nil automatic:YES completion:nil];
 }
-- (void)updateRemoteConfig{
-    [self updateRemoteConfigWithMinimumUpdateInterval:self.updateInterval completion:self.fetchCompletionBlock];
+
+- (void)updateRemoteConfig {
+    [self fetchWithInterval:nil automatic:NO completion:nil];
 }
 
 - (void)updateRemoteConfigWithMinimumUpdateInterval:(NSInteger)minimumUpdateInterval
-                                         completion:(FTRemoteConfigFetchCompletionBlock)completion{
-    
-    FTRemoteConfigFetchCompletionBlock completionToCall = completion;
-    if (!self.enable) {
-        FTInnerLogWarning(@"[remote-config] Skip update: Disable remote configuration.");
-        if(completionToCall) completionToCall(NO,[FTRemoteConfigError errorWithDisabled],nil,nil);
-        return;
-    }
-    if(![[FTNetworkInfoManager sharedInstance] isNetworkConfiguredForRemote]){
-        FTInnerLogWarning(@"[remote-config] Skip update: appID not set or no upload address configured.");
-        if(completionToCall) completionToCall(NO,[FTRemoteConfigError errorWithCode:FTRemoteConfigErrorCodeSyncConfigMissing customDescription:nil],nil,nil);
-        return;
-    }
-    if (![self validateRemoteConfigRequestWithMinimumInterval:minimumUpdateInterval completion:completionToCall]) {
-        return;
-    }
-    completionToCall = completionToCall ? : self.fetchCompletionBlock;
-    [self performRemoteConfigRequestWithCompletion:completionToCall];
+                                         completion:(FTRemoteConfigFetchCompletionBlock)completion {
+    [self fetchWithInterval:@(minimumUpdateInterval) automatic:NO completion:completion];
 }
-
 
 #pragma mark - Core Request Logic
 
-- (BOOL)validateRemoteConfigRequestWithMinimumInterval:(NSInteger)minimumInterval completion:(FTRemoteConfigFetchCompletionBlock)completion {
-    BOOL canBeginFetch = NO;
-    NSTimeInterval waitInterval = 0;
-    @synchronized (self) {
-        if(!self.isFetching){
-            NSTimeInterval lastTimeInterval = self.lastRequestTimeInterval;
-            NSTimeInterval interval = [[NSDate date] timeIntervalSince1970] - lastTimeInterval;
-            
-            if (lastTimeInterval > 0 && minimumInterval > 0 && interval < minimumInterval) {
-                waitInterval = minimumInterval-interval;
-            } else {
-                self.isFetching = YES;
-                canBeginFetch = YES;
-            }
-        }
+- (NSError *)admissionErrorForInterval:(NSInteger)minimumInterval {
+    if (!_enable) return [FTRemoteConfigError errorWithDisabled];
+    if (![FTNetworkInfoManager.sharedInstance isNetworkConfiguredForRemote]) {
+        return [FTRemoteConfigError errorWithCode:FTRemoteConfigErrorCodeSyncConfigMissing customDescription:nil];
     }
-    
-    if (waitInterval > 0) {
-        NSString *tipMessage = [NSString stringWithFormat:@"Please wait %@ before fetching remote config again",
-                      [self formatTimeIntervalShort:waitInterval]];
-        FTInnerLogWarning(@"[remote-config] Skip update: %@.", tipMessage);
-        if (completion) {
-            NSError *error = [FTRemoteConfigError errorWithIntervalNotMet:tipMessage];
-            completion(NO, error, nil, nil);
-        }
-        return NO;
+    if (_currentRequest) return [FTRemoteConfigError errorWithRequesting];
+    NSTimeInterval elapsed = NSDate.date.timeIntervalSince1970 - _lastRequestTimeInterval;
+    if (_lastRequestTimeInterval > 0 && minimumInterval > 0 && elapsed < minimumInterval) {
+        NSString *wait = [self formatTimeIntervalShort:minimumInterval - elapsed];
+        return [FTRemoteConfigError errorWithIntervalNotMet:
+                [NSString stringWithFormat:@"Please wait %@ before fetching remote config again", wait]];
     }
-    
-    if (!canBeginFetch) {
-        FTInnerLogDebug(@"[remote-config] Skip update: Request is being processed.");
-        if (completion) {
-            NSError *error = [FTRemoteConfigError errorWithRequesting];
-            completion(NO, error, nil, nil);
-        }
-        return NO;
-    }
-    
-    return YES;
+    return nil;
 }
+
+- (void)fetchWithInterval:(NSNumber *)interval automatic:(BOOL)automatic
+               completion:(FTRemoteConfigFetchCompletionBlock)completion {
+    FTRemoteConfigurationRequest *request;
+    FTHTTPClient *client;
+    NSError *error;
+    @synchronized (self) {
+        error = [self admissionErrorForInterval:interval ? interval.integerValue : _updateInterval];
+        if (!error) {
+            client = FTTrackDataManager.sharedInstance.httpClient;
+            if (!client) error = [FTRemoteConfigError errorWithSDKNotInitialized];
+        }
+        // Automatic skips are silent. An explicit interval uses only its own callback on rejection.
+        if (!error || (!automatic && !interval)) completion = completion ?: self.fetchCompletionBlock;
+        if (!error) {
+            request = [FTRemoteConfigurationRequest new];
+            _currentRequest = request;
+        }
+    }
+    if (error) {
+        if (completion) completion(NO, error, nil, nil);
+        return;
+    }
+
+    // Task creation can reenter the SDK or fail synchronously. Never hold the
+    // manager lock across transport calls or a customer callback.
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [client dataTaskWithRequest:request completion:^(NSHTTPURLResponse *response, NSData *data, NSError *failure) {
+        [weakSelf handleRemoteConfigResponse:response data:data error:failure request:request completion:completion];
+    }];
+    if (!task) return;
+    BOOL current;
+    @synchronized (self) {
+        current = _currentRequest == request;
+        if (current) _task = task;
+    }
+    if (current) [task resume];
+    else [task cancel];
+}
+
 - (NSString *)formatTimeIntervalShort:(NSTimeInterval)interval {
     NSInteger totalSeconds = (NSInteger)interval;
     NSInteger hours = totalSeconds / 3600;
@@ -175,40 +183,23 @@ static dispatch_once_t onceToken;
         return [NSString stringWithFormat:@"%lds", (long)seconds];
     }
 }
-- (void)performRemoteConfigRequestWithCompletion:(FTRemoteConfigFetchCompletionBlock)completion {
-    FTInnerLogDebug(@"[remote-config] Start loading remote configuration.");
-    FTRemoteConfigurationRequest *request = [[FTRemoteConfigurationRequest alloc] init];
-    __weak typeof(self) weakSelf = self;
-    
-    [[FTTrackDataManager sharedInstance].httpClient sendRequest:request completion:^(NSHTTPURLResponse * _Nullable httpResponse, NSData * _Nullable data, NSError * _Nullable error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) {
-            if (completion) {
-                NSError *releaseError = [FTRemoteConfigError errorWithCode:FTRemoteConfigErrorCodeNetworkFailed
-                                                         customDescription:@"Remote config manager instance released during request"];
-                completion(NO, releaseError, nil, nil);
-            }
-            return;
-        }
-        
-        [strongSelf handleRemoteConfigResponse:httpResponse data:data error:error completion:completion];
-    }];
-}
-
-- (void)handleRemoteConfigResponse:(NSHTTPURLResponse * _Nullable)httpResponse
-                              data:(NSData *)data 
-                             error:(NSError *)error 
+- (void)handleRemoteConfigResponse:(NSHTTPURLResponse *)httpResponse
+                              data:(NSData *)data
+                             error:(NSError *)error
+                           request:(FTRemoteConfigurationRequest *)request
                         completion:(FTRemoteConfigFetchCompletionBlock)completion {
-    BOOL isSuccess = NO;
-    FTRemoteConfigModel *previousModel = self.lastRemoteModel;
+    FTRemoteConfigModel *previousModel;
+    @synchronized (self) {
+        if (_currentRequest != request) return;
+        previousModel = _lastRemoteModel;
+    }
     NSError *requestError = nil;
     FTRemoteConfigModel *model = nil;
     NSDictionary *content = nil;
-    
+    NSTimeInterval fetchTime = NSDate.date.timeIntervalSince1970;
     if (error) {
         requestError = [FTRemoteConfigError errorWithNetworkFailed:error];
-        FTInnerLogError(@"[remote-config] Network request failed: %@ (code: %ld)", 
-                       error.localizedDescription, (long)error.code);
+        FTInnerLogError(@"[remote-config] Network request failed (code: %ld)", (long)error.code);
     } else if (httpResponse.statusCode != 200) {
         NSString *desc = [NSString stringWithFormat:@"Invalid HTTP status code: %ld (expected 200)", 
                          (long)httpResponse.statusCode];
@@ -219,52 +210,51 @@ static dispatch_once_t onceToken;
         requestError = [FTRemoteConfigError errorWithParseFailed:@"Empty response data from remote config server"];
         FTInnerLogError(@"[remote-config] Empty response data");
     } else {
-        isSuccess = YES;
-        model = [self handleRemoteConfigData:data];
+        model = [self handleRemoteConfigData:data previousModel:previousModel];
         content = model.context;
         model = [model modelByNormalizingSamplingWithPreviousModel:previousModel includeRawContext:YES];
-        NSTimeInterval fetchTimeInterval = [[NSDate date] timeIntervalSince1970];
-        self.lastRequestTimeInterval = fetchTimeInterval;
-        [self saveLastFetchedTime:fetchTimeInterval];
-    }
-    
-    if (completion) {
-        FTRemoteConfigModel *finalModel = completion(isSuccess, requestError,
-            model ? [model copy] : nil,
-            content ? [content copy] : nil);
-        if (finalModel) {
-            model = [finalModel copy];
-        }
     }
 
-    if (model) {
-        model = [model modelByNormalizingSamplingWithPreviousModel:previousModel includeRawContext:NO];
-    }
-    
-    if (isSuccess) {
-        self.lastRemoteModel = model;
-        if (model) {
-            if (self.delegate && [self.delegate respondsToSelector:@selector(remoteConfigurationDidChange)]) {
-                [self.delegate remoteConfigurationDidChange];
+    @try {
+        if (completion) {
+            @synchronized (self) {
+                if (_currentRequest != request) return;
             }
-            [self saveRemoteConfig:[model toDictionary]];
-        } else {
-            [self saveRemoteConfig:nil];
-            FTInnerLogWarning(@"[remote-config] Remote config parsed to nil");
+            FTRemoteConfigModel *override = completion(!requestError, requestError, [model copy], [content copy]);
+            if (override && !requestError) model = [override copy];
+        }
+        if (requestError) return;
+        model = [model modelByNormalizingSamplingWithPreviousModel:previousModel includeRawContext:NO];
+        id<FTRemoteConfigurationProtocol> delegate;
+        @synchronized (self) {
+            // The completion may have stopped the SDK and started another fetch.
+            if (_currentRequest != request) return;
+            _lastRemoteModel = model;
+            delegate = self.delegate;
+        }
+        if (model) [delegate remoteConfigurationDidChange];
+
+        NSDictionary *cache = [model toDictionary];
+        @synchronized (self) {
+            if (_currentRequest != request) return;
+            _lastRequestTimeInterval = fetchTime;
+            [self enqueueCacheWithConfig:cache fetchTime:fetchTime];
+        }
+    } @finally {
+        @synchronized (self) {
+            if (_currentRequest == request) {
+                _currentRequest = nil;
+                _task = nil;
+            }
         }
     }
-    
-    self.isFetching = NO;
-    FTInnerLogDebug(@"[remote-config] Complete the loading of the remote configuration.");
 }
-   
+
 #pragma mark - Data Processing & Local Storage
 
-- (FTRemoteConfigModel *)handleRemoteConfigData:(NSData *)data {
-    FTRemoteConfigModel *model = self.lastRemoteModel;
+- (FTRemoteConfigModel *)handleRemoteConfigData:(NSData *)data previousModel:(FTRemoteConfigModel *)model {
     @try {
         NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        FTInnerLogDebug(@"[remote-config] response data str: %@",str);
         NSString *md5 = [str ft_md5HashToLower16Bit];
         if (model && [md5 isEqualToString:model.md5Str]) {
             FTInnerLogDebug(@"[remote-config] remote config no change");
@@ -274,7 +264,7 @@ static dispatch_once_t onceToken;
         model = [[FTRemoteConfigModel alloc]initWithDict:remoteConfig[@"content"] md5:md5];
         
     } @catch (NSException *exception) {
-        FTInnerLogError(@"exception: %@",exception);
+        FTInnerLogError(@"[remote-config] Failed to parse configuration");
     }
     return model;
 }
@@ -303,50 +293,64 @@ static dispatch_once_t onceToken;
 }
 
 - (NSDictionary *)getLastFetchedRemoteConfig{
-    if (!self.enable) {
-        return nil;
+    @synchronized (self) {
+        return _enable ? [self cacheSnapshot][kFTRemoteConfigCacheModelKey] : nil;
     }
-    NSDictionary *local = [[NSUserDefaults standardUserDefaults] objectForKey:kFTRemoteConfigUserDefaultsKey];
-    return local;
-}
-- (NSTimeInterval)getLastFetchedTime{
-    if (!self.enable) {
-        return 0;
-    }
-    NSNumber *time = [[NSUserDefaults standardUserDefaults] valueForKey:kFTRemoteConfigLastFetchedTimeKey];
-    if (time) {
-        return time.doubleValue;
-    }
-    return 0;
-}
-- (void)saveRemoteConfig:(NSDictionary<NSString *, id> *)remoteConfig{
-    FTInnerLogDebug(@"[remote-config] saveRemoteConfig:%@",remoteConfig);
-    [[NSUserDefaults standardUserDefaults] setObject:remoteConfig forKey:kFTRemoteConfigUserDefaultsKey];
 }
 
-- (void)saveLastFetchedTime:(NSTimeInterval)lastFetchedTime{
-    [[NSUserDefaults standardUserDefaults] setObject:@(lastFetchedTime) forKey:kFTRemoteConfigLastFetchedTimeKey];
+// Called under the manager lock. During a defaults write the pending snapshot
+// also lets a reentrant startup read without touching the preferences store.
+- (NSDictionary *)cacheSnapshot {
+    if (_pendingCache) return _pendingCache;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary *saved = [defaults dictionaryForKey:kFTRemoteConfigCacheKey];
+    id savedModel = saved[kFTRemoteConfigCacheModelKey];
+    if ([saved[kFTRemoteConfigCacheTimeKey] isKindOfClass:NSNumber.class] &&
+        (!savedModel || [savedModel isKindOfClass:NSDictionary.class])) {
+        return saved;
+    }
+    NSMutableDictionary *legacy = [NSMutableDictionary dictionary];
+    legacy[kFTRemoteConfigCacheModelKey] = [defaults dictionaryForKey:kFTRemoteConfigLegacyModelKey];
+    legacy[kFTRemoteConfigCacheTimeKey] = @([defaults doubleForKey:kFTRemoteConfigLegacyTimeKey]);
+    return legacy;
+}
+
+// Called under the manager lock. Keep the accepted model and timestamp available
+// to a restarted SDK even while a synchronous defaults observer delays the write.
+- (void)enqueueCacheWithConfig:(NSDictionary *)config fetchTime:(NSTimeInterval)fetchTime {
+    NSMutableDictionary *pending = [NSMutableDictionary dictionaryWithObject:@(fetchTime) forKey:kFTRemoteConfigCacheTimeKey];
+    pending[kFTRemoteConfigCacheModelKey] = config;
+    NSDictionary *snapshot = [pending copy];
+    _pendingCache = snapshot;
+    dispatch_async(_cacheQueue, ^{
+        [NSUserDefaults.standardUserDefaults setObject:snapshot forKey:kFTRemoteConfigCacheKey];
+        @synchronized (self) {
+            if (self->_pendingCache == snapshot) self->_pendingCache = nil;
+        }
+    });
 }
 
 #pragma mark - App Lifecycle Delegate
 
--(void)applicationDidBecomeActive{
-    if (self.enable) {
-        FTInnerLogDebug(@"[remote-config] applicationDidBecomeActive: updateRemoteConfig");
-        [self innerUpdateRemoteConfig];
-    }
+- (void)applicationDidBecomeActive {
+    [self innerUpdateRemoteConfig];
 }
 
 #pragma mark - Cleanup
 
-- (void)shutDown{
-    _updateInterval = 0;
-    _enable = NO;
-    _delegate = nil;
-    self.isFetching = NO;
-    self.lastRequestTimeInterval = 0;
-    self.lastRemoteModel = nil;
+- (void)shutDown {
+    NSURLSessionDataTask *task;
+    @synchronized (self) {
+        _enable = NO;
+        _currentRequest = nil;
+        task = _task;
+        _task = nil;
+        _fetchCompletionBlock = nil;
+        _delegate = nil;
+        _lastRequestTimeInterval = 0;
+        _lastRemoteModel = nil;
+    }
+    [task cancel];
     [[FTAppLifeCycle sharedInstance] removeAppLifecycleDelegate:self];
-    FTInnerLogDebug(@"[remote-config] shutDown");
 }
 @end

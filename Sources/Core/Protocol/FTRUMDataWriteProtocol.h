@@ -31,6 +31,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Required writer. Returns actual admission, not persistence or upload acknowledgment.
 - (BOOL)writeRUMData:(FTRUMWriteData *)data;
 @optional
+/// Prepare all historical details before admitting the batch. A retired writer returns NO.
+/// Filtering and cache policy still apply. The ownership check must be side-effect free.
+- (BOOL)writeRecoveredRUMBatch:(NSArray<FTRUMWriteData *> *)batch ifCurrent:(BOOL (^)(void))isCurrent;
+
 /// Switch to cache writer for session on error data, data type is RUMCache
 - (void)isCacheWriter:(BOOL)cache;
 

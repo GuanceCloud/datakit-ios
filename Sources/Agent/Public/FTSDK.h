@@ -26,6 +26,7 @@
 #import "FTURLSessionInterceptor.h"
 #import "FTTraceManager.h"
 #import "FTLogger.h"
+#import "FTMetrics.h"
 #import "FTSDKAgent.h"
 #import "FTMobileAgent.h"
 #import "FTRumDatasProtocol.h"

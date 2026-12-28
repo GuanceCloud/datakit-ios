@@ -64,6 +64,9 @@ NS_ASSUME_NONNULL_BEGIN
 ///   - type: data storage type
 - (void)addTrackData:(FTRecordModel *)data type:(FTAddDataType)type;
 
+/// Called only on the metric writer queue.
+- (void)addMetric:(FTRecordModel *)record;
+
 /// Upload data
 - (void)flushSyncData;
 
@@ -73,6 +76,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Shut down singleton
 + (void)shutDown;
+/// Clear persisted rows only. Producers may continue submitting data.
++ (void)clearAllData;
 
 @end
 
