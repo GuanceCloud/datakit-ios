@@ -35,26 +35,6 @@
 #import "FTTrackerEventDBTool.h"
 #import "FTLogger+Private.h"
 #import "FTTrackDataManager.h"
-#import <objc/runtime.h>
-
-@interface FTExtensionDataManager (EnumMapBoundsTest)
-- (NSArray *)ft_test_readAllEventsWithGroupIdentifier:(NSString *)groupIdentifier;
-- (BOOL)ft_test_deleteEventsWithGroupIdentifier:(NSString *)groupIdentifier;
-@end
-
-static NSArray *FTEnumMapBoundsTestEvents;
-
-@implementation FTExtensionDataManager (EnumMapBoundsTest)
-
-- (NSArray *)ft_test_readAllEventsWithGroupIdentifier:(NSString *)groupIdentifier {
-    return FTEnumMapBoundsTestEvents ?: @[];
-}
-
-- (BOOL)ft_test_deleteEventsWithGroupIdentifier:(NSString *)groupIdentifier {
-    return YES;
-}
-
-@end
 
 @interface FTExtensionSDKTest : XCTestCase
 
@@ -224,14 +204,14 @@ static NSArray *FTEnumMapBoundsTestEvents;
 - (void)testMaxCount{
     [self saveMobileSdkConfig];
     [self setExtensionSDK];
-    NSArray *olddatas = [[FTExtensionDataManager sharedInstance] readAllEventsWithGroupIdentifier:@"group.com.ft.widget.demo"];
     for (int i = 0; i<120; i++) {
         [[FTExtensionManager sharedInstance] logging:[NSString stringWithFormat:@"testMaxCount:%d",i] status:FTStatusInfo];
     }
-    [NSThread sleepForTimeInterval:0.5];
+    [[FTLogger sharedInstance] syncProcess];
     NSArray *newDatas = [[FTExtensionDataManager sharedInstance] readAllEventsWithGroupIdentifier:@"group.com.ft.widget.demo"];
-    XCTAssertTrue(newDatas.count>olddatas.count);
-    XCTAssertTrue(newDatas.count == 100);
+    XCTAssertEqual(newDatas.count, 100u);
+    XCTAssertEqualObjects(newDatas.firstObject[FT_FIELDS][FT_KEY_MESSAGE], @"testMaxCount:20");
+    XCTAssertEqualObjects(newDatas.lastObject[FT_FIELDS][FT_KEY_MESSAGE], @"testMaxCount:119");
 }
 - (void)testTrackLegacyLoggerEventWithInvalidStatusFallsBackToInfo{
     [self saveMobileSdkConfig];
@@ -248,14 +228,10 @@ static NSArray *FTEnumMapBoundsTestEvents;
         @"fields": @{},
         @"tm": @1,
     };
-    FTEnumMapBoundsTestEvents = @[event];
-
-    Method readMethod = class_getInstanceMethod(FTExtensionDataManager.class, @selector(readAllEventsWithGroupIdentifier:));
-    Method testReadMethod = class_getInstanceMethod(FTExtensionDataManager.class, @selector(ft_test_readAllEventsWithGroupIdentifier:));
-    Method deleteMethod = class_getInstanceMethod(FTExtensionDataManager.class, @selector(deleteEventsWithGroupIdentifier:));
-    Method testDeleteMethod = class_getInstanceMethod(FTExtensionDataManager.class, @selector(ft_test_deleteEventsWithGroupIdentifier:));
-    method_exchangeImplementations(readMethod, testReadMethod);
-    method_exchangeImplementations(deleteMethod, testDeleteMethod);
+    FTExtensionDataManager *store = FTExtensionDataManager.sharedInstance;
+    // Seed the original plist format directly, without the current writer's queue metadata.
+    NSString *path = [store filePathForApplicationGroupIdentifier:groupIdentifier];
+    XCTAssertTrue([@[event] writeToFile:path atomically:YES]);
 
     @try {
         FTMobileConfig *config = [[FTMobileConfig alloc]initWithDatakitUrl:@"test"];
@@ -274,6 +250,7 @@ static NSArray *FTEnumMapBoundsTestEvents;
             [expectation fulfill];
         }];
         [self waitForExpectations:@[expectation] timeout:5];
+        XCTAssertEqual([store readAllEventsWithGroupIdentifier:groupIdentifier].count, 0u);
         [[FTTrackDataManager sharedInstance] insertCacheToDB];
 
         NSArray *records = [[FTTrackerEventDBTool sharedManager] getFirstRecords:10 withType:FT_DATA_TYPE_LOGGING];
@@ -293,9 +270,6 @@ static NSArray *FTEnumMapBoundsTestEvents;
         [FTMobileAgent shutDown];
         [[FTLogger sharedInstance] startWithLoggerConfig:extensionLoggerConfig writer:(id<FTLoggerDataWriteProtocol>)extensionManager];
         [FTLogger sharedInstance].linkRumDataProvider = extensionRumProvider;
-        method_exchangeImplementations(readMethod, testReadMethod);
-        method_exchangeImplementations(deleteMethod, testDeleteMethod);
-        FTEnumMapBoundsTestEvents = nil;
     }
 }
 

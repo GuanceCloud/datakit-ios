@@ -80,7 +80,7 @@
     [self.launchTracker shutDown];
     self.launchTracker = nil;
     self.addRumDatasDelegate = nil;
-    self.windowLoadingMetric = nil;
+    self.onWindowFirstKey = nil;
     [FTAutoTrack sharedInstance].addRumDatasDelegate = nil;
 }
 @end
@@ -440,7 +440,7 @@ heatmapIdentifierRegistry:(id<FTHeatmapIdentifierRegistry>)heatmapIdentifierRegi
         return;
     }
     RUMView *current = [self.stack lastObject];
-    if(current){
+    if(current && !current.isUntrackedModal){
         [current resetView];
         [self.addRumDatasDelegate startViewWithViewID:current.viewControllerUUID viewName:current.viewName property:nil];
     }

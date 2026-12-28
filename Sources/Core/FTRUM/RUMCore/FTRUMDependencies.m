@@ -59,7 +59,7 @@
     FTRUMDependencies *dependencies = [[[self class] allocWithZone:zone] init];
     dependencies.launchMetric = self.launchMetric;
     dependencies.viewMetric = self.viewMetric;
-    dependencies.incidentMetric = self.incidentMetric;
+    dependencies.onLongTaskInterval = self.onLongTaskInterval;
     dependencies.collectANRIssues = self.collectANRIssues;
     dependencies.sampleRate = self.sampleRate;
     dependencies.sessionOnErrorSampleRate = self.sessionOnErrorSampleRate;

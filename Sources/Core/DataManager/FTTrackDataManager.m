@@ -67,6 +67,7 @@ static FTTrackDataManager *sharedInstance = nil;
 }
 +(instancetype)startWithAutoSync:(BOOL)autoSync syncPageSize:(int)syncPageSize syncSleepTime:(int)syncSleepTime{
     @synchronized(sharedInstanceLock) {
+        [sharedInstance.dataWriterWorker invalidate];
         sharedInstance = [[FTTrackDataManager alloc]initWithAutoSync:autoSync syncPageSize:syncPageSize syncSleepTime:syncSleepTime];
     }
     return sharedInstance;
@@ -88,7 +89,6 @@ static FTTrackDataManager *sharedInstance = nil;
         _dataUploadWorker = [[FTDataUploadWorker alloc]initWithSyncPageSize:syncPageSize syncSleepTime:syncSleepTime];
         _dataWriterWorker = [[FTDataWriterWorker alloc]init];
         _dataUploadWorker.errorSampledConsume = _dataWriterWorker;
-        _dataUploadWorker.counter = _dataCachePolicy;
         [[FTNetworkConnectivity sharedInstance] start];
         [[FTAppLifeCycle sharedInstance] addAppLifecycleDelegate:self];
         [FTTrackerEventDBTool sharedManager];
@@ -133,23 +133,25 @@ static FTTrackDataManager *sharedInstance = nil;
     if (data == nil) {
         return;
     }
-    //Data writing doesn't need additional thread processing, data collection combinations except crash data are all performed in sub-threads
-    BOOL insertItemResult = NO;
-    switch (type) {
-        case FTAddDataRUMCache:
-            insertItemResult = [[FTTrackerEventDBTool sharedManager] insertItem:data];
-            break;
-        case FTAddDataLogging:
-            [self.dataCachePolicy addLogData:data];
-            break;
-        case FTAddDataRUM:
-            insertItemResult = [self.dataCachePolicy addRumData:data];
-            break;
+    __block BOOL inserted = NO;
+    if (type == FTAddDataLogging) {
+        [self.dataCachePolicy addLogData:data];
+    } else {
+        FTTrackerEventDBTool *db = FTTrackerEventDBTool.sharedManager;
+        [FTTrackerEventDBTool performStorageOperation:^{
+            if (self.dataCachePolicy.closed) return;
+            if (type == FTAddDataRUMCache) inserted = [db insertItem:data];
+            if (type == FTAddDataRUM) inserted = [self.dataCachePolicy addRumData:data];
+        }];
     }
-    [self scheduleUploadAfterInsert:insertItemResult];
+    [self scheduleUploadAfterInsert:inserted];
 }
 - (void)addMetric:(FTRecordModel *)record {
-    [self scheduleUploadAfterInsert:[self.dataCachePolicy addMetricData:record]];
+    __block BOOL inserted = NO;
+    [FTTrackerEventDBTool performStorageOperation:^{
+        if (!self.dataCachePolicy.closed) inserted = [self.dataCachePolicy addMetricData:record];
+    }];
+    [self scheduleUploadAfterInsert:inserted];
 }
 - (void)scheduleUploadAfterInsert:(BOOL)insertItemResult {
     if(self.autoSync&&[self.dataCachePolicy reachHalfLimit]){
@@ -211,13 +213,26 @@ static FTTrackDataManager *sharedInstance = nil;
 - (void)insertCacheToDB{
     [self.dataCachePolicy insertCacheToDB];
 }
++ (void)clearAllData {
+    @synchronized (sharedInstanceLock) {
+        FTDBDataCachePolicy *policy = sharedInstance.dataCachePolicy;
+        [FTTrackerEventDBTool enqueueStorageOperation:^{
+            if ([FTTrackerEventDBTool.sharedManager deleteAllDatas]) [policy resetPersistedCounts];
+            else FTInnerLogError(@"[SDK] Clear All Data Error");
+        }];
+    }
+}
 + (void)shutDown{
     @synchronized(sharedInstanceLock) {
         if (sharedInstance) {
-            [sharedInstance.dataCachePolicy insertCacheToDBWithoutCallback];
+            [sharedInstance.dataWriterWorker invalidate];
+            FTDBDataCachePolicy *policy = sharedInstance.dataCachePolicy;
             [sharedInstance.dataUploadWorker invalidateAndCancelPendingUploads];
             [[FTAppLifeCycle sharedInstance] removeAppLifecycleDelegate:sharedInstance];
-            [[FTTrackerEventDBTool sharedManager] close];
+            [FTTrackerEventDBTool enqueueStorageOperation:^{
+                [policy close];
+                [FTTrackerEventDBTool.sharedManager close];
+            }];
         }
         sharedInstance = nil;
     }

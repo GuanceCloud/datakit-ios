@@ -45,6 +45,7 @@ typedef NS_ENUM(NSUInteger, FTRUMDataType) {
 
 NS_ASSUME_NONNULL_BEGIN
 @class FTResourceMetricsModel,FTResourceContentModel,FTHeatmapAttributes,FTLongTaskEvent;
+@class FTReadWriteHelper<ValueType>, FTMonitorValue;
 @interface FTRUMDataModel : NSObject
 @property (nonatomic, strong) NSDate *time;
 @property (nonatomic, assign) FTRUMDataType type;
@@ -83,6 +84,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) FTRUMViewTrackingType trackingType;
 @property (nonatomic, strong) NSNumber *loading_time;
 @property (nonatomic, strong, nullable) NSNumber *loading_start_epoch_ns;
+/// Only the original automatic ViewStart shares the Metrics window's FPS samples.
+@property (nonatomic, strong, nullable) FTReadWriteHelper<FTMonitorValue *> *displayHelper;
 -(instancetype)initWithViewID:(NSString *)viewID viewName:(NSString *)viewName viewReferrer:(NSString *)viewReferrer;
 @end
 

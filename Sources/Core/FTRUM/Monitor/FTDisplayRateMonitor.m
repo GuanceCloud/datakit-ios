@@ -26,7 +26,16 @@
 #import "FTMonitorItem.h"
 #import "FTMonitorValue.h"
 #import "FTInnerLog.h"
-#import "FTThreadDispatchManager.h"
+
+// The main run loop owns both the display link callback and its subscriber list.
+static void FTUpdateDisplaySubscriptions(dispatch_block_t update) {
+    if (NSThread.isMainThread) {
+        update();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), update);
+    }
+}
+
 @interface FTDisplayRateMonitor()<FTAppLifeCycleDelegate>
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, assign) CFTimeInterval lastFrameTimestamp;
@@ -64,21 +73,21 @@
     self.lastFrameTimestamp = link.timestamp;
 }
 - (void)addMonitorItem:(FTReadWriteHelper<FTMonitorValue *> *)item{
-    [FTThreadDispatchManager performBlockDispatchMainAsync:^{
+    FTUpdateDisplaySubscriptions(^{
         if (![self.dataPublisher.allObjects containsObject:item]) {
             [self.dataPublisher addPointer:(__bridge void *)item];
         }
-    }];
+    });
 }
 - (void)removeMonitorItem:(FTReadWriteHelper<FTMonitorValue *> *)item{
-    [FTThreadDispatchManager performBlockDispatchMainAsync:^{
+    FTUpdateDisplaySubscriptions(^{
         for (NSUInteger i=0; i<self.dataPublisher.count; i++) {
             if ([self.dataPublisher pointerAtIndex:i] == (__bridge void *)item) {
                 [self.dataPublisher removePointerAtIndex:i];
                 break;
             }
         }
-    }];
+    });
 }
 - (void)stop{
     if (self.startCount <= 0) {

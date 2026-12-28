@@ -46,7 +46,7 @@
         [result setString:@"changed"];
         [fields removeAllObjects];
         [metrics addMetric:@"invalid" tags:nil fields:@{@"n":@(NAN)} timestamp:42];
-        [producer writeRumFields:@{@"crash":@1} tags:@{@"app_id":@"app", @"userid":@"omit"} time:123];
+        [producer writeRumFields:@{@"crash":@1} tags:@{@"app_id":@"app", @"platform":@"ios"} time:123];
         [producer syncProcess];
         [producer stop];
         [metrics addMetricCount:@"late" fieldName:@"n"];

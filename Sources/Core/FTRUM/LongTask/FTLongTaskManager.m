@@ -22,6 +22,7 @@
 #import "FTLongTaskTiming.h"
 #import "FTLongTaskEvent.h"
 #import "FTANRProcessor.h"
+#import "FTIssueFieldEnricher.h"
 #import "FTConstants.h"
 #import "FTInnerLog.h"
 #import "FTRUMManager.h"
@@ -70,10 +71,11 @@
 }
 - (FTLongTaskActiveEvent *)eventForTiming:(FTLongTaskTiming)timing {
     FTFatalErrorContextModel *context = self.dependencies.fatalErrorContext.currentContextModel;
-    if (!context.lastSessionState && !self.dependencies.incidentMetric &&
-        !(self.enableANR && self.dependencies.issueDataProvider)) return nil;
+    BOOL timingOnly = !context.lastSessionState && !(self.enableANR && self.dependencies.issueDataProvider);
+    if (timingOnly && !self.dependencies.onLongTaskInterval) return nil;
     NSString *situation = FTStringFromAppState(timing.startAppState);
     FTLongTaskActiveEvent *event = [[FTLongTaskActiveEvent alloc] initWithStartTimeNs:timing.startTimeNs freezeDurationMs:self.freezeDurationMs appState:situation];
+    event.timingOnly = timingOnly;
     [event updateErrorContext:context];
     return event;
 }
@@ -126,8 +128,10 @@
         if ([self shouldIgnoreBackgroundAtStart:timing.startAppState currentState:currentState]) backgroundMatched = YES;
         return !backgroundMatched && [detector isMonitoringGeneration:timing.generation];
     };
-    BOOL mainDue = (self.enableFreeze && event.isLongTask) || (self.enableANR && event.durationNs > FTLongTaskANRDataThresholdNs);
-    if (mainDue && !event.mainStackAttempted && observeStateAndContinue()) {
+    // An unsampled ANR provider only needs stacks at the ANR collection checkpoint.
+    BOOL freezeDetail = self.enableFreeze && event.errorContextModel.lastSessionState;
+    BOOL mainDue = (freezeDetail && event.isLongTask) || (self.enableANR && event.durationNs > FTLongTaskANRDataThresholdNs);
+    if (mainDue && !event.timingOnly && !event.mainStackAttempted && observeStateAndContinue()) {
         NSString *stack = [self.backtraceReporting generateMainThreadBacktraceWithCaptureValidation:observeStateAndContinue];
         // A normal producer End retains valid frames; background exclusion cancels them.
         if (!acceptsResult()) return UINT64_MAX;
@@ -144,7 +148,7 @@
         return UINT64_MAX;
     }
     uint64_t next = self.enableANR ? [self.anrProcessor nextCheckpointForEvent:event] : UINT64_MAX;
-    if (self.enableFreeze && !event.mainStackAttempted)
+    if (freezeDetail && !event.mainStackAttempted)
         next = MIN(next, (uint64_t)MAX(1, self.freezeDurationMs) * NSEC_PER_MSEC + NSEC_PER_MSEC);
     // Freeze-only normally has no more business checkpoints after its stack.
     // Keep bounded policy checks while exclusion is enabled, without recapturing.
@@ -161,17 +165,27 @@
     if (atomic_load(&_stopped)) return;
     if (self.enableANR && event.hasPersistedANRData) [self.anrProcessor.dataStore deleteFile];
     if (![self canDeliverWithDetector:detector]) return;
-    [self.anrProcessor submitMetricsForContext:event.errorContextModel startTimeNs:event.startTimeNs
-                                    longTask:event.isLongTask && self.enableFreeze
-                                         anr:event.isANR && self.enableANR];
-    if (event.isLongTask && self.enableFreeze) {
+    if (self.dependencies.onLongTaskInterval) {
+        self.dependencies.onLongTaskInterval(event.errorContextModel, event.startTimeNs, event.durationNs);
+    }
+    if (event.timingOnly) return;
+    if (event.errorContextModel.lastSessionState && event.isLongTask && self.enableFreeze) {
         FTLongTaskEvent *result = [[FTLongTaskEvent alloc] initWithStack:event.mainThreadBacktrace ?: @""
             startTimeNs:event.startTimeNs endTimeNs:event.lastObservedTimeNs durationNs:event.durationNs];
         [self.delegate longTaskDetected:result];
     }
     if ([self canDeliverWithDetector:detector] && self.enableANR && event.isANR) {
         NSString *stack = event.allThreadsBacktrace.length ? event.allThreadsBacktrace : event.mainThreadBacktrace;
-        [self.delegate anrStackDetected:stack ?: @"" appState:event.startAppState time:event.startTimeNs];
+        if (event.errorContextModel.lastSessionState) {
+            [self.delegate anrStackDetected:stack ?: @"" appState:event.startAppState time:event.startTimeNs];
+        } else {
+            // A later sampling change cannot admit this interval into a new session.
+            FTIssueInfo *issue = [[FTIssueInfo alloc] initWithCategory:FTIssueCategoryANR
+                errorType:@"anr_error" message:@"ios_anr" stack:stack ?: @""
+                occurredAtNanoseconds:event.startTimeNs appState:event.startAppState
+                threadName:@"main" historical:NO];
+            [self.dependencies.issueFieldEnricher fieldsForIssue:issue reservedKeys:nil];
+        }
     }
 }
 - (void)shutDown {

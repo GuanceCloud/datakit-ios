@@ -61,6 +61,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)trackEventFromExtensionWithGroupIdentifier:(NSString *)groupIdentifier
                                         completion:(nullable void (^)(NSString *groupIdentifier, NSArray *events))completion;
+/// Request an upload of persisted data without waiting for queued metric writes.
 - (void)flushSyncData;
 
 + (void)shutDown;

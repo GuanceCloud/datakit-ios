@@ -107,18 +107,38 @@ typedef BOOL (^FTSessionTaskErrorFilter)(NSError *_Nonnull error);
 
 
 
-/// Automatic metrics from enabled RUM collectors, independent of detail sampling.
+/// Groups of automatic metrics reported to `rum_metrics` regardless of RUM session sampling.
+/// Selecting a group uses only the RUM collectors you have enabled.
 typedef NS_OPTIONS(NSUInteger, FTRumMetric) {
+    /// Counts fatal crashes (`crash`), unresponsive app events (`anr`),
+    /// and main-thread freezes (`long_task`). Each matching counter increases by one.
+    /// A single freeze can count as both a long task and an ANR.
     FTRumMetricStability = 1 << 0,
+
+    /// Reports `launch = 1` for each launch tracked by `enableTraceUserAction`.
+    /// When available and permitted, `device_uuid` and `userid` identify distinct
+    /// active devices and signed-in users. Launches still count without these tags.
     FTRumMetricActive = 1 << 1,
+
+    /// Reports launch and view performance. Missing measurements are omitted.
+    /// - With `enableTraceUserAction`, `launch_cold` and `launch_hot` report cold
+    ///   and hot launch durations in nanoseconds. Warm launches are excluded.
+    /// - With `enableTraceUserView` and `enableTraceUserViewLoadingTime`, `loading_time`
+    ///   reports view load duration in nanoseconds. On macOS, this measures the time
+    ///   from window initialization until the window first becomes key.
+    /// - With `enableTraceUserView` and FPS monitoring, `fps_avg` and `fps_mini`
+    ///   report average and minimum frames per second for each automatic view.
+    ///
+    /// Hot launch duration and FPS are available on iOS, tvOS, and Mac Catalyst only.
     FTRumMetricVital = 1 << 2,
 };
 
 /// RUM functionality configuration items
 @interface FTRumConfig : NSObject
-/// Defaults to none. Only collected events contribute. On macOS, window loading
-/// uses the first key-window transition. FPS and hot launches require UIKit.
+/// Automatic metric groups to collect. Defaults to `0` (all groups disabled).
+/// Combine groups with `|`, for example `FTRumMetricStability | FTRumMetricActive`.
 @property (nonatomic, assign) FTRumMetric rumMetrics;
+
 /// iOS startup prewarm heuristic threshold in milliseconds. Default 0 disables duration inference.
 /// Suggested opt-in: 1500. Long intervals are not proof of OS prewarming; compare startup
 /// distributions before using calibrated measurements for SLOs. System-detected prewarming

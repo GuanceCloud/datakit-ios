@@ -76,6 +76,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Shut down singleton
 + (void)shutDown;
+/// Clear persisted rows only. Producers may continue submitting data.
++ (void)clearAllData;
 
 @end
 

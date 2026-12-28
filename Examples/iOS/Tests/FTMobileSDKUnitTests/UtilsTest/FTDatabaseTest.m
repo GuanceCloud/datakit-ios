@@ -276,10 +276,14 @@ static NSInteger FTAutoVacuumModeForDBTool(FTTrackerEventDBTool *dbTool) {
     [[FTTrackerEventDBTool sharedManager] deleteDataWithType:FT_DATA_TYPE_RUM count:20];
     long dSize3 = [[FTTrackerEventDBTool sharedManager] checkDatabaseSize];
 
-    FTRecordModel *model = [[[FTTrackerEventDBTool sharedManager] getFirstRecords:100 withType:FT_DATA_TYPE_LOGGING] lastObject];
-
-    [[FTTrackerEventDBTool sharedManager] deleteItemWithType:FT_DATA_TYPE_LOGGING identify:model._id count:100];
-    long dSize4 = [[FTTrackerEventDBTool sharedManager] checkDatabaseSize];
+    FTTrackerEventDBTool *db = FTTrackerEventDBTool.sharedManager;
+    NSArray<NSString *> *logIDs = [[db getFirstRecords:100 withType:FT_DATA_TYPE_LOGGING] valueForKey:@"_id"];
+    // The first 50 interleaved rows contained 25 logs, then 20 more logs were evicted.
+    XCTAssertEqual(logIDs.count, 55u);
+    XCTAssertEqual([db deleteUploadedRowsWithType:FT_DATA_TYPE_LOGGING recordIDs:logIDs], 55);
+    XCTAssertEqual([db getDatasCountWithType:FT_DATA_TYPE_LOGGING], 0);
+    XCTAssertEqual([db getDatasCountWithType:FT_DATA_TYPE_RUM], 55);
+    long dSize4 = [db checkDatabaseSize];
 
     [[FTTrackerEventDBTool sharedManager] deleteAllDatas];
     XCTAssertTrue([[FTTrackerEventDBTool sharedManager] getDatasCount] == 0);

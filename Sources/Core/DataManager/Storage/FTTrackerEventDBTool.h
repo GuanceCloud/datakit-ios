@@ -19,15 +19,30 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "FTUploadProtocol.h"
 
 NS_ASSUME_NONNULL_BEGIN
 #define FT_DB_TRACE_EVENT_TABLE_NAME @"trace_event"
 @class FTRecordModel;
 
+/// Eviction results below zero abort the provisional insert.
+enum {
+    FTEvictionFailed = -1,
+    FTEvictionNoSpace = -2,
+};
+
+@protocol FTStorageQuota <FTUploadCountProtocol>
+- (void)didPromoteRUMCount:(NSInteger)count;
+@end
+
 /// Tool for operating database data
 @interface FTTrackerEventDBTool : NSObject
 /// Singleton
 + (nullable FTTrackerEventDBTool *)sharedManager;
+/// Submit lifecycle work without opening SQLite or waiting for disk I/O on the caller.
++ (void)enqueueStorageOperation:(dispatch_block_t)operation;
+/// Keep a cache policy decision and its SQL together, after earlier lifecycle work.
++ (void)performStorageOperation:(dispatch_block_t)operation;
 /// Singleton
 /// @param enableLimitWithDbSize whether to enable DB size limit related storage recovery
 + (nullable FTTrackerEventDBTool *)sharedManagerWithEnableLimitWithDbSize:(BOOL)enableLimitWithDbSize;
@@ -43,6 +58,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Add a group of objects to the database
 /// @param items data to be recorded
 -(BOOL)insertItemsWithDatas:(NSArray<FTRecordModel*> *)items;
+/// Eviction runs inside one transaction, after insertion and optionally before it
+/// when already full. Return cumulative removals or a negative eviction result.
+/// The exclusive ID bound is LLONG_MAX before insertion, then the first new ID.
+- (BOOL)insertItemsWithDatas:(NSArray<FTRecordModel *> *)items
+               makeRoomFirst:(BOOL)makeRoomFirst
+                    eviction:(NSInteger (^ _Nullable)(int64_t beforeID))evict;
 
 /// Get all data from the database
 -(NSArray *)getAllDatas;
@@ -51,10 +72,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// @param recordSize number of data records to get
 /// @param type data type
 -(NSArray *)getFirstRecords:(NSUInteger)recordSize withType:(NSString *)type;
-/// Delete uploaded data according to type
-/// @param type data type
-/// @param identify delete data before this _id
--(BOOL)deleteItemWithType:(NSString *)type identify:(NSString *)identify count:(NSInteger)count;
+
+/// Storage queue only. Installed with the initial count snapshot, including on restart.
+@property (nonatomic, weak, nullable) id<FTStorageQuota> quota;
+/// Acknowledge the original SQLite page, including records coalesced for transport.
+/// Returns the number of matching rows removed, or -1 on failure.
+- (NSInteger)deleteUploadedRowsWithType:(NSString *)type recordIDs:(NSArray<NSString *> *)recordIDs;
+- (BOOL)hasRecordsWithType:(NSString *)type;
 
 /// Delete all data
 -(BOOL)deleteAllDatas;
@@ -64,7 +88,11 @@ NS_ASSUME_NONNULL_BEGIN
 -(BOOL)deleteDataWithType:(NSString *)type count:(NSInteger)count;
 
 -(BOOL)deleteDataWithCount:(NSInteger)count;
--(BOOL)deleteUploadDataWithCount:(NSInteger)count;
+/// Actual removals for cache accounting. A failed delete removes no rows.
+- (NSInteger)deleteOldestRowsWithType:(NSString *)type count:(NSInteger)count beforeID:(int64_t)firstID;
+/// Advance the cursor only inside the current eviction transaction.
+/// An empty set means no candidates. Nil indicates a database error.
+- (nullable NSCountedSet<NSString *> *)deleteOldestUploadRows:(NSInteger)count beforeID:(int64_t)firstID cursor:(int64_t *)cursor;
 
 - (BOOL)deleteDatasWithType:(NSString *)type;
 
@@ -76,6 +104,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Get total number of database data
 - (NSInteger)getDatasCount;
 
+/// Stops at the first eligible row. Error-sampled RUM still in cache is excluded.
+- (BOOL)hasUploadData;
 - (NSInteger)getUploadDatasCount;
 
 /// Get total number of database data of a certain type
@@ -83,6 +113,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSInteger)getDatasCountWithType:(NSString *)type;
 
 - (long long)checkDatabaseSize;
+/// Reject only if the protected cache rules out the incoming batch.
+- (BOOL)protectedCacheBlocksBytes:(long long)bytes limit:(long long)limit logOnly:(BOOL)logOnly;
 
 /// close db
 - (void)close;

@@ -29,6 +29,8 @@ typedef void(^FTErrorHandled)(void);
 @property (nonatomic, assign,readwrite) BOOL isActiveView;
 @property (nonatomic, assign, readonly) FTRUMViewTrackingType trackingType;
 @property (nonatomic, copy) NSString *view_id;
+/// The original ViewStart ID used by the caller to stop this page across sessions.
+@property (nonatomic, copy) NSString *lifecycleViewID;
 @property (nonatomic, copy) NSString *view_name;
 @property (nonatomic, copy) NSString *view_referrer;
 @property (nonatomic, strong) NSNumber *loading_time;

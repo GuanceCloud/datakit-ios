@@ -41,10 +41,12 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
 @property (nonatomic, strong) NSSet *logLevelFilterSet;
 @property (nonatomic, strong) dispatch_queue_t loggerQueue;
 @property (nonatomic, strong) FTLoggerConfig *config;
-- (void)writeWebViewLogEvent:(FTWebViewLogEvent *)event linkRum:(BOOL)linkRum;
+- (void)writeWebViewLogEvent:(FTWebViewLogEvent *)event linkRum:(BOOL)linkRum installation:(NSObject *)installation;
 @end
 @implementation FTLogger{
     pthread_rwlock_t _rwLock;
+    // Changes only on start/stop. Remote configuration updates keep queued events valid.
+    NSObject *_installation;
 }
 + (instancetype)sharedInstance {
     static FTLogger *sharedInstance = nil;
@@ -65,6 +67,7 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
 }
 - (void)startWithLoggerConfig:(FTLoggerConfig *)config writer:(id<FTLoggerDataWriteProtocol>)writer{
     pthread_rwlock_wrlock(&_rwLock);
+    _installation = [NSObject new];
     _config = config;
     self.loggerWriter = writer;
     [self dealLogLevelFilter:config.logLevelFilter];
@@ -105,6 +108,20 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
     pthread_rwlock_unlock(&_rwLock);
     return temp;
 }
+- (FTLoggerConfig *)captureInstallation:(NSObject **)installation filter:(NSSet **)filter {
+    pthread_rwlock_rdlock(&_rwLock);
+    *installation = _installation;
+    *filter = _logLevelFilterSet;
+    FTLoggerConfig *config = _config;
+    pthread_rwlock_unlock(&_rwLock);
+    return config;
+}
+- (id<FTLoggerDataWriteProtocol>)writerForInstallation:(NSObject *)installation {
+    pthread_rwlock_rdlock(&_rwLock);
+    id<FTLoggerDataWriteProtocol> writer = installation && installation == _installation ? _loggerWriter : nil;
+    pthread_rwlock_unlock(&_rwLock);
+    return writer;
+}
 - (void)log:(NSString *)content
      statusType:(FTLogStatus)statusType
    property:(nullable NSDictionary *)property{
@@ -136,7 +153,9 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
 }
 - (void)_log:(NSString *)content statusType:(LogStatus)type status:(NSString *)status property:(nullable NSDictionary *)safeProperty{
     long long timeStamp = [NSDate ft_currentNanosecondTimeStamp];
-    FTLoggerConfig *config = self.config;
+    NSObject *installation;
+    NSSet *logLevelFilterSet;
+    FTLoggerConfig *config = [self captureInstallation:&installation filter:&logLevelFilterSet];
     if (!config) {
         FTInnerLogError(@"SDK configuration `Logger` error, unable to collect custom logs");
         return;
@@ -152,7 +171,7 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
         FTInnerLogInfo(@"[Logging][Disable Custom Log] %@",content);
         return;
     }
-    if (self.logLevelFilterSet && ![self.logLevelFilterSet containsObject:status]) {
+    if (logLevelFilterSet && ![logLevelFilterSet containsObject:status]) {
         FTInnerLogInfo(@"[Logging][Not Filtered] %@",content);
         return;
     }
@@ -162,7 +181,8 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
     }
     NSMutableDictionary *tags = [NSMutableDictionary dictionary];
     tags[FT_KEY_STATUS] = status;
-    if (config.enableLinkRumData) {
+    BOOL linkRum = config.enableLinkRumData;
+    if (linkRum) {
         id<FTLinkRumDataProvider> provider = self.linkRumDataProvider;
         if (provider && [provider respondsToSelector:@selector(getLinkRUMDataWithCompletion:)]) {
             __weak typeof(self) weakSelf = self;
@@ -173,24 +193,28 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
                 if (rumContext) {
                     [tags addEntriesFromDictionary:rumContext];
                 }
-                [strongSelf writeLogWithTags:tags content:content property:safeProperty time:timeStamp];
+                [strongSelf writeLogWithTags:tags content:content property:safeProperty time:timeStamp
+                                linkRum:linkRum installation:installation];
             }];
             return;
         }
     }
-    [self writeLogWithTags:tags content:content property:safeProperty time:timeStamp];
+    [self writeLogWithTags:tags content:content property:safeProperty time:timeStamp
+                                linkRum:linkRum installation:installation];
 }
 - (void)logWebViewEvent:(NSDictionary *)event linkToNativeRum:(BOOL)linkToNativeRum {
-    FTLoggerConfig *config = self.config;
+    NSObject *installation;
+    NSSet *logLevelFilterSet;
+    FTLoggerConfig *config = [self captureInstallation:&installation filter:&logLevelFilterSet];
     if (!config || !config.enableWebViewLog || ![event isKindOfClass:NSDictionary.class]) {
         return;
     }
     NSDictionary *eventPayload = event;
-    NSSet *logLevelFilterSet = [self.logLevelFilterSet copy];
     float logSamplingRate = config.logSamplingRate;
     BOOL enableLinkRumData = config.enableLinkRumData;
     long long receivedTime = [NSDate ft_currentNanosecondTimeStamp];
     dispatch_async(self.loggerQueue, ^{
+        if (![self writerForInstallation:installation]) return;
         NSDictionary *safeEvent = [eventPayload ft_deepCopy];
         FTWebViewLogEvent *logEvent =
             [FTWebViewLogEventMapper mapEvent:safeEvent
@@ -213,11 +237,9 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
         logEvent.tags = [tags copy];
         if (!enableLinkRumData) {
             [FTWebViewLogEventMapper removeRumLinkDataFromEvent:logEvent];
-            [self writeWebViewLogEvent:logEvent linkRum:NO];
-            return;
         }
-        if (!linkToNativeRum) {
-            [self writeWebViewLogEvent:logEvent linkRum:NO];
+        if (!enableLinkRumData || !linkToNativeRum) {
+            [self writeWebViewLogEvent:logEvent linkRum:NO installation:installation];
             return;
         }
 
@@ -233,23 +255,24 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
                 [FTWebViewLogEventMapper replaceRumLinkDataInEvent:logEvent
                                                      applicationId:applicationId
                                                           sessionId:sessionId];
-                [strongSelf writeWebViewLogEvent:logEvent linkRum:YES];
+                [strongSelf writeWebViewLogEvent:logEvent linkRum:YES installation:installation];
             }];
             return;
         }
         [FTWebViewLogEventMapper replaceRumLinkDataInEvent:logEvent
                                              applicationId:applicationId
                                                   sessionId:nil];
-        [self writeWebViewLogEvent:logEvent linkRum:YES];
+        [self writeWebViewLogEvent:logEvent linkRum:YES installation:installation];
     });
 }
 - (void)writeLogWithTags:(NSDictionary *)tags
                   content:(NSString *)content
                  property:(NSDictionary *)property
-                     time:(long long)time {
-    BOOL enableLinkRum = self.config.enableLinkRumData;
+                     time:(long long)time
+                  linkRum:(BOOL)enableLinkRum
+             installation:(NSObject *)installation {
     dispatch_async(self.loggerQueue, ^{
-        id<FTLoggerDataWriteProtocol> writer = self.loggerWriter;
+        id<FTLoggerDataWriteProtocol> writer = [self writerForInstallation:installation];
         if (!writer) {
             FTInnerLogError(@"SDK configuration error, unable to collect custom logs");
             return;
@@ -265,9 +288,9 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
                     linkRum:enableLinkRum];
     });
 }
-- (void)writeWebViewLogEvent:(FTWebViewLogEvent *)event linkRum:(BOOL)linkRum {
+- (void)writeWebViewLogEvent:(FTWebViewLogEvent *)event linkRum:(BOOL)linkRum installation:(NSObject *)installation {
     dispatch_block_t writeBlock = ^{
-        id<FTLoggerDataWriteProtocol> writer = self.loggerWriter;
+        id<FTLoggerDataWriteProtocol> writer = [self writerForInstallation:installation];
         if (!writer) {
             FTInnerLogError(@"SDK configuration error, unable to collect WebView logs");
             return;
@@ -301,7 +324,8 @@ void *FTLoggerQueueIdentityKey = &FTLoggerQueueIdentityKey;
 }
 - (void)shutDown{
     pthread_rwlock_wrlock(&_rwLock);
-    self.config = nil;
+    _installation = nil;
+    _config = nil;
     self.loggerWriter = nil;
     pthread_rwlock_unlock(&_rwLock);
     FTInnerLogInfo(@"[Logging] SHUT DOWN");

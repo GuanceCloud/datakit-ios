@@ -164,16 +164,20 @@ static BOOL FTObjectIsEqual(id a, id b) {
     });
 }
 -(void)setLastSessionState:(FTRUMSessionState *)lastSessionState{
+    FTRUMSessionState *snapshot = [lastSessionState copy];
     dispatch_async(self.queue, ^{
-          @try {
-              if (!FTObjectIsEqual(self.lastSessionState,lastSessionState)) {
-                  self->_lastSessionState = lastSessionState;
-                  [self triggerChangeCallbackIfNeeded];
-              }
-          } @catch (NSException *exception) {
-              FTInnerLogError(@"setLastSessionState exception: %@", exception);
-          }
-      });
+        @try {
+            if (FTObjectIsEqual(self.lastSessionState, snapshot)) return;
+            // Publish the session and its View together. Same-session error updates keep the View.
+            if (!FTObjectIsEqual(self.lastSessionState.session_id, snapshot.session_id)) {
+                self->_lastViewContext = nil;
+            }
+            self->_lastSessionState = snapshot;
+            [self triggerChangeCallbackIfNeeded];
+        } @catch (NSException *exception) {
+            FTInnerLogError(@"setLastSessionState exception: %@", exception);
+        }
+    });
 }
 -(void)setErrorMonitorInfo:(NSDictionary *)errorMonitorInfo{
     dispatch_async(self.queue, ^{

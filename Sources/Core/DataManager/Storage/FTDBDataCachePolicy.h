@@ -39,6 +39,10 @@ typedef void (^LogDataWriteDBCallback)(void);
 - (BOOL)reachHalfLimit;
 - (void)insertCacheToDB;
 - (void)insertCacheToDBWithoutCallback;
+/// Called within an ordered storage operation.
+@property (nonatomic, readonly) BOOL closed;
+- (void)resetPersistedCounts;
+- (void)close;
 @end
 
 NS_ASSUME_NONNULL_END

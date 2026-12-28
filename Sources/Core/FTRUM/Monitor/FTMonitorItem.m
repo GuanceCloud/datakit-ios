@@ -27,17 +27,25 @@
 #import "FTSDKCompat.h"
 @interface FTMonitorItem()
 @property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, strong) FTReadWriteHelper<FTMonitorValue *> *displayHelper;
+@property (nonatomic, strong, nullable) FTReadWriteHelper<FTMonitorValue *> *displayHelper;
+@property (nonatomic, strong, nullable) FTMonitorValue *finalDisplay;
 @property (nonatomic, strong) FTReadWriteHelper<FTMonitorValue *> *cpuHelper;
 @property (nonatomic, strong) FTReadWriteHelper<FTMonitorValue *> *memoryHelper;
 @property (nonatomic, assign) NSTimeInterval frequency;
 @end
 @implementation FTMonitorItem
 - (instancetype)initWithCpuMonitor:(FTCPUMonitor *)cpuMonitor memoryMonitor:(FTMemoryMonitor *)memoryMonitor displayRateMonitor:(FTDisplayRateMonitor *)displayRateMonitor frequency:(NSTimeInterval)frequency{
+    return [self initWithCpuMonitor:cpuMonitor memoryMonitor:memoryMonitor displayRateMonitor:displayRateMonitor
+                      displayHelper:nil frequency:frequency];
+}
+- (instancetype)initWithCpuMonitor:(FTCPUMonitor *)cpuMonitor
+                     memoryMonitor:(FTMemoryMonitor *)memoryMonitor
+                displayRateMonitor:(FTDisplayRateMonitor *)displayRateMonitor
+                     displayHelper:(FTReadWriteHelper<FTMonitorValue *> *)displayHelper
+                         frequency:(NSTimeInterval)frequency {
     self = [super init];
     if (self) {
         _cpuMonitor = cpuMonitor;
-        _displayRateMonitor = displayRateMonitor;
         _memoryMonitor = memoryMonitor;
         _frequency = frequency;
         if (cpuMonitor || memoryMonitor) {
@@ -57,8 +65,13 @@
         }
         _cpuHelper = [[FTReadWriteHelper alloc]initWithValue:[FTMonitorValue new]];
         _memoryHelper = [[FTReadWriteHelper alloc]initWithValue:[FTMonitorValue new]];
-        _displayHelper = [[FTReadWriteHelper alloc]initWithValue:[FTMonitorValue new]];
-        [_displayRateMonitor addMonitorItem:_displayHelper];
+        if (displayHelper) {
+            _displayHelper = displayHelper;
+        } else if (displayRateMonitor) {
+            _displayRateMonitor = displayRateMonitor;
+            _displayHelper = [[FTReadWriteHelper alloc]initWithValue:[FTMonitorValue new]];
+            [_displayRateMonitor addMonitorItem:_displayHelper];
+        }
     }
     return self;
 }
@@ -70,8 +83,15 @@
         [value addSample:[self.memoryMonitor memoryUsage]];
     }];
 }
+- (void)stopDisplayMonitoring {
+    if (!_displayHelper || _finalDisplay) return;
+    [_displayRateMonitor removeMonitorItem:_displayHelper];
+    _displayRateMonitor = nil;
+    // The main queue may still be processing the unsubscribe when a Resource finishes.
+    _finalDisplay = _displayHelper.currentValue;
+}
 - (FTMonitorValue *)refreshDisplay{
-    return self.displayHelper.currentValue;
+    return self.finalDisplay ?: self.displayHelper.currentValue;
 }
 -(FTMonitorValue *)cpu{
     return self.cpuHelper.currentValue;

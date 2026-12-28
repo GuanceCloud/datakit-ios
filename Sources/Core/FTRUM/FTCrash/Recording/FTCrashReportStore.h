@@ -72,6 +72,9 @@ typedef NS_ENUM(NSUInteger, FTCrashReportCleanupPolicy) {
 
 #pragma mark - Reports API
 
+/// Read without delivering or deleting. Recovery checks installation ownership after disk I/O.
+- (NSArray<FTCrashReportDictionary *> *)allReports;
+
 /** Get all unsent report IDs. */
 @property(nonatomic, readonly, strong) NSArray<NSNumber *> *reportIDs;
 

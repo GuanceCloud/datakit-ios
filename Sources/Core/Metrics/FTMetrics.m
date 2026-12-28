@@ -18,15 +18,6 @@
 #import "FTPresetProperty.h"
 #import <time.h>
 
-#if TARGET_OS_OSX
-static NSString * const FTMetricPlatform = @"macos";
-#elif TARGET_OS_TV
-static NSString * const FTMetricPlatform = @"tvos";
-#else
-// Mac Catalyst uses the same RUM platform tag as iOS.
-static NSString * const FTMetricPlatform = @"ios";
-#endif
-
 static BOOL FTMetricString(NSString *value) {
     return [value isKindOfClass:NSString.class] &&
         [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length &&
@@ -142,11 +133,9 @@ static char FTMetricQueueKey;
 }
 
 - (void)writeRumFields:(NSDictionary *)fields tags:(NSDictionary *)tags time:(int64_t)time {
-    if (time <= 0 || !fields.count || !FTMetricString(tags[FT_APP_ID])) return;
-    NSMutableDictionary *official = [NSMutableDictionary dictionaryWithObject:FTMetricPlatform forKey:@"platform"];
-    NSArray *allowed = fields[@"launch"] ? @[FT_APP_ID, FT_ENV, FT_VERSION, FT_KEY_SERVICE, FT_COMMON_PROPERTY_DEVICE_UUID, FT_USER_ID]
-                                        : @[FT_APP_ID, FT_ENV, FT_VERSION, FT_KEY_SERVICE];
-    for (NSString *key in allowed) {
+    if (time <= 0 || !fields.count || !FTMetricString(tags[FT_APP_ID]) || !FTMetricString(tags[@"platform"])) return;
+    NSMutableDictionary *official = [NSMutableDictionary dictionary];
+    for (NSString *key in tags) {
         if (FTMetricString(tags[key])) official[key] = [tags[key] copy];
     }
     [self enqueue:@"rum_metrics" tags:@{} fields:[fields copy] linked:[official copy] time:time automatic:YES];
@@ -157,14 +146,33 @@ static char FTMetricQueueKey;
          linked:(NSDictionary *)linked time:(int64_t)time automatic:(BOOL)automatic {
     [self afterPendingWrites:^{
         @try {
-            FTPresetProperty *preset = [FTPresetProperty sharedInstance];
-            NSMutableDictionary *combined = [[preset applyModifier:tags] mutableCopy];
-            [combined addEntriesFromDictionary:linked];
-            NSDictionary *values = automatic ? fields : [preset applyModifier:fields];
-            NSArray *modified = [preset applyLineModifier:name tags:combined fields:values];
+            FTDataModifier dataModifier;
+            FTLineDataModifier lineModifier;
+            [FTPresetProperty.sharedInstance getDataModifier:&dataModifier lineDataModifier:&lineModifier];
+            if (!self->_writer) return;
+            NSDictionary *combined = linked;
+            NSDictionary *values = fields;
+            if (!automatic) {
+                // Shutdown can occur inside the first tag of a multi-key point.
+                FTDataModifier activeModifier = nil;
+                if (dataModifier) activeModifier = ^id(NSString *key, id value) {
+                    return self->_writer ? dataModifier(key, value) : nil;
+                };
+                NSMutableDictionary *business = [[FTPresetProperty applyModifier:activeModifier toDictionary:tags] mutableCopy];
+                if (!self->_writer) return;
+                [business addEntriesFromDictionary:linked];
+                // Flattening a tag and field with the same key makes redaction ambiguous.
+                for (NSString *key in business) {
+                    if (fields[key]) return;
+                }
+                combined = business;
+                values = [FTPresetProperty applyModifier:activeModifier toDictionary:fields];
+                if (!self->_writer) return;
+            }
+            NSArray *modified = [FTPresetProperty applyLineModifier:lineModifier measurement:name tags:combined fields:values];
             NSDictionary *finalTags = modified ? modified.firstObject : combined;
             NSDictionary *finalFields = modified ? modified.lastObject : values;
-            if (automatic && (![finalTags[@"platform"] isEqual:FTMetricPlatform] || !FTMetricString(finalTags[FT_APP_ID]))) return;
+            if (automatic && (![finalTags[@"platform"] isEqual:linked[@"platform"]] || !FTMetricString(finalTags[FT_APP_ID]))) return;
             if (!FTMetricFieldsAreValid(finalFields)) return;
             for (NSString *key in finalTags) {
                 if (!FTMetricString(key) || !FTMetricString(finalTags[key]) || finalFields[key]) return;

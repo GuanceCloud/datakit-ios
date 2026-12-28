@@ -1428,7 +1428,11 @@
 
     [types enumerateObjectsUsingBlock:^(NSNumber *type, NSUInteger index, BOOL *stop) {
         NSDate *eventTime = [startTime dateByAddingTimeInterval:index + 1];
-        FTRUMDataModel *model = [[FTRUMDataModel alloc] initWithType:type.unsignedIntegerValue time:eventTime];
+        FTRUMDataModel *model = type.unsignedIntegerValue == FTRUMDataViewStart
+            ? [[FTRUMViewModel alloc] initWithViewID:@"view" viewName:@"Home" viewReferrer:@""]
+            : [[FTRUMActionModel alloc] initWithActionName:@"Tap" actionType:@"click"];
+        model.type = type.unsignedIntegerValue;
+        model.time = eventTime;
         XCTAssertTrue([self processModel:model inTestSession:session]);
         XCTAssertEqualObjects([session valueForKey:@"lastInteractionTime"], eventTime);
     }];
@@ -4210,11 +4214,10 @@
     [wrapper setValue:@1797811260000000123LL forKey:@"crashDate"];
     NSMutableDictionary *report = [[self mockCrashReportWithAppStats:nil] mutableCopy];
     report[FTCrashField_User] = @{@"appState": @"startup", @"metricTags":@{@"app_id":@"original"}};
-    __block NSUInteger points = 0;
-    wrapper.incidentMetric = ^(NSDictionary *fields, NSDictionary *tags, int64_t time) {
-        points++;
-        XCTAssertEqualObjects(fields, (@{@"crash":@1}));
-        XCTAssertEqualObjects(tags, (@{@"app_id":@"original"}));
+    __block NSUInteger recoveries = 0;
+    wrapper.onCrashRecovered = ^(FTFatalErrorContextModel *context, int64_t time) {
+        recoveries++;
+        XCTAssertEqualObjects(context.metricTags, (@{@"app_id":@"original"}));
         XCTAssertEqual(time, 1797811260000000123LL);
     };
     __block NSUInteger calls = 0;
@@ -4231,7 +4234,7 @@
         XCTAssertEqual(reports.count, 0u);
     }];
     XCTAssertEqual(calls, 1u);
-    XCTAssertEqual(points, 1u);
+    XCTAssertEqual(recoveries, 1u);
 }
 
 - (void)testCrashIssueDataProviderUsesHistoricalFactsAndProtectsReservedFields{

@@ -21,6 +21,7 @@
 #import "FTExtensionDataManager.h"
 #import "FTConstants.h"
 void *FTAppExtensionQueueTag = &FTAppExtensionQueueTag;
+static NSString * const FTQueueEntryID = @"_ft_queue_id";
 NSString * const FT_MOBILE_CONFIG = @"MOBILE_CONFIG";
 NSString * const FT_RUM_CONFIG = @"RUM_CONFIG";
 NSString * const FT_TRACE_CONFIG = @"TRACE_CONFIG";
@@ -28,6 +29,7 @@ NSString * const FT_LOGGER_CONFIG = @"LOGGER_CONFIG";
 @interface FTExtensionDataManager()
 @property (nonatomic, strong) dispatch_queue_t appExtensionQueue;
 @property (nonatomic, strong) NSMutableDictionary *filePaths;
+@property (nonatomic, strong) NSMutableSet<NSString *> *importingGroups;
 @end
 @implementation FTExtensionDataManager
 + (instancetype)sharedInstance {
@@ -43,6 +45,7 @@ NSString * const FT_LOGGER_CONFIG = @"LOGGER_CONFIG";
         self.appExtensionQueue = dispatch_queue_create("com.ft.extension", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(self.appExtensionQueue, FTAppExtensionQueueTag, &FTAppExtensionQueueTag, NULL);
         _filePaths = [[NSMutableDictionary alloc]init];
+        _importingGroups = [NSMutableSet set];
         _maxCount = NSIntegerMax;
     }
     return self;
@@ -94,6 +97,13 @@ NSString * const FT_LOGGER_CONFIG = @"LOGGER_CONFIG";
     } @catch (NSException *exception) {
         
     }
+}
+// Preserve ordering with group changes and subsequent reads without holding the SDK lock during I/O.
+- (void)enqueueLoggerConfig:(NSDictionary *)loggerConfig {
+    NSDictionary *snapshot = [loggerConfig copy];
+    dispatch_async(self.appExtensionQueue, ^{
+        [self writeLoggerConfig:snapshot];
+    });
 }
 -(void)writeLoggerConfig:(NSDictionary *)loggerConfig{
     @try {
@@ -163,25 +173,7 @@ NSString * const FT_LOGGER_CONFIG = @"LOGGER_CONFIG";
     }
 }
 - (NSUInteger)fileDataCountForGroupIdentifier:(NSString *)groupIdentifier {
-    @try {
-        if (![groupIdentifier isKindOfClass:NSString.class] || !groupIdentifier.length) {
-            return 0;
-        }
-        __block NSUInteger count = 0;
-        dispatch_block_t block = ^() {
-            NSString *path = [self filePathForApplicationGroupIdentifier:groupIdentifier];
-            NSArray *array = [[NSMutableArray alloc] initWithContentsOfFile:path];
-            count = array.count;
-        };
-        if (dispatch_get_specific(FTAppExtensionQueueTag)) {
-            block();
-        } else {
-            dispatch_sync(self.appExtensionQueue, block);
-        }
-        return count;
-    } @catch (NSException *exception) {
-        return 0;
-    }
+    return [self readAllEventsWithGroupIdentifier:groupIdentifier].count;
 }
 - (NSString *)filePathForApplicationGroupIdentifier:(NSString *)groupIdentifier {
     @try {
@@ -263,92 +255,112 @@ NSString * const FT_LOGGER_CONFIG = @"LOGGER_CONFIG";
         return NO;
     }
 }
-- (BOOL)writeEvent:(NSDictionary *)event groupIdentifier:(NSString *)groupIdentifier {
-    if (event == nil) {
-        return NO;
-    }
-    __block BOOL result = NO;
+// Atomic replacement protects readers. Coordinate each read-modify-write with
+// the other processes sharing the group, without holding the file during import.
+- (BOOL)updateEventsForGroup:(NSString *)group change:(BOOL (^)(NSMutableArray *entries))change {
+    if (![group isKindOfClass:NSString.class] || !group.length) return NO;
+    __block BOOL updated = NO;
     dispatch_block_t block = ^{
-        NSString *path = [self.filePaths objectForKey:groupIdentifier];
-        if(!path){
-            path = [self filePathForApplicationGroupIdentifier:groupIdentifier];
-            if(![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-                [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
-            }
-            [self.filePaths setValue:path forKey:groupIdentifier];
-        }
-        NSMutableArray *array = [[NSMutableArray alloc] initWithContentsOfFile:path];
-        if (array.count) {
-            if(array.count>=self.maxCount){
-                [array removeObjectAtIndex:0];
-            }
-            [array addObject:event];
-        } else {
-            array = [NSMutableArray arrayWithObject:event];
-        }
-        NSError *err = NULL;
-        NSData *data= [NSPropertyListSerialization dataWithPropertyList:array
-                                                                 format:NSPropertyListBinaryFormat_v1_0
-                                                                options:0
-                                                                  error:&err];
-        if (path.length && data.length) {
-            result = [data  writeToFile:path options:NSDataWritingAtomic error:nil];
-        }
+        NSString *path = [self filePathForApplicationGroupIdentifier:group];
+        if (!path.length) return;
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        [coordinator coordinateWritingItemAtURL:[NSURL fileURLWithPath:path] options:0 error:nil byAccessor:^(NSURL *url) {
+            NSMutableArray *entries = [[NSMutableArray alloc] initWithContentsOfURL:url] ?: [NSMutableArray array];
+            if (!change(entries)) return;
+            NSData *data = [NSPropertyListSerialization dataWithPropertyList:entries
+                format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+            updated = [data writeToURL:url options:NSDataWritingAtomic error:nil];
+        }];
     };
-    if (dispatch_get_specific(FTAppExtensionQueueTag)) {
-        block();
-    } else {
-        dispatch_sync(self.appExtensionQueue, block);
-    }
-    return result;
+    if (dispatch_get_specific(FTAppExtensionQueueTag)) block();
+    else dispatch_sync(self.appExtensionQueue, block);
+    return updated;
+}
+
+- (BOOL)writeEvent:(NSDictionary *)event groupIdentifier:(NSString *)groupIdentifier {
+    if (!event) return NO;
+    return [self updateEventsForGroup:groupIdentifier change:^BOOL(NSMutableArray *entries) {
+        if (entries.count && entries.count >= self.maxCount) [entries removeObjectAtIndex:0];
+        // Identical events, including equal timestamps, are independent queue entries.
+        NSMutableDictionary *entry = [event mutableCopy];
+        entry[FTQueueEntryID] = NSUUID.UUID.UUIDString;
+        [entries addObject:entry];
+        return YES;
+    }];
 }
 
 - (NSArray *)readAllEventsWithGroupIdentifier:(NSString *)groupIdentifier {
+    return [self eventsForGroup:groupIdentifier tailID:nil];
+}
+
+- (NSArray *)eventsForGroup:(NSString *)group tailID:(NSString * __autoreleasing *)tailID {
     @try {
-        if (![groupIdentifier isKindOfClass:NSString.class] || !groupIdentifier.length) {
-            return @[];
-        }
-        __block NSArray *dataArray = @[];
-        dispatch_block_t block = ^() {
-            NSString *path = [self filePathForApplicationGroupIdentifier:groupIdentifier];
-            NSMutableArray *array = [[NSMutableArray alloc] initWithContentsOfFile:path];
-            dataArray = array;
+        if (![group isKindOfClass:NSString.class] || !group.length) return @[];
+        __block NSMutableArray *events;
+        dispatch_block_t block = ^{
+            NSString *path = [self filePathForApplicationGroupIdentifier:group];
+            events = [[NSMutableArray alloc] initWithContentsOfFile:path];
         };
-        if (dispatch_get_specific(FTAppExtensionQueueTag)) {
-            block();
-        } else {
-            dispatch_sync(self.appExtensionQueue, block);
+        if (dispatch_get_specific(FTAppExtensionQueueTag)) block();
+        else dispatch_sync(self.appExtensionQueue, block);
+        if (tailID) *tailID = events.lastObject[FTQueueEntryID];
+        // Keep queue metadata out of public reads, modifiers and completion callbacks.
+        for (NSUInteger i = 0; i < events.count; i++) {
+            if (!events[i][FTQueueEntryID]) continue;
+            NSMutableDictionary *event = [events[i] mutableCopy];
+            [event removeObjectForKey:FTQueueEntryID];
+            events[i] = event;
         }
-        return dataArray;
+        return events;
     } @catch (NSException *exception) {
         return @[];
     }
 }
 
+// A modifier may reenter the host or restart it. Claim the group across
+// installations without holding a lock or the file queue during callbacks.
+- (NSArray *)consumeEventsForGroup:(NSString *)group consumer:(BOOL (^)(NSArray *events))consumer {
+    group = [group copy];
+    @synchronized (_importingGroups) {
+        if ([_importingGroups containsObject:group]) return @[];
+        [_importingGroups addObject:group];
+    }
+    @try {
+        NSString *tailID = nil;
+        NSArray *events = [self eventsForGroup:group tailID:&tailID];
+        if (!events.count) return events;
+        if (!consumer(events)) return @[];
+        [self updateEventsForGroup:group change:^BOOL(NSMutableArray *entries) {
+            NSUInteger end = 0;
+            if (tailID) {
+                // FIFO rollover can remove part or all of the original snapshot.
+                NSUInteger index = [entries indexOfObjectPassingTest:^BOOL(NSDictionary *entry, NSUInteger idx, BOOL *stop) {
+                    return [tailID isEqual:entry[FTQueueEntryID]];
+                }];
+                if (index == NSNotFound) return NO;
+                end = index + 1;
+            } else {
+                // Pre-upgrade files have no IDs. New appends always have one.
+                while (end < entries.count && end < events.count && !entries[end][FTQueueEntryID]) end++;
+            }
+            if (!end) return NO;
+            [entries removeObjectsInRange:NSMakeRange(0, end)];
+            return YES;
+        }];
+        return events;
+    } @finally {
+        @synchronized (_importingGroups) {
+            [_importingGroups removeObject:group];
+        }
+    }
+}
+
 - (BOOL)deleteEventsWithGroupIdentifier:(NSString *)groupIdentifier {
     @try {
-        if (![groupIdentifier isKindOfClass:NSString.class] || !groupIdentifier.length) {
-            return NO;
-        }
-        __block BOOL result = NO;
-        dispatch_block_t block = ^{
-            NSString *path = [self filePathForApplicationGroupIdentifier:groupIdentifier];
-            NSMutableArray *array = [[NSMutableArray alloc] initWithContentsOfFile:path];
-            [array removeAllObjects];
-            NSData *data= [NSPropertyListSerialization dataWithPropertyList:array
-                                                                     format:NSPropertyListBinaryFormat_v1_0
-                                                                    options:0
-                                                                      error:nil];
-            if (path.length && data.length) {
-                result = [data  writeToFile:path options:NSDataWritingAtomic error:nil];
-            }
-        };
-        if (dispatch_get_specific(FTAppExtensionQueueTag)) {
-            block();
-        } else {
-            dispatch_sync(self.appExtensionQueue, block);
-        }
-        return result ;
+        return [self updateEventsForGroup:groupIdentifier change:^BOOL(NSMutableArray *entries) {
+            [entries removeAllObjects];
+            return YES;
+        }];
     } @catch (NSException *exception) {
         return NO;
     }

@@ -59,7 +59,7 @@
 }
 
 - (BOOL)needsAllThreadsBacktrace {
-    return self.allThreadsBacktrace.length == 0;
+    return !self.timingOnly && self.allThreadsBacktrace.length == 0;
 }
 
 - (FTLongTaskANRData *)anrData {
@@ -104,7 +104,7 @@
     }
     // Retain an ended interval's stack for End, but do no further collection or I/O.
     if (!intervalActive()) return;
-    if (!event.hasPersistedANRData) {
+    if (!event.hasPersistedANRData && event.errorContextModel.lastSessionState) {
         [event updateErrorContext:self.dependencies.fatalErrorContext.currentContextModel];
     }
     // Recheck collection admission after context/capture work.
@@ -131,18 +131,6 @@
     if (event.needsAllThreadsBacktrace) next = MIN(next, event.nextFullStackAttemptNs);
     return MAX(next, d + NSEC_PER_MSEC);
 }
-- (void)submitMetricsForContext:(FTFatalErrorContextModel *)context
-                   startTimeNs:(long long)startTimeNs
-                      longTask:(BOOL)longTask
-                           anr:(BOOL)anr {
-    FTIncidentMetricHandler metric = self.dependencies.incidentMetric;
-    if (!metric || self.dataStore.isClosed || !context.metricTags.count || (!longTask && !anr)) return;
-    NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithCapacity:2];
-    if (longTask) fields[@"long_task"] = @1;
-    if (anr) fields[@"anr"] = @1;
-    metric([fields copy], context.metricTags, startTimeNs);
-}
-
 - (void)reportPreviousANRIfFound {
     __weak __typeof(self) weakSelf = self;
     dispatch_async(self.dataStore.queue, ^{
@@ -162,12 +150,8 @@
         }
         if (strongSelf.dataStore.isClosed) return;
         [strongSelf.dataStore deleteFile];
-        if (duration > 0) {
-            FTFatalErrorContextModel *context = data.errorContextModel;
-            BOOL freeze = context.metricFreezeThresholdNs > 0 && duration > context.metricFreezeThresholdNs &&
-                strongSelf.dependencies.fatalErrorContext.metricFreezeThresholdNs > 0;
-            [strongSelf submitMetricsForContext:context startTimeNs:data.startTimeNs longTask:freeze
-                                            anr:duration > FT_ANR_THRESHOLD_NS && strongSelf.dependencies.collectANRIssues];
+        if (duration > 0 && data.errorContextModel && strongSelf.dependencies.onLongTaskInterval) {
+            strongSelf.dependencies.onLongTaskInterval(data.errorContextModel, data.startTimeNs, duration);
         }
         [strongSelf.dependencies.writer lastFatalErrorIfFound:errorDate];
     });

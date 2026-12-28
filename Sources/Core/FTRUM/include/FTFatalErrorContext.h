@@ -27,9 +27,6 @@ NS_ASSUME_NONNULL_BEGIN
 typedef void (^FTCrashContextChange)(NSDictionary *context);
 
 
-/// Enqueues immutable incident facts from the detector or safe report parsing queue.
-typedef void (^FTIncidentMetricHandler)(NSDictionary *fields, NSDictionary *tags, int64_t time);
-
 @interface FTFatalErrorContextModel : NSObject<FTDictionaryConvertible>
 @property (nonatomic, copy, nullable) NSDictionary *metricTags;
 /// Zero disables long task counting for this incident.

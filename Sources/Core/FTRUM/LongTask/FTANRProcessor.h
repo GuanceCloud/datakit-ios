@@ -23,6 +23,8 @@
 #import "FTErrorDataProtocol.h"
 NS_ASSUME_NONNULL_BEGIN
 @interface FTLongTaskActiveEvent : NSObject
+/// No sampled session or issue provider needs a stack for this interval.
+@property (nonatomic, assign) BOOL timingOnly;
 @property (nonatomic, assign) BOOL mainStackAttempted;
 @property (nonatomic, assign) uint64_t effectiveDurationNs;
 @property (nonatomic, assign) uint64_t nextFullStackAttemptNs;
@@ -54,13 +56,8 @@ NS_ASSUME_NONNULL_BEGIN
       ignoreBackgroundLongTaskAndANR:(BOOL)ignoreBackground;
 - (void)updateEvent:(FTLongTaskActiveEvent *)event intervalActive:(BOOL (^)(void))intervalActive acceptsResult:(BOOL (^)(void))acceptsResult;
 - (uint64_t)nextCheckpointForEvent:(FTLongTaskActiveEvent *)event;
-/// Merge the two eligible counters for a single detector interval before delivery.
-- (void)submitMetricsForContext:(nullable FTFatalErrorContextModel *)context
-                   startTimeNs:(long long)startTimeNs
-                      longTask:(BOOL)longTask
-                           anr:(BOOL)anr;
 - (void)reportPreviousANRIfFound;
-/// Detail processing only. The startup scan submits metrics for eligible snapshots.
+/// Detail processing only. The startup scan delivers the recovered interval once.
 - (long long)reportANRData:(FTLongTaskANRData *)data;
 @end
 NS_ASSUME_NONNULL_END

@@ -50,9 +50,10 @@
 @property (nonatomic, readwrite, assign) BOOL introspectMemory;
 @property (nonatomic, readwrite, copy) NSString *bundleName;
 
+@property (nonatomic, weak) FTFatalErrorContext *contextOwner;
 @property (nonatomic, strong) FTCrashReportStore *reportStore;
-@property (nonatomic, strong) FTCrashReportWrapper *crashReportWrapper;
-@property (nonatomic, weak, nullable) id<FTRUMDataWriteProtocol> writer;
+@property (atomic, strong) FTCrashReportWrapper *crashReportWrapper;
+@property (atomic, weak, nullable) id<FTRUMDataWriteProtocol> writer;
 @end
 
 static FTCrash *sharedHandler = nil;
@@ -77,11 +78,28 @@ static mach_port_t main_thread_id;
 + (void)reinstallHandlers {
     ftcrash_reinstallHandlers();
 }
-+ (void)setIncidentMetricHandler:(FTIncidentMetricHandler)handler {
-    [self shared].crashReportWrapper.incidentMetric = handler;
+- (void)observeContext:(FTFatalErrorContext *)context initialInfo:(NSDictionary *)initialInfo {
+    @synchronized (self) {
+        self.contextOwner = context;
+    }
+    [self publishInfo:initialInfo owner:context];
+    __weak FTFatalErrorContext *owner = context;
+    context.onChange = ^(NSDictionary *info) {
+        FTFatalErrorContext *source = owner;
+        if (source) [self publishInfo:info owner:source];
+    };
 }
 + (void)clearIssueDataProvider {
-    sharedHandler.crashReportWrapper.incidentMetric = nil;
+    @synchronized (sharedHandler) {
+        if (sharedHandler.contextOwner) {
+            sharedHandler.contextOwner.onChange = nil;
+            sharedHandler.contextOwner = nil;
+            // Process-wide crash monitors remain installed after SDK shutdown.
+            ftcrash_setUserInfoJSON("{\"collectionDisabled\":true}");
+        }
+    }
+    sharedHandler.writer = nil;
+    sharedHandler.crashReportWrapper.onCrashRecovered = nil;
     [sharedHandler.crashReportWrapper setIssueDataProvider:nil];
 }
 + (void)setupWithMonitoringType:(FTCrashCMonitorType)monitoring
@@ -92,20 +110,25 @@ static mach_port_t main_thread_id;
                            writer:writer
               enableMonitorMemory:memory
                  enableMonitorCpu:cpu
-                issueDataProvider:nil];
+                issueDataProvider:nil
+                  recoveryHandler:nil];
 }
 + (void)setupWithMonitoringType:(FTCrashCMonitorType)monitoring
                     writer:(id<FTRUMDataWriteProtocol>)writer
        enableMonitorMemory:(BOOL)memory
        enableMonitorCpu:(BOOL)cpu
       issueDataProvider:(nullable FTIssueDataProvider)issueDataProvider
+        recoveryHandler:(nullable FTCrashRecoveryHandler)handler
 {
     FTCrash *crash = sharedHandler ? sharedHandler : [self shared];
     crash.monitoring = monitoring;
+    FTCrashReportWrapper *parser = [FTCrashReportWrapper new];
+    [parser setEnableCpu:cpu];
+    [parser setEnableMemory:memory];
+    [parser setIssueDataProvider:issueDataProvider];
+    parser.onCrashRecovered = handler;
+    crash.crashReportWrapper = parser;
     crash.writer = writer;
-    [crash.crashReportWrapper setEnableCpu:cpu];
-    [crash.crashReportWrapper setEnableMemory:memory];
-    [crash.crashReportWrapper setIssueDataProvider:issueDataProvider];
     [crash install];
     [crash sendCrashReport];
 }
@@ -117,7 +140,6 @@ static mach_port_t main_thread_id;
         self.maxReportCount = 1;
         self.enableSigtermReporting = NO;
         self.reportStore = [[FTCrashReportStore alloc]init];
-        self.reportStore.reportCleanupPolicy = FTCrashReportCleanupPolicyNever;
         [[FTAppLifeCycle sharedInstance] addAppLifecycleDelegate:self];
     }
     return self;
@@ -131,8 +153,6 @@ static mach_port_t main_thread_id;
     if (self.monitoring == 0) {
         return;
     }
-    self.reportStore.reportCleanupPolicy = FTCrashReportCleanupPolicyNever;
-    self.reportStore.sink = self.crashReportWrapper;
     ftcrash_install(self.bundleName.UTF8String,installPath.UTF8String,self.monitoring);
 }
 -(id<FTBacktraceReporting>)backtraceReporting{
@@ -169,6 +189,9 @@ static mach_port_t main_thread_id;
     return nil;
 }
 - (void)setUserInfo:(NSDictionary *)userInfo{
+    [self publishInfo:userInfo owner:nil];
+}
+- (void)publishInfo:(NSDictionary *)userInfo owner:(FTFatalErrorContext *)owner {
     NSError *error = nil;
     NSData *userInfoJSON = nil;
     
@@ -183,7 +206,10 @@ static mach_port_t main_thread_id;
     
     NSString *userInfoString =
     userInfoJSON ? [[NSString alloc] initWithData:userInfoJSON encoding:NSUTF8StringEncoding] : nil;
-    ftcrash_setUserInfoJSON(userInfoString.UTF8String);
+    // Serialize outside the lock. An in-flight publication may finish after shutdown.
+    @synchronized (self) {
+        if (!owner || self.contextOwner == owner) ftcrash_setUserInfoJSON(userInfoString.UTF8String);
+    }
 }
 -(void)setMaxReportCount:(int)maxReportCount{
     _maxReportCount = maxReportCount;
@@ -244,27 +270,43 @@ static mach_port_t main_thread_id;
 #endif
 }
 - (void)sendCrashReport{
-    // One store and parser are shared across SDK restarts. Serialize read, completion
-    // and metric delivery so two launches cannot both read the same pending reports.
+    // Serialize recovery through cleanup so SDK restarts cannot read the same pending reports.
     static dispatch_once_t onceToken;
     static dispatch_queue_t recoveryQueue;
     dispatch_once(&onceToken, ^{
         recoveryQueue = dispatch_queue_create("com.ft.crash.recovery", DISPATCH_QUEUE_SERIAL);
     });
+    FTCrashReportWrapper *parser = self.crashReportWrapper;
+    __weak id<FTRUMDataWriteProtocol> destination = self.writer;
     dispatch_async(recoveryQueue, ^{
-        __weak __typeof(self) weakSelf = self;
-        [self.reportStore sendAllReportsWithCompletion:^(NSArray<id<FTCrashReport>> * _Nullable filteredReports, NSError * _Nullable error) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if(filteredReports.count>0 && [filteredReports[0] isKindOfClass:[FTCrashReportRUMModel class]]){
-                for (FTCrashReportRUMModel *report in filteredReports) {
-                    RUMModel *model = report.value;
-                    FTRUMWriteData *data = [[FTRUMWriteData alloc] initWithSource:model.source tags:model.tags fields:model.fields
-                        context:nil customTagKeys:nil customFieldKeys:nil time:model.createTime];
-                    data.cache = @NO;
-                    [strongSelf.writer writeRUMData:data];
-                }
+        BOOL (^ownsBatch)(void) = ^BOOL{
+            id<FTRUMDataWriteProtocol> writer = destination;
+            return writer && self.writer == writer && self.crashReportWrapper == parser;
+        };
+        if (!ownsBatch()) return;
+        NSArray *reports = [self.reportStore allReports];
+        if (!ownsBatch()) return;
+        [parser filterReports:reports admitDetails:^BOOL(NSArray *filteredReports) {
+            id<FTRUMDataWriteProtocol> writer = destination;
+            if (!writer || !ownsBatch()) return NO;
+            NSMutableArray<FTRUMWriteData *> *batch = [NSMutableArray arrayWithCapacity:filteredReports.count];
+            for (FTCrashReportRUMModel *report in filteredReports) {
+                RUMModel *model = report.value;
+                FTRUMWriteData *data = [[FTRUMWriteData alloc] initWithSource:model.source tags:model.tags fields:model.fields
+                    context:nil customTagKeys:nil customFieldKeys:nil time:model.createTime];
+                data.cache = @NO;
+                [batch addObject:data];
             }
-            [strongSelf.reportStore deleteAllReports];
+            if ([writer respondsToSelector:@selector(writeRecoveredRUMBatch:ifCurrent:)]) {
+                return [writer writeRecoveredRUMBatch:batch ifCurrent:ownsBatch];
+            }
+            // Widget writers have no customer modifiers or SQLite batch admission.
+            for (FTRUMWriteData *data in batch) {
+                if (!ownsBatch() || ![writer writeRUMData:data]) return NO;
+            }
+            return YES;
+        } onCompletion:^(NSArray *filteredReports, NSError *error) {
+            if (!error) [self.reportStore deleteAllReports];
         }];
     });
 }

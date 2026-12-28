@@ -23,7 +23,6 @@
 #import "NSWindow+FTAutoTrack.h"
 #import "FTAutoTrackProtocol.h"
 #import "FTSwizzler.h"
-#import "FTConstants.h"
 #import "NSDate+FTUtil.h"
 #import <objc/runtime.h>
 #import "FTAutoTrackHandler.h"
@@ -77,8 +76,7 @@ static char *viewControllerUUID = "viewControllerUUID";
     self.datakit_viewLoadStartTime = [NSDate date];
     return win;
 }
-// AppKit reuses the cached duration for View details on refocus. A metric
-// belongs only to the first key transition, before the start time is cleared.
+// Refocusing a window reuses its cached duration without repeating the first-key event.
 - (void)datakit_recordFirstKeyAtDate:(NSDate *)date {
     NSDate *start = self.datakit_viewLoadStartTime;
     if (!start) return;
@@ -88,9 +86,9 @@ static char *viewControllerUUID = "viewControllerUUID";
         duration = 0;
     }
     self.datakit_loadDuration = @(duration);
-    void (^metric)(NSDictionary *, int64_t) = [FTAutoTrackHandler sharedInstance].windowLoadingMetric;
-    if (metric && duration > 0) {
-        metric(@{FT_KEY_LOADING_TIME:@(duration)}, date.ft_nanosecondTimeStamp);
+    void (^onFirstKey)(int64_t, int64_t) = [FTAutoTrackHandler sharedInstance].onWindowFirstKey;
+    if (onFirstKey && duration > 0) {
+        onFirstKey(duration, date.ft_nanosecondTimeStamp);
     }
 }
 -(void)datakit_becomeKeyWindow{
@@ -100,7 +98,7 @@ static char *viewControllerUUID = "viewControllerUUID";
     }
     self.datakit_viewUUID = [NSUUID UUID].UUIDString;
     if([FTAutoTrack sharedInstance].addRumDatasDelegate){
-        if([self.datakit_loadDuration intValue]>0){
+        if([self.datakit_loadDuration longLongValue]>0){
             if( [[FTAutoTrack sharedInstance].addRumDatasDelegate respondsToSelector:@selector(onCreateView:loadTime:)]){
                 [[FTAutoTrack sharedInstance].addRumDatasDelegate onCreateView:self.datakit_windowName loadTime:self.datakit_loadDuration];
             }

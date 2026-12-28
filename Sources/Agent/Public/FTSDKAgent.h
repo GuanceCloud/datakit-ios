@@ -147,7 +147,8 @@ NS_ASSUME_NONNULL_BEGIN
 ///   - completion: callback after track completion
 - (void)trackEventFromExtensionWithGroupIdentifier:(NSString *)groupIdentifier completion:(nullable void (^)(NSString *groupIdentifier, NSArray *events)) completion;
 
-///  Actively sync data
+/// Request an upload of persisted data. This does not wait for queued metric writes.
+/// With automatic sync disabled, later writes need another upload request.
 - (void)flushSyncData;
 
 /// Shut down running objects within the SDK

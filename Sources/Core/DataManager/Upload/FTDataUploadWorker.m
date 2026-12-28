@@ -77,6 +77,8 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
     FTUploadWorkerState _uploadState;
     // Submission identity only; upload state is still owned by networkQueue.
     NSObject *_pendingImmediateSubmission;
+    // networkQueue only. A full page in another channel cannot reset a failed batch's retries.
+    NSMutableSet<NSString *> *_failedChannels;
 }
 -(instancetype)initWithSyncPageSize:(int)syncPageSize syncSleepTime:(int)syncSleepTime{
     self = [super init];
@@ -302,7 +304,10 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
         [strongSelf.uploadTimer invalidate];
     });
 }
-- (void)_flushSyncData:(BOOL)withSleep{
+- (void)_flushSyncData:(BOOL)withSleep {
+    [self scheduleUploadPass:withSleep continuing:NO];
+}
+- (void)scheduleUploadPass:(BOOL)withSleep continuing:(BOOL)continuing {
     if ([self isInvalidated]) {
         return;
     }
@@ -321,6 +326,7 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
         if (![strongSelf beginReservedUpload:withSleep]) {
             return;
         }
+        if (!continuing) strongSelf->_failedChannels = nil;
         BOOL needsNextUploadPass = NO;
         @try {
             if ([strongSelf isInvalidated]) {
@@ -328,7 +334,7 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
             }
             [[FTDataFilterManager sharedInstance] updateRemoteFilterIfNeededWithForce:NO];
             [strongSelf.errorSampledConsume checkRUMSessionOnErrorDatasExpired];
-            if([[FTTrackerEventDBTool sharedManager] getUploadDatasCount]>0){
+            if ([FTTrackerEventDBTool.sharedManager hasUploadData]) {
                 if([FTNetworkConnectivity sharedInstance].isConnected){
                     needsNextUploadPass = [strongSelf privateUpload];
                 }else{
@@ -343,7 +349,7 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
                 ![strongSelf isInvalidated] && [FTNetworkConnectivity sharedInstance].isConnected) {
                 FTInnerLogDebug(@"[NETWORK]: Upload pass has remaining data, schedule next upload pass");
                 if ([strongSelf beginImmediateUpload]) {
-                    [strongSelf _flushSyncData:NO];
+                    [strongSelf scheduleUploadPass:NO continuing:YES];
                 }
             }
         }
@@ -404,7 +410,12 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
     }
     return NO;
 }
+- (void)pauseChannel:(NSString *)type {
+    if (!_failedChannels) _failedChannels = [NSMutableSet set];
+    [_failedChannels addObject:type];
+}
 - (BOOL)flushWithType:(NSString *)type maxBatchesPerUploadPass:(NSInteger)maxBatchesPerUploadPass{
+    if ([_failedChannels containsObject:type]) return NO;
     NSInteger uploadBatchCount = 0;
     while (uploadBatchCount < maxBatchesPerUploadPass &&
            ![self isInvalidated]) {
@@ -418,27 +429,29 @@ typedef NS_ENUM(NSInteger, FTUploadWorkerState) {
             [FTDiagnosticsBridge batch:type count:events.count bytes:-1
                                  ageMs:MAX(0,(int64_t)(NSDate.date.timeIntervalSince1970*1000)-oldest) source:@"oldest_event_timestamp"];
         }
+        // Capture the original page before request-level View coalescing.
+        NSArray<NSString *> *recordIDs = [events valueForKey:@"_id"];
         FTRequest *request = [FTRequest createRequestWithEvents:events type:type];
         if (!request) {
+            [self pauseChannel:type];
             FTInnerLogError(@"[NETWORK][%@] Failed to create request", type);
             return NO;
         }
 
         if (![self flushWithRequest:request type:type]) {
+            [self pauseChannel:type];
             return NO;
         }
-        FTRecordModel *model = [events lastObject];
-        if (![[FTTrackerEventDBTool sharedManager] deleteItemWithType:type identify:model._id count:events.count]) {
+        // A clear or capacity eviction may already have removed these rows.
+        FTTrackerEventDBTool *db = FTTrackerEventDBTool.sharedManager;
+        NSInteger removed = db ? [db deleteUploadedRowsWithType:type recordIDs:recordIDs] : -1;
+        if (removed < 0) {
+            [self pauseChannel:type];
             FTInnerLogError(@"Failed to delete uploaded data from database");
             return NO;
         }
         [[request classSerialGenerator] increaseRequestSerialNumber];
 
-        if([type isEqualToString:FT_DATA_TYPE_LOGGING]){
-            [self.counter uploadLogCount:events.count];
-        }else if ([type isEqualToString:FT_DATA_TYPE_RUM]){
-            [self.counter uploadRUMCount:events.count];
-        }
         FTInnerLogDebug(@"[NETWORK][%@] Batch upload succeeded (number of events in this report:%lu)", type,(unsigned long)[events count]);
         uploadBatchCount++;
         if (events.count < self.uploadPageSize) {

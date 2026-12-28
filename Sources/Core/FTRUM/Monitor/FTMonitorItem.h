@@ -24,8 +24,8 @@ NS_ASSUME_NONNULL_BEGIN
 @class FTDisplayRateMonitor,FTCPUMonitor,FTMemoryMonitor,FTMonitorValue;
 /// Monitoring item, each ViewHandler in RUM contains a monitoring item to monitor data during the View lifecycle (memory, CPU, fps)
 @interface FTMonitorItem : NSObject
-/// fps monitor
-@property (nonatomic, strong) FTDisplayRateMonitor *displayRateMonitor;
+/// Only set when this item owns the FPS subscription.
+@property (nonatomic, strong, nullable) FTDisplayRateMonitor *displayRateMonitor;
 /// cpu monitor
 @property (nonatomic, strong) FTCPUMonitor *cpuMonitor;
 /// memory monitor
@@ -41,8 +41,16 @@ NS_ASSUME_NONNULL_BEGIN
                      memoryMonitor:(nullable FTMemoryMonitor *)memoryMonitor
                 displayRateMonitor:(nullable FTDisplayRateMonitor *)displayRateMonitor
                          frequency:(NSTimeInterval)frequency;
+/// A supplied helper remains subscribed and managed by its Metrics window.
+- (instancetype)initWithCpuMonitor:(nullable FTCPUMonitor *)cpuMonitor
+                     memoryMonitor:(nullable FTMemoryMonitor *)memoryMonitor
+                displayRateMonitor:(nullable FTDisplayRateMonitor *)displayRateMonitor
+                     displayHelper:(nullable FTReadWriteHelper<FTMonitorValue *> *)displayHelper
+                         frequency:(NSTimeInterval)frequency;
+/// Freeze FPS for late View writes and remove only this item's own subscription.
+- (void)stopDisplayMonitoring;
 /// Get fps data
-- (FTMonitorValue *)refreshDisplay;
+- (nullable FTMonitorValue *)refreshDisplay;
 /// Get cpu data
 - (FTMonitorValue *)cpu;
 /// Get memory data
