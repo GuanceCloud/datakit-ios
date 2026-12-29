@@ -1,3 +1,13 @@
+# 1.6.11-alpha.3
+
+1. Fixed Session Replay ignoring cached and live remote configuration when both local sampling rates were zero. Setting either the session or error sampling rate to 100% remotely can now enable recording in the current RUM session.
+2. Session Replay initialization now fails if storage directories for recordings or images cannot be created. Initialization can be retried once storage is available.
+3. Fixed `clearAllSessionReplayDataWithCompletion:` incorrectly reporting success when the SDK could not access the Replay cache directory.
+4. On macOS, Session Replay now monitors mouse events only while native recording is active.
+5. Added `rumMetrics` to the debug description of `FTRumConfig`.
+
+---
+
 # 1.6.11-alpha.2
 
 1. Added `FTMetrics` for custom counters and numeric metrics, with optional RUM context linking via `FTMetricsConfig`.
