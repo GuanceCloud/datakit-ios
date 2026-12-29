@@ -51,6 +51,7 @@
 #import "FTResourcesWriter.h"
 #import "FTDataStore.h"
 #import "FTFileWriter.h"
+#import "FTFilesOrchestrator.h"
 #import "FTReader.h"
 #import "FTRecordWriter.h"
 #import "FTResourceProcessor.h"
@@ -1787,6 +1788,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 // Record the concrete destination before delegating to the actual disk writer.
 @interface FTReplayWriterProbe : FTFileWriter
 @property (nonatomic, strong) FTFileWriter *target;
+@property (nonatomic, copy) dispatch_block_t beforeAppend;
 @property (nonatomic, copy) NSData *lastPayload;
 @property (nonatomic, assign) NSUInteger selections;
 @property (nonatomic, assign) NSUInteger appends;
@@ -1796,9 +1798,75 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 - (BOOL)appendData:(NSData *)data forceNewFile:(BOOL)force admission:(BOOL (^)(void))admission {
     self.lastPayload = data;
     self.selections++;
+    if (self.beforeAppend) self.beforeAppend();
     BOOL appended = [self.target appendData:data forceNewFile:force admission:admission];
     if (appended) self.appends++;
     return appended;
+}
+@end
+
+// Observe the real processor -> context -> writer path. The callback returns
+// after the queued writer has submitted to the serial file queue.
+@interface FTReplayObservedScope : FTFeatureScope
+@property (nonatomic, copy) dispatch_block_t onProcessor;
+@property (nonatomic, copy) dispatch_block_t onSelection;
+@property (nonatomic, assign) NSUInteger processed;
+@property (nonatomic, assign) NSUInteger selected;
+@property (nonatomic, assign) NSUInteger submitted;
+@end
+
+@implementation FTReplayObservedScope
+- (void)eventWriteContext:(FTFeatureWriteContext)block {
+    self.processed++;
+    if (self.onProcessor) self.onProcessor();
+    [super eventWriteContext:^(FTFeatureContext *context, id<FTWriter> writer) {
+        if (context.canWrite) {
+            self.selected++;
+            if (self.onSelection) self.onSelection();
+        }
+        block(context, writer);
+        if (context.canWrite) self.submitted++;
+    }];
+}
+@end
+
+// The external bridge supplies encoded bytes. This gate precedes Native archive
+// encoding and writer selection on the processor queue.
+@interface FTReplayObservedImages : FTResourcesWriter
+@property (nonatomic, copy) dispatch_block_t beforeEncoding;
+@end
+
+@implementation FTReplayObservedImages
+- (void)writeAdmittedResource:(FTEnrichedResource *)resource admission:(BOOL (^)(void))admission
+                  completion:(void (^)(BOOL))completion {
+    self.beforeEncoding();
+    [super writeAdmittedResource:resource admission:admission completion:completion];
+}
+@end
+
+@interface FTReplayObservedFile : FTFile
+@property (nonatomic, copy) dispatch_block_t insideAppend;
+@end
+
+@implementation FTReplayObservedFile
+- (BOOL)appendWithResult:(NSData *)data {
+    self.insideAppend();
+    return [super appendWithResult:data];
+}
+@end
+
+@interface FTReplayObservedOrchestrator : FTFilesOrchestrator
+@property (nonatomic, strong) id<FTFilesOrchestratorType> target;
+@property (nonatomic, copy) dispatch_block_t insideAppend;
+@end
+
+@implementation FTReplayObservedOrchestrator
+- (id<FTWritableFile>)getWritableFile:(long long)size forceNewFile:(BOOL)force {
+    FTFile *file = (FTFile *)[self.target getWritableFile:size forceNewFile:force];
+    if (!file) return nil;
+    FTReplayObservedFile *observed = [[FTReplayObservedFile alloc] initWithUrl:file.url];
+    observed.insideAppend = self.insideAppend;
+    return observed;
 }
 @end
 
@@ -5023,13 +5091,267 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [images write:@[asset]];
 }
 
+- (FTSessionReplayFeature *)startOfflineExternalSession:(NSString *)session {
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.externalRecorderMode = YES;
+    config.sessionReplaySamplingRate = 100;
+    [self.replay startWithSessionReplayConfig:config];
+    FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
+    XCTAssertNotNil(feature);
+    [FTModuleManager.sharedInstance syncProcess];
+    [self drainMainQueue];
+    [self.replay setExternalRecorderActive:YES];
+    FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+    [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:session, FT_KEY_VIEW_ID:@"view-A"}];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNormal);
+    return feature;
+}
+
+- (FTReplayObservedScope *)traceExternalRecords:(FTSessionReplayFeature *)feature {
+    FTFeatureScope *original = [feature valueForKey:@"recordScope"];
+    FTReplayObservedScope *scope = [[FTReplayObservedScope alloc] initWithStorage:original.storage
+        sampleStateProvider:[original valueForKey:@"sampleStateProvider"]];
+    [feature setValue:scope forKey:@"recordScope"];
+    return scope;
+}
+
+- (void)useOfflineUploads {
+    self.replay = [FTReplayOfflineTestRuntime new];
+    [self.replay setValue:[[FTCoreDirectory alloc] initWithDirectory:self.root] forKey:@"coreDirectory"];
+    [self.replay setValue:self.sharedStorage forKey:@"replayStorage"];
+}
+
+- (void)testResumeBatchCanBeDelayedOrRetiredAfterFileSubmission {
+    [self useOfflineUploads];
+    for (NSNumber *retire in @[@NO, @YES]) {
+        FTSessionReplayFeature *feature = [self startOfflineExternalSession:@"A"];
+        if (!feature) return;
+        FTReplayObservedScope *trace = [self traceExternalRecords:feature];
+        FTReplayWriterProbe *writer = [self observe:trace.storage key:@"authorizedWriter"];
+        dispatch_queue_t processors = [feature valueForKey:@"processorsQueue"];
+        NSMutableArray *expected = [NSMutableArray new];
+        for (NSUInteger i = 0; i < 23; i++) {
+            NSData *batch = [self segment:@"A" timestamps:@[@(1000 + i)]];
+            [expected addObject:batch];
+            [self.replay writeExternalSegment:[[NSString alloc] initWithData:batch encoding:NSUTF8StringEncoding] viewID:@"view-A"];
+        }
+        dispatch_sync(processors, ^{});
+        [self drainFiles];
+        XCTAssertEqual(writer.appends, 23u);
+        [self.replay stopRecording];
+        [self.replay startRecording];
+        NSData *resume = [self segment:@"A" timestamps:@[@1023]];
+        dispatch_suspend(self.files);
+        @try {
+            [self.replay writeExternalSegment:[[NSString alloc] initWithData:resume encoding:NSUTF8StringEncoding] viewID:@"view-A"];
+            dispatch_sync(processors, ^{});
+            XCTAssertEqual(trace.processed, 24u);
+            XCTAssertEqual(trace.selected, 24u);
+            XCTAssertEqual(trace.submitted, 24u);
+            XCTAssertEqual(writer.appends, 23u);
+            XCTAssertEqualObjects([NSCountedSet setWithArray:[self payloads:self.records.granted]], [NSCountedSet setWithArray:expected]);
+            if (retire.boolValue) [self.replay shutDown];
+            else [expected addObject:resume];
+        } @finally {
+            dispatch_resume(self.files);
+        }
+        [self drainFiles];
+        XCTAssertEqual(writer.appends, expected.count);
+        [self.replay shutDown];
+        [self drainFiles];
+        NSArray *persisted = [self payloads:self.records.granted];
+        XCTAssertEqual(persisted.count, expected.count);
+        XCTAssertEqualObjects([NSSet setWithArray:persisted], [NSSet setWithArray:expected]);
+        [self clearRuntime:self.replay expecting:YES];
+        XCTAssertEqual([self payloads:self.records.granted].count, 0u);
+    }
+}
+
+- (void)testSamplingLossBeforeSelectionAndFailedRecordAppendHaveDistinctOutcomes {
+    [self useOfflineUploads];
+    for (NSNumber *loseSampling in @[@YES, @NO]) {
+        FTSessionReplayFeature *feature = [self startOfflineExternalSession:@"A"];
+        if (!feature) return;
+        FTReplayObservedScope *trace = [self traceExternalRecords:feature];
+        FTReplayWriterProbe *writer = [self observe:trace.storage key:@"authorizedWriter"];
+        dispatch_queue_t processors = [feature valueForKey:@"processorsQueue"];
+        [self drainFiles];
+        NSURL *saved = loseSampling.boolValue ? nil : [self temporarilyBlockOpeningDirectory:self.records.granted];
+        dispatch_suspend(processors);
+        @try {
+            NSString *imageID = [self.replay saveExternalImageResourceData:[@"image" dataUsingEncoding:NSUTF8StringEncoding] mimeType:@"image/png"];
+            XCTAssertEqualObjects(imageID, @"78805a221a988e79ef3f42d7c5bfd418");
+            [self.replay writeExternalSegment:[self externalBatchForSession:@"A"] viewID:@"view-A"];
+            if (loseSampling.boolValue) {
+                FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+                [coordinator handleRUMContextMessage:@{}];
+                XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNone);
+            }
+        } @finally {
+            dispatch_resume(processors);
+        }
+        dispatch_sync(processors, ^{});
+        [self drainFiles];
+        if (saved) [self restoreDirectory:self.records.granted from:saved];
+        XCTAssertEqual(trace.processed, 1u);
+        XCTAssertEqual(trace.selected, loseSampling.boolValue ? 0u : 1u);
+        XCTAssertEqual(writer.selections, loseSampling.boolValue ? 0u : 1u);
+        XCTAssertEqual(writer.appends, 0u);
+        XCTAssertEqual([self payloads:self.records.granted].count, 0u);
+        XCTAssertEqual([self payloads:self.resources.granted].count, loseSampling.boolValue ? 0u : 1u);
+        [self.replay shutDown];
+        [self clearRuntime:self.replay expecting:YES];
+    }
+}
+
+- (NSString *)externalBatchForSession:(NSString *)session {
+    NSData *payload = [self segment:session timestamps:@[@1000]];
+    NSString *batch = [[NSString alloc] initWithData:payload encoding:NSUTF8StringEncoding];
+    return [batch stringByReplacingOccurrencesOfString:@"image-content-id" withString:@"78805a221a988e79ef3f42d7c5bfd418"];
+}
+
+- (void)testExternalWriteCheckpoints {
+    [self useOfflineUploads];
+    for (NSString *stage in @[@"processor", @"encoding", @"context", @"writer", @"files", @"beforeAppend", @"insideAppend", @"completed"]) {
+        for (NSString *action in @[@"continue", @"pause", @"view", @"shutdown", @"core", @"restart", @"clear", @"switch"]) {
+            @autoreleasepool {
+                [self verifyStage:stage action:action];
+            }
+        }
+    }
+}
+
+- (void)verifyStage:(NSString *)stage action:(NSString *)action {
+    NSString *scenario = [NSString stringWithFormat:@"%@ / %@", stage, action];
+    BOOL core = [action isEqual:@"core"];
+    BOOL restart = [action isEqual:@"restart"];
+    BOOL switchAccount = [action isEqual:@"switch"];
+    BOOL clear = [action isEqual:@"clear"] || switchAccount;
+    BOOL close = core || restart || switchAccount || [action isEqual:@"shutdown"];
+    if (core) {
+        FTSDKConfig *sdk = [[FTSDKConfig alloc] initWithDatakitUrl:@"http://127.0.0.1:9529"];
+        sdk.autoSync = NO;
+        sdk.enableDataFilter = NO;
+        [FTSDKAgent startWithConfigOptions:sdk];
+    }
+    FTSessionReplayFeature *feature = [self startOfflineExternalSession:@"A"];
+    if (!feature) return;
+    FTReplayObservedScope *trace = [self traceExternalRecords:feature];
+    FTReplayWriterProbe *writer = [self observe:trace.storage key:@"authorizedWriter"];
+    FTReplayWriterProbe *imageWriter = [self observe:[feature valueForKeyPath:@"resourceScope.storage"] key:@"authorizedWriter"];
+    dispatch_queue_t processors = [feature valueForKey:@"processorsQueue"];
+    dispatch_queue_t context = [self.sharedStorage valueForKey:@"contextQueue"];
+    XCTestExpectation *entered = [[XCTestExpectation alloc] initWithDescription:scenario];
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    dispatch_block_t gate = ^{
+        [entered fulfill];
+        XCTAssertEqual(dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)), 0L, @"%@", scenario);
+    };
+    BOOL processor = [stage isEqual:@"processor"];
+    BOOL encoding = [stage isEqual:@"encoding"];
+    BOOL waitingContext = [stage isEqual:@"context"];
+    BOOL waitingWriter = [stage isEqual:@"writer"];
+    BOOL files = [stage isEqual:@"files"];
+    BOOL inside = [stage isEqual:@"insideAppend"];
+    BOOL completed = [stage isEqual:@"completed"];
+    if (processor) dispatch_async(processors, gate);
+    if (encoding) {
+        FTReplayObservedImages *images = [[FTReplayObservedImages alloc] initForExternalImagesWithFeatureScope:[feature valueForKey:@"resourceScope"]];
+        images.beforeEncoding = gate;
+        [feature setValue:images forKey:@"externalResourceWriter"];
+    }
+    if (waitingContext) {
+        // Enqueue the gate after image selection but before record selection.
+        trace.onProcessor = ^{ dispatch_async(context, gate); };
+    }
+    if (waitingWriter) trace.onSelection = gate;
+    if (files) dispatch_async(self.files, gate);
+    if ([stage isEqual:@"beforeAppend"]) writer.beforeAppend = gate;
+    if (inside) {
+        FTReplayObservedOrchestrator *orchestrator = [FTReplayObservedOrchestrator new];
+        orchestrator.target = [writer.target valueForKey:@"orchestrator"];
+        orchestrator.insideAppend = gate;
+        [writer.target setValue:orchestrator forKey:@"orchestrator"];
+    }
+    NSData *bytes = [@"image" dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *imageID = [self.replay saveExternalImageResourceData:bytes mimeType:@"image/png"];
+    XCTAssertEqualObjects(imageID, @"78805a221a988e79ef3f42d7c5bfd418", @"%@", scenario);
+    NSString *segment = [self externalBatchForSession:@"A"];
+    [self.replay writeExternalSegment:segment viewID:@"view-A"];
+    if (!completed) [self waitForExpectations:@[entered] timeout:5];
+    if (completed || files || inside || [stage isEqual:@"beforeAppend"]) dispatch_sync(processors, ^{});
+    if (completed || waitingContext || waitingWriter) [self drainFiles];
+    XCTestExpectation *cleared = clear ? [self expectationWithDescription:scenario] : nil;
+    @try {
+        if ([action isEqual:@"pause"]) {
+            [self.replay stopRecording];
+            [self.replay startRecording];
+        } else if ([action isEqual:@"view"]) {
+            FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+            [coordinator handleRUMContextMessage:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"A", FT_KEY_VIEW_ID:@"view-B"}];
+        } else if (core) [FTSDKAgent shutDown];
+        else if (close) [self.replay shutDown];
+        if (close) XCTAssertTrue(trace.storage.invalidated, @"%@", scenario);
+        if (restart) [self startOfflineExternalSession:@"B"];
+        if (clear) {
+            [self.replay clearAllSessionReplayDataWithCompletion:^(BOOL ok) {
+                XCTAssertTrue(ok, @"%@", scenario);
+                XCTAssertTrue(NSThread.isMainThread);
+                [cleared fulfill];
+            }];
+        }
+    } @finally {
+        dispatch_semaphore_signal(release);
+    }
+    if (clear) [self waitForExpectations:@[cleared] timeout:5];
+    if (switchAccount) [self startOfflineExternalSession:@"B"];
+    dispatch_sync(processors, ^{});
+    dispatch_sync(context, ^{});
+    [self drainFiles];
+    BOOL committedRecord = !close || inside || completed;
+    BOOL committedImage = !close || !(processor || encoding || files);
+    if (!clear) {
+        XCTAssertEqual(writer.appends, committedRecord ? 1u : 0u, @"%@", scenario);
+        XCTAssertEqual(imageWriter.appends, committedImage ? 1u : 0u, @"%@", scenario);
+    }
+    XCTAssertEqual(trace.processed, 1u, @"%@", scenario);
+    BOOL selected = !(close && (processor || encoding || waitingContext));
+    XCTAssertEqual(trace.selected, selected ? 1u : 0u, @"%@", scenario);
+    XCTAssertEqual(trace.submitted, trace.selected, @"%@", scenario);
+    NSArray *records = [self payloads:self.records.granted];
+    NSArray *images = [self payloads:self.resources.granted];
+    XCTAssertEqualObjects(records, !clear && committedRecord ? @[[segment dataUsingEncoding:NSUTF8StringEncoding]] : @[], @"%@", scenario);
+    XCTAssertEqual(images.count, !clear && committedImage ? 1u : 0u, @"%@", scenario);
+    if (images.count) XCTAssertEqualObjects([[FTEnrichedResource alloc] initWithData:images.firstObject].identifier, imageID);
+    if (switchAccount) {
+        NSString *fresh = [self externalBatchForSession:@"B"];
+        XCTAssertEqualObjects([self.replay saveExternalImageResourceData:bytes mimeType:@"image/png"], imageID);
+        [self.replay writeExternalSegment:fresh viewID:@"view-A"];
+        dispatch_sync([self.replay valueForKeyPath:@"sessionReplayFeature.processorsQueue"], ^{});
+        [self drainFiles];
+        XCTAssertEqualObjects([self payloads:self.records.granted], @[[fresh dataUsingEncoding:NSUTF8StringEncoding]]);
+        NSArray *assets = [self payloads:self.resources.granted];
+        XCTAssertEqual(assets.count, 1u);
+        if (assets.count) XCTAssertEqualObjects([[FTEnrichedResource alloc] initWithData:assets.firstObject].identifier, imageID);
+    }
+    [self.replay shutDown];
+    // Drain teardown separately so no queued deletion crosses into the next case.
+    __block NSUInteger callbacks = 0;
+    [self.replay clearAllSessionReplayDataWithCompletion:^(BOOL success) {
+        XCTAssertTrue(NSThread.isMainThread);
+        XCTAssertTrue(success, @"%@", scenario);
+        callbacks++;
+    }];
+    [self drainFiles];
+    [self drainMainQueue];
+    XCTAssertEqual(callbacks, 1u, @"%@", scenario);
+}
+
 - (void)checkShutdownAndRestartWithBusyContext:(BOOL)throughCore {
     FTSDKConfig *sdk = [[FTSDKConfig alloc] initWithDatakitUrl:@"http://127.0.0.1:9529"];
     sdk.autoSync = NO;
     sdk.enableDataFilter = NO;
-    self.replay = [FTReplayOfflineTestRuntime new];
-    [self.replay setValue:[[FTCoreDirectory alloc] initWithDirectory:self.root] forKey:@"coreDirectory"];
-    [self.replay setValue:self.sharedStorage forKey:@"replayStorage"];
+    [self useOfflineUploads];
     if (throughCore) [FTSDKAgent startWithConfigOptions:sdk];
     @try {
         FTSessionReplayConfig *config = [FTSessionReplayConfig new];
