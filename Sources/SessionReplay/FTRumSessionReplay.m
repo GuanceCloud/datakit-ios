@@ -30,27 +30,25 @@
 #import "FTWKWebViewHandler+SessionReplay.h"
 #import "FTModuleManager+Replay.h"
 
+static NSString *const FTRecordFeatureName = @"session-replay";
+
 @interface FTFeatureStores : NSObject
 @property (nonatomic, strong) FTFeatureStorage *storage;
 @property (nonatomic, strong) FTFeatureUpload *upload;
--(instancetype)initWithStorage:(FTFeatureStorage *)storage upload:(FTFeatureUpload *)upload;
+- (instancetype)initWithStorage:(FTFeatureStorage *)storage;
 @end
 @implementation FTFeatureStores
--(instancetype)initWithStorage:(FTFeatureStorage *)storage upload:(FTFeatureUpload *)upload{
+- (instancetype)initWithStorage:(FTFeatureStorage *)storage {
     self = [super init];
-    if(self){
-        _storage = storage;
-        _upload = upload;
-    }
+    if (self) _storage = storage;
     return self;
 }
 @end
 @interface FTRumSessionReplay ()<FTSessionReplayLifecycle>
 @property (nonatomic, strong) FTCoreDirectory *coreDirectory;
 @property (nonatomic, strong) FTPerformancePreset *performancePreset;
-@property (nonatomic, strong) NSMutableDictionary<NSString*,FTFeatureStores*>*stores;
-@property (nonatomic, strong) NSMutableDictionary<NSString*,id<FTRemoteFeature>>*features;
-@property (nonatomic, copy) NSString *source;
+@property (nonatomic, strong) NSDictionary<NSString *, FTFeatureStores *> *stores;
+@property (nonatomic, strong) NSDictionary<NSString *, id<FTRemoteFeature>> *features;
 // Protected by the lifecycle lock, including publication after directory preparation.
 @property (nonatomic, assign) NSUInteger shutdownGeneration;
 @property (atomic, strong) FTReplayStorage *replayStorage;
@@ -71,84 +69,77 @@ static dispatch_once_t onceToken;
     if(self){
         _coreDirectory = [[FTCoreDirectory alloc]initWithSubdirectoryPath:@"com.ft"];
         _performancePreset = [[FTPerformancePreset alloc]init];
-        _stores = [NSMutableDictionary new];
-        _features = [NSMutableDictionary new];
+        _stores = @{};
+        _features = @{};
     }
     return self;
 }
 - (void)startWithSessionReplayConfig:(FTSessionReplayConfig *)config {
     FTModuleManager *modules = FTModuleManager.sharedInstance;
     NSObject *token = modules.replayStartupToken;
-    if (!token) return;
+    if (!token || !config) return;
     NSUInteger generation;
-    FTCoreDirectory *directory;
+    FTReplayStorage *storage;
     @synchronized (self) {
-        if ([self sessionReplayFeature]) {
+        if (self.stores.count) {
             FTInnerLogInfo(@"[session-replay] already initialized; reusing existing feature stores");
             return;
         }
-        if (!config) return;
         // Zero rates leave recording idle but still allow cached and live remote updates.
         generation = self.shutdownGeneration;
-        directory = [self replayDirectory];
+        storage = [self prepareReplayStorage];
     }
-    if (!directory) return;
+    if (!storage) return;
     FTSessionReplayConfig *copyConfig = [config copy];
     [copyConfig mergeWithRemoteConfigModel:[FTRemoteConfigManager sharedInstance].lastRemoteModel];
 
-    // The synchronous bridge checks feature identity on return. Prepare only
-    // directories off main, outside the lifecycle lock and independent of a
-    // possibly busy file queue. Late work cannot activate a runtime.
-    __block FTFeatureDirectories *records;
-    __block FTFeatureDirectories *resources;
-    dispatch_block_t prepare = ^{
-        records = [directory writableDirectoriesForFeatureName:@"session-replay"];
-        if (records) resources = [directory writableDirectoriesForFeatureName:@"session-replay-resources"];
-    };
-    if (NSThread.isMainThread) {
-        dispatch_block_t work = dispatch_block_create(0, prepare);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
-        if (dispatch_block_wait(work, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC))) {
-            dispatch_block_cancel(work);
-            return;
-        }
-    } else {
-        prepare();
-    }
-    if (!records || !resources) return;
+    // Prepare on the caller outside the lifecycle lock. Shutdown can retire
+    // this start without waiting for directory creation or the file queue.
+    FTFeatureStorage *recordStorage = [storage prepareStorageForFeature:FTRecordFeatureName
+        performance:[self.performancePreset updateWithOverride:FTSessionReplayFeature.recordPerformanceOverride]];
+    if (!recordStorage) return;
 
+    FTResourcesFeature *resourcesFeature = [FTResourcesFeature new];
+    FTFeatureStorage *resourceStorage = [storage prepareStorageForFeature:resourcesFeature.name
+        performance:[self.performancePreset updateWithOverride:resourcesFeature.performanceOverride]];
+    if (!resourceStorage) {
+        [recordStorage invalidate];
+        return;
+    }
+
+    id<FTSessionOnErrorDataHandler> errorHandler = [self previousProcessErrorHandler];
     @synchronized (self) {
-        if (generation != self.shutdownGeneration || token != modules.replayStartupToken || [self sessionReplayFeature]) return;
-        FTReplayStorage *storage = [self prepareReplayStorage];
-        FTResourcesFeature *resourcesFeature = [FTResourcesFeature new];
-        FTFeatureStorage *recordStorage = [storage storageForFeature:@"session-replay" directories:records
-            performance:[self.performancePreset updateWithOverride:FTSessionReplayFeature.recordPerformanceOverride]];
-        if (!recordStorage) return;
-        FTFeatureStorage *resourceStorage = [storage storageForFeature:resourcesFeature.name directories:resources
-            performance:[self.performancePreset updateWithOverride:resourcesFeature.performanceOverride]];
-        if (!resourceStorage || ![modules registerReplayLifecycle:self forStartupToken:token]) {
+        // Core must be able to stop this instance before recovery, listeners or uploads start.
+        if (generation != self.shutdownGeneration || self.stores.count ||
+            ![modules registerReplayLifecycle:self forStartupToken:token]) {
             [resourceStorage invalidate];
             [recordStorage invalidate];
             return;
         }
 
-        // Creating the feature installs the RUM receiver and WebView service.
-        // Only activate recovery, receivers and uploaders after both stores exist.
-        [storage startWithAuthorization:copyConfig.initialAuthorization errorHandler:[self previousProcessErrorHandler]];
+        // Bind both stores together so a reentrant shutdown can invalidate the entire pair.
+        self.stores = @{FTRecordFeatureName: [[FTFeatureStores alloc] initWithStorage:recordStorage],
+                        resourcesFeature.name: [[FTFeatureStores alloc] initWithStorage:resourceStorage]};
+        // Queue recovery before the feature subscribes to live RUM errors.
+        [storage startWithAuthorization:copyConfig.initialAuthorization errorHandler:errorHandler];
         [[FTWKWebViewHandler sharedInstance] setEnableLinkRUMKeys:copyConfig.enableLinkRUMKeys];
-        FTSessionReplayFeature *feature = [[FTSessionReplayFeature alloc] initWithConfig:copyConfig];
-        feature.replayStorage = storage;
-        [self registerFeature:feature storage:recordStorage];
-        [self registerFeature:resourcesFeature storage:resourceStorage];
+        FTSessionReplayFeature *feature = [[FTSessionReplayFeature alloc] initWithConfig:copyConfig replayStorage:storage];
+        if (recordStorage.invalidated) {
+            [feature shutDown];
+            return;
+        }
+        self.features = @{feature.name: feature, resourcesFeature.name: resourcesFeature};
+        for (id<FTRemoteFeature> part in @[feature, resourcesFeature]) {
+            FTFeatureStores *store = self.stores[part.name];
+            store.upload = [self makeUploadForFeature:part storage:store.storage];
+            if (store.storage.invalidated) {
+                [store.upload cancel];
+                return;
+            }
+        }
         [feature startWithRecordStorage:recordStorage resourceStorage:resourceStorage];
         FTInnerLogInfo(@"[session-replay] initialized success");
     }
-}
-
-// Called under the lifecycle lock. Retry an unavailable cache location.
-- (FTCoreDirectory *)replayDirectory {
-    if (!self.coreDirectory) self.coreDirectory = [[FTCoreDirectory alloc] initWithSubdirectoryPath:@"com.ft"];
-    return self.coreDirectory;
 }
 
 - (id<FTSessionOnErrorDataHandler>)previousProcessErrorHandler {
@@ -159,9 +150,9 @@ static dispatch_once_t onceToken;
 - (FTReplayStorage *)prepareReplayStorage {
     FTReplayStorage *storage = self.replayStorage;
     if (!storage) {
-        FTCoreDirectory *directory = [self replayDirectory];
-        if (!directory) return nil;
-        storage = [[FTReplayStorage alloc] initWithDirectory:directory
+        if (!self.coreDirectory) self.coreDirectory = [[FTCoreDirectory alloc] initWithSubdirectoryPath:@"com.ft"];
+        if (!self.coreDirectory) return nil;
+        storage = [[FTReplayStorage alloc] initWithDirectory:self.coreDirectory
                                                 performance:self.performancePreset];
         self.replayStorage = storage;
     }
@@ -212,12 +203,6 @@ static dispatch_once_t onceToken;
     [[self sessionReplayFeature] stopRecording];
 }
 
-- (void)registerFeature:(id<FTRemoteFeature>)feature storage:(FTFeatureStorage *)storage {
-    FTFeatureUpload *upload = [self makeUploadForFeature:feature storage:storage];
-    self.stores[feature.name] = [[FTFeatureStores alloc] initWithStorage:storage upload:upload];
-    self.features[feature.name] = feature;
-}
-
 - (FTFeatureUpload *)makeUploadForFeature:(id<FTRemoteFeature>)feature storage:(FTFeatureStorage *)storage {
     FTFeatureUpload *upload = [FTFeatureUpload createWithFeatureName:feature.name fileReader:storage.reader
                                                         cacheWriter:storage.cacheWriter requestBuilder:feature.requestBuilder
@@ -235,8 +220,8 @@ static dispatch_once_t onceToken;
         self.shutdownGeneration++;
         FTSessionReplayFeature *feature = [self sessionReplayFeature];
         NSArray<FTFeatureStores *> *stores = self.stores.allValues;
-        [self.features removeAllObjects];
-        [self.stores removeAllObjects];
+        self.features = @{};
+        self.stores = @{};
         // Close both write paths before recorder or uploader teardown can release queued work.
         for (FTFeatureStores *store in stores) [store.storage invalidate];
         [feature shutDown];
@@ -246,7 +231,7 @@ static dispatch_once_t onceToken;
 
 - (FTSessionReplayFeature *)sessionReplayFeature {
     @synchronized (self) {
-        id feature = self.features[@"session-replay"];
+        id feature = self.features[FTRecordFeatureName];
         if ([feature isKindOfClass:FTSessionReplayFeature.class]) {
             return feature;
         }

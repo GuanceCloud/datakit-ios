@@ -1727,27 +1727,32 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 @interface FTRumSessionReplay (FTReplayStartupTestSeam)
 - (void)applyReplayAuthorization:(FTReplayAuthorization)authorization;
-- (void)registerFeature:(id<FTRemoteFeature>)feature storage:(FTFeatureStorage *)storage;
 - (FTFeatureUpload *)makeUploadForFeature:(id<FTRemoteFeature>)feature storage:(FTFeatureStorage *)storage;
 @end
 
 @interface FTReplayStartupTestRuntime : FTRumSessionReplay
 @property (nonatomic, assign) NSUInteger uploadCreations;
-@property (nonatomic, copy) dispatch_block_t beforeFirstFeatureRegistration;
+@property (nonatomic, copy) dispatch_block_t beforeActivation;
+@property (nonatomic, copy) dispatch_block_t beforeFirstUpload;
 @property (nonatomic, strong) id<FTSessionOnErrorDataHandler> errorHistory;
 @end
 
 @implementation FTReplayStartupTestRuntime
+- (void)runFirstUploadCheckpoint {
+    dispatch_block_t checkpoint = self.beforeFirstUpload;
+    self.beforeFirstUpload = nil;
+    if (checkpoint) checkpoint();
+}
 - (FTFeatureUpload *)makeUploadForFeature:(id<FTRemoteFeature>)feature storage:(FTFeatureStorage *)storage {
+    [self runFirstUploadCheckpoint];
     self.uploadCreations++;
     return [super makeUploadForFeature:feature storage:storage];
 }
-- (id<FTSessionOnErrorDataHandler>)previousProcessErrorHandler { return self.errorHistory; }
-- (void)registerFeature:(id<FTRemoteFeature>)feature storage:(FTFeatureStorage *)storage {
-    dispatch_block_t checkpoint = self.beforeFirstFeatureRegistration;
-    self.beforeFirstFeatureRegistration = nil;
+- (id<FTSessionOnErrorDataHandler>)previousProcessErrorHandler {
+    dispatch_block_t checkpoint = self.beforeActivation;
+    self.beforeActivation = nil;
     if (checkpoint) checkpoint();
-    [super registerFeature:feature storage:storage];
+    return self.errorHistory;
 }
 @end
 
@@ -1757,6 +1762,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 @implementation FTReplayOfflineTestRuntime
 - (FTFeatureUpload *)makeUploadForFeature:(id<FTRemoteFeature>)feature storage:(FTFeatureStorage *)storage {
+    [self runFirstUploadCheckpoint];
     return [[FTReplayTestCycleUploader alloc] initWithFeatureName:feature.name fileReader:storage.reader
         cacheWriter:storage.cacheWriter requestBuilder:feature.requestBuilder maxBatchesPerUpload:1
         performance:[FTPerformancePreset new] context:@{}];
@@ -1774,7 +1780,9 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 - (long long)getLastProcessFatalErrorTime { return self.fatalError; }
 @end
 
-@interface FTReplayStorage (FTReplayRevocationTestSeam)
+@interface FTReplayStorage (FTReplayStorageTestSeam)
+- (FTFeatureStorage *)storageForFeature:(NSString *)name directories:(FTFeatureDirectories *)directories
+                           performance:(FTPerformancePreset *)performance;
 - (void)scheduleRevocationRetry:(dispatch_block_t)retry;
 @end
 
@@ -1928,7 +1936,6 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     self.replay = [FTReplayStartupTestRuntime new];
     self.root = [[FTDirectory alloc] initWithSubdirectoryPath:NSUUID.UUID.UUIDString];
     FTCoreDirectory *core = [[FTCoreDirectory alloc] initWithDirectory:self.root];
-    [self.replay setValue:core forKey:@"coreDirectory"];
     self.performance = [FTPerformancePreset new];
     [self installProcessStorage:core];
     [self setStorageAuthorization:FTReplayAuthorizationPending];
@@ -1939,6 +1946,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 // A new process owns a fresh storage queue over the same directories.
 - (void)installProcessStorage:(FTCoreDirectory *)core {
+    [self.replay setValue:core forKey:@"coreDirectory"];
     self.sharedStorage = [[FTCountingReplayStorage alloc] initWithDirectory:core performance:self.performance];
     [self.replay setValue:self.sharedStorage forKey:@"replayStorage"];
     self.files = [self.sharedStorage valueForKey:@"filesQueue"];
@@ -2185,7 +2193,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
            inDirectory:self.records.errorSampled epochMillis:timestamp - 1000];
     dispatch_semaphore_t delivered = dispatch_semaphore_create(0);
     NSString *timeoutException = @"FTReplayStartupBusTimeout";
-    runtime.beforeFirstFeatureRegistration = ^{
+    runtime.beforeFirstUpload = ^{
         // Startup holds its lifecycle lock, and Replay has not selected a sample state yet.
         [modules postMessageWithKey:FTMessageKeyRumError message:[self errorAt:timestamp]];
         [modules rumContextWithCompletion:^(NSDictionary *context) {
@@ -3049,13 +3057,12 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     }];
     FTReplayOfflineTestRuntime *offline = [FTReplayOfflineTestRuntime new];
     if (sessionDuringStart) {
-        offline.beforeFirstFeatureRegistration = ^{
+        offline.beforeFirstUpload = ^{
             [source publishReplaySession];
             [source drainMainQueue];
         };
     }
     self.replay = offline;
-    [self.replay setValue:[[FTCoreDirectory alloc] initWithDirectory:self.root] forKey:@"coreDirectory"];
     [self.replay setValue:self.sharedStorage forKey:@"replayStorage"];
     config.sessionReplaySamplingRate = 0;
     config.sessionReplayOnErrorSamplingRate = 0;
@@ -4914,6 +4921,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         for (FTDirectory *directory in directories) [saved addObject:[self temporarilyBlockOpeningDirectory:directory]];
         for (NSUInteger attempt = 0; attempt < 2; attempt++) {
             [runtime startWithSessionReplayConfig:config];
+            [runtime startRecording];
             [self drainFiles];
             XCTAssertNil([runtime valueForKey:@"sessionReplayFeature"]);
             XCTAssertEqual([[runtime valueForKey:@"stores"] count], 0u);
@@ -4986,33 +4994,113 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     [self verifyRecoveredRuntime:(FTReplayStartupTestRuntime *)self.replay config:config];
 }
 
-- (void)testTimedOutMainThreadStartCannotPublishOverRetry {
-    FTReplayDelayedDirectory *delayed = [[FTReplayDelayedDirectory alloc] initWithDirectory:self.root];
-    [self.replay setValue:delayed forKey:@"coreDirectory"];
-    dispatch_semaphore_t release = dispatch_semaphore_create(0);
-    XCTestExpectation *finished = [self expectationWithDescription:@"Late preparation finished"];
+- (void)testStartupBuildsEachStoreOnTheCallerBeforePublishingReplay {
+    FTReplayDelayedDirectory *directory = [[FTReplayDelayedDirectory alloc] initWithDirectory:self.root];
+    [self installProcessStorage:directory];
+    FTReplayStartupTestRuntime *runtime = (FTReplayStartupTestRuntime *)self.replay;
+    FTCountingReplayStorage *storage = self.sharedStorage;
+    NSUInteger initialCount = storage.storageCreations;
     __block NSUInteger calls = 0;
-    delayed.onPrepare = ^{
-        XCTAssertFalse(NSThread.isMainThread);
-        if (++calls == 1) {
-            XCTAssertEqual(dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0L);
-        } else {
-            [finished fulfill];
-        }
+    NSThread *caller = NSThread.currentThread;
+    directory.onPrepare = ^{
+        XCTAssertEqual(NSThread.currentThread, caller);
+        XCTAssertEqual(storage.storageCreations, initialCount + calls);
+        calls++;
+    };
+    FTModuleManager *modules = FTModuleManager.sharedInstance;
+    __weak FTReplayStartupTestRuntime *weakRuntime = runtime;
+    runtime.beforeActivation = ^{
+        XCTAssertEqual(storage.storageCreations, initialCount + 2);
+        XCTAssertNotEqual([modules getRegisterService:@protocol(FTSessionReplayLifecycle)], weakRuntime);
     };
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
     config.startRecordingImmediately = NO;
     XCTAssertTrue(NSThread.isMainThread);
-    [self.replay startWithSessionReplayConfig:config];
-    XCTAssertNil([self.replay valueForKey:@"sessionReplayFeature"]);
-    [self.replay setValue:[[FTCoreDirectory alloc] initWithDirectory:self.root] forKey:@"coreDirectory"];
-    [self.replay startWithSessionReplayConfig:config];
-    FTSessionReplayFeature *feature = [self.replay valueForKey:@"sessionReplayFeature"];
+    [runtime startWithSessionReplayConfig:config];
+    FTSessionReplayFeature *feature = [runtime valueForKey:@"sessionReplayFeature"];
     XCTAssertNotNil(feature);
-    dispatch_semaphore_signal(release);
-    [self waitForExpectations:@[finished] timeout:3];
-    XCTAssertEqual(feature, [self.replay valueForKey:@"sessionReplayFeature"]);
-    XCTAssertEqual(((FTReplayStartupTestRuntime *)self.replay).uploadCreations, 2u);
+    XCTAssertEqual([modules getRegisterService:@protocol(FTSessionReplayLifecycle)], runtime);
+    [runtime startWithSessionReplayConfig:config];
+    XCTAssertEqual(feature, [runtime valueForKey:@"sessionReplayFeature"]);
+    XCTAssertEqual(calls, 2u);
+    XCTAssertEqual(runtime.uploadCreations, 2u);
+    directory.onPrepare = nil;
+}
+
+- (void)testCoreRestartBeforeLifecycleRegistrationRetiresTheActivatingFeature {
+    [self verifyShutdownBeforeActivationThroughCore:YES];
+}
+
+- (void)testReplayShutdownBeforeLifecycleRegistrationRetiresTheActivatingFeature {
+    [self verifyShutdownBeforeActivationThroughCore:NO];
+}
+
+- (void)verifyShutdownBeforeActivationThroughCore:(BOOL)throughCore {
+    FTSDKConfig *sdk = [[FTSDKConfig alloc] initWithDatakitUrl:@"http://127.0.0.1:1"];
+    sdk.autoSync = NO;
+    sdk.enableDataFilter = NO;
+    [FTSDKAgent startWithConfigOptions:sdk];
+    [self addTeardownBlock:^{ [FTSDKAgent shutDown]; }];
+    FTReplayStartupTestRuntime *runtime = (FTReplayStartupTestRuntime *)self.replay;
+    FTModuleManager *modules = FTModuleManager.sharedInstance;
+    id lifecycle = [modules getRegisterService:@protocol(FTSessionReplayLifecycle)];
+    id web = [modules getRegisterService:NSProtocolFromString(@"FTSRWebTrackingProtocol")];
+    __weak FTReplayStartupTestRuntime *weakRuntime = runtime;
+    runtime.beforeActivation = ^{
+        if (throughCore) {
+            [FTSDKAgent shutDown];
+            [FTSDKAgent startWithConfigOptions:sdk];
+        } else {
+            [weakRuntime shutDown];
+        }
+    };
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.startRecordingImmediately = NO;
+    [runtime startWithSessionReplayConfig:config];
+    [self drainFiles];
+    XCTAssertNil([runtime valueForKey:@"sessionReplayFeature"]);
+    XCTAssertEqual([[runtime valueForKey:@"stores"] count], 0u);
+    XCTAssertEqual(runtime.uploadCreations, 0u);
+    XCTAssertEqualObjects([self.sharedStorage valueForKey:@"processStartNanoseconds"], @0);
+    XCTAssertEqual([modules getRegisterService:@protocol(FTSessionReplayLifecycle)], lifecycle);
+    XCTAssertEqual([modules getRegisterService:NSProtocolFromString(@"FTSRWebTrackingProtocol")], web);
+    [runtime startWithSessionReplayConfig:config];
+    XCTAssertNotNil([runtime valueForKey:@"sessionReplayFeature"]);
+    XCTAssertEqual([[runtime valueForKey:@"stores"] count], 2u);
+    XCTAssertEqual([modules getRegisterService:@protocol(FTSessionReplayLifecycle)], runtime);
+    [FTSDKAgent shutDown];
+    XCTAssertNil([runtime valueForKey:@"sessionReplayFeature"]);
+}
+
+- (void)testCoreShutdownDuringFirstUploadCreationCannotReviveReplay {
+    FTSDKConfig *sdk = [[FTSDKConfig alloc] initWithDatakitUrl:@"http://127.0.0.1:1"];
+    sdk.autoSync = NO;
+    sdk.enableDataFilter = NO;
+    [FTSDKAgent startWithConfigOptions:sdk];
+    [self addTeardownBlock:^{ [FTSDKAgent shutDown]; }];
+    FTReplayStartupTestRuntime *runtime = (FTReplayStartupTestRuntime *)self.replay;
+    __weak FTReplayStartupTestRuntime *weakRuntime = runtime;
+    __block NSDictionary *retired;
+    runtime.beforeFirstUpload = ^{
+        retired = [weakRuntime valueForKey:@"stores"];
+        [FTSDKAgent shutDown];
+        [FTSDKAgent startWithConfigOptions:sdk];
+    };
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.startRecordingImmediately = NO;
+    [runtime startWithSessionReplayConfig:config];
+    XCTAssertNil([runtime valueForKey:@"sessionReplayFeature"]);
+    XCTAssertEqual([[runtime valueForKey:@"stores"] count], 0u);
+    XCTAssertEqual(runtime.uploadCreations, 1u);
+    XCTAssertEqual(retired.count, 2u);
+    for (id store in retired.allValues) XCTAssertTrue([[store valueForKey:@"storage"] invalidated]);
+    XCTAssertEqualObjects([retired[@"session-replay"] valueForKeyPath:@"upload.cancelled"], @YES);
+    XCTAssertNil([retired[@"session-replay-resources"] valueForKey:@"upload"]);
+    [runtime startWithSessionReplayConfig:config];
+    XCTAssertNotNil([runtime valueForKey:@"sessionReplayFeature"]);
+    XCTAssertEqual(runtime.uploadCreations, 3u);
+    [FTSDKAgent shutDown];
+    XCTAssertNil([runtime valueForKey:@"sessionReplayFeature"]);
 }
 
 - (void)testShutdownDuringDirectoryPreparationRetiresOnlyThatStart {
@@ -5032,7 +5120,7 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
         [self addTeardownBlock:^{ [FTSDKAgent shutDown]; }];
     }
     FTReplayDelayedDirectory *directory = [[FTReplayDelayedDirectory alloc] initWithDirectory:self.root];
-    [self.replay setValue:directory forKey:@"coreDirectory"];
+    [self installProcessStorage:directory];
     dispatch_semaphore_t entered = dispatch_semaphore_create(0);
     dispatch_semaphore_t release = dispatch_semaphore_create(0);
     XCTestExpectation *returned = [self expectationWithDescription:@"Old startup returned"];
@@ -5058,7 +5146,6 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     XCTAssertNil([self.replay valueForKey:@"sessionReplayFeature"]);
     [self drainFiles];
     XCTAssertEqualObjects([self.sharedStorage valueForKey:@"processStartNanoseconds"], @0);
-    directory.onPrepare = ^{ XCTAssertFalse(NSThread.isMainThread); };
     [self verifyRecoveredRuntime:(FTReplayStartupTestRuntime *)self.replay config:[FTSessionReplayConfig new]];
 }
 
@@ -5320,7 +5407,6 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 - (void)useOfflineUploads {
     self.replay = [FTReplayOfflineTestRuntime new];
-    [self.replay setValue:[[FTCoreDirectory alloc] initWithDirectory:self.root] forKey:@"coreDirectory"];
     [self.replay setValue:self.sharedStorage forKey:@"replayStorage"];
 }
 

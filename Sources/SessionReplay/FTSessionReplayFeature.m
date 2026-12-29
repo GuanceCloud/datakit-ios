@@ -72,7 +72,12 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
     return performancePresetOverride;
 }
 
--(instancetype)initWithConfig:(FTSessionReplayConfig *)config{
+- (instancetype)initWithConfig:(FTSessionReplayConfig *)config {
+    return [self initWithConfig:config replayStorage:nil];
+}
+
+- (instancetype)initWithConfig:(FTSessionReplayConfig *)config
+                 replayStorage:(FTReplayStorage *)storage {
     self = [super init];
     if(self){
         _name = @"session-replay";
@@ -104,6 +109,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
             [strongSelf.recordScope updateSampleState];
             [strongSelf.resourceScope updateSampleState];
         }];
+        _replayStorage = storage;
         [[FTModuleManager sharedInstance] addMessageReceiver:self];
         [[FTModuleManager sharedInstance] registerService:NSProtocolFromString(@"FTSRWebTrackingProtocol") instance:self];
     }

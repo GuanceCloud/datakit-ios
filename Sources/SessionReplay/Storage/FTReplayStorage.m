@@ -268,6 +268,12 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
     return _resourceAvailabilityStore;
 }
 
+- (FTFeatureStorage *)prepareStorageForFeature:(NSString *)name performance:(FTPerformancePreset *)performance {
+    FTFeatureDirectories *directories = [self.directory writableDirectoriesForFeatureName:name];
+    if (!directories) return nil;
+    return [self storageForFeature:name directories:directories performance:performance];
+}
+
 - (FTFeatureStorage *)storageForFeature:(NSString *)name performance:(FTPerformancePreset *)performance {
     FTFeatureDirectories *directories = [self.directory featureDirectoriesForFeatureName:name];
     if (!directories) return nil;

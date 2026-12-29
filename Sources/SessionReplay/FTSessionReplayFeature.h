@@ -31,6 +31,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (FTPerformancePresetOverride *)recordPerformanceOverride;
 -(instancetype)initWithConfig:(FTSessionReplayConfig *)config;
+- (instancetype)initWithConfig:(FTSessionReplayConfig *)config
+                 replayStorage:(nullable FTReplayStorage *)storage;
 
 -(void)startWithRecordStorage:(FTFeatureStorage *)recordStorage resourceStorage:(FTFeatureStorage *)resourceStorage;
 
