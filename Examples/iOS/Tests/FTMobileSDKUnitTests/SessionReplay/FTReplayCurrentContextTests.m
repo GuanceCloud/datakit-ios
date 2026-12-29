@@ -3398,17 +3398,22 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 
 - (NSURL *)temporarilyBlockOpeningDirectory:(FTDirectory *)directory {
     NSURL *saved = [self.root.url URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
-    NSFileManager *files = NSFileManager.defaultManager;
-    XCTAssertTrue([files moveItemAtURL:directory.url toURL:saved error:NULL]);
-    XCTAssertTrue([[NSData data] writeToURL:directory.url atomically:YES]);
-    XCTAssertNil([self.root createSubdirectoryWithPath:directory.url.lastPathComponent]);
+    // Upload maintenance can recreate a missing directory between the move and the write.
+    dispatch_sync(self.files, ^{
+        NSFileManager *files = NSFileManager.defaultManager;
+        XCTAssertTrue([files moveItemAtURL:directory.url toURL:saved error:NULL]);
+        XCTAssertTrue([[NSData data] writeToURL:directory.url atomically:YES]);
+        XCTAssertNil([self.root createSubdirectoryWithPath:directory.url.lastPathComponent]);
+    });
     return saved;
 }
 
 - (void)restoreDirectory:(FTDirectory *)directory from:(NSURL *)saved {
-    NSFileManager *files = NSFileManager.defaultManager;
-    XCTAssertTrue([files removeItemAtURL:directory.url error:NULL]);
-    XCTAssertTrue([files moveItemAtURL:saved toURL:directory.url error:NULL]);
+    dispatch_sync(self.files, ^{
+        NSFileManager *files = NSFileManager.defaultManager;
+        XCTAssertTrue([files removeItemAtURL:directory.url error:NULL]);
+        XCTAssertTrue([files moveItemAtURL:saved toURL:directory.url error:NULL]);
+    });
 }
 
 - (void)testRevocationRetriesMissingErrorCacheBeforeImmediateRegrant {

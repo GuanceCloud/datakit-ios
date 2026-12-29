@@ -38,6 +38,10 @@
 #import "FTAppLifeCycle.h"
 #import "FTDateUtil.h"
 
+@interface FTLongTaskDetector (FTANRStartTimeTesting)
+- (BOOL)readRunLoopSnapshot:(FTLongTaskRunLoopSnapshot *)snapshot;
+@end
+
 @interface FTANRFormatBacktrace : NSObject <FTBacktraceReporting>
 @end
 
@@ -207,54 +211,60 @@
     [FTMobileAgent shutDown];
 
 }
-- (void)testTrackAnrAndAnrStartTime{
+- (void)testTrackAnrAndAnrStartTime {
+    XCTestExpectation *delivered = [self expectationWithDescription:@"Live ANR issue delivered"];
     __block NSInteger providerCallCount = 0;
     __block FTIssueInfo *receivedIssue = nil;
-    self.issueDataProvider = ^NSDictionary<NSString *,id> * _Nullable(FTIssueInfo *issue) {
+    self.issueDataProvider = ^NSDictionary<NSString *,id> *(FTIssueInfo *issue) {
         providerCallCount += 1;
         receivedIssue = issue;
+        [delivered fulfill];
         return @{@"current_anr_field": @"current"};
     };
     [self initSDKWithEnableTrackAppANR:YES longTask:NO];
-    long long startTime = [NSDate ft_currentNanosecondTimeStamp];
-    [self mockAnr];
-    
-    XCTestExpectation *expect = [self expectationWithDescription:@"Request Time!"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[FTMobileAgent sharedInstance] syncProcess];
-        NSArray *datas = [[FTTrackerEventDBTool sharedManager] getFirstRecords:10 withType:FT_DATA_TYPE_RUM];
-        __block BOOL noAnr = YES;
-        [FTModelHelper resolveModelArray:datas timeCallBack:^(NSString * _Nonnull source, NSDictionary * _Nonnull tags, NSDictionary * _Nonnull fields, long long time,BOOL * _Nonnull stop) {
-            if ([source isEqualToString:FT_RUM_SOURCE_ERROR]) {
-                noAnr = NO;
-                XCTAssertTrue(startTime-time<1000000000 || time-startTime<1000000000);
-                XCTAssertEqualObjects(fields[@"current_anr_field"], @"current");
-                *stop = YES;
-            }
-        }];
-        XCTAssertTrue(noAnr == NO);
-        XCTAssertEqual(providerCallCount, 1);
-        XCTAssertEqual(receivedIssue.category, FTIssueCategoryANR);
-        XCTAssertEqualObjects(receivedIssue.errorType, @"anr_error");
-        XCTAssertEqualObjects(receivedIssue.message, @"ios_anr");
-        XCTAssertEqualObjects(receivedIssue.appState, @"run");
-        XCTAssertEqualObjects(receivedIssue.threadName, @"main");
-        XCTAssertFalse(receivedIssue.isHistorical);
-        XCTAssertTrue(receivedIssue.occurredAtNanoseconds > 0);
-        [[FTExternalDataManager sharedManager] addErrorWithType:@"anr_error"
-                                                       message:@"manual"
-                                                         stack:@"manual stack"];
-        [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
-        XCTAssertEqual(providerCallCount, 1);
-        [expect fulfill];
-        
+    // A valid ANR can follow more than one page of unrelated RUM records.
+    for (NSUInteger i = 0; i < 10; i++) {
+        [[FTExternalDataManager sharedManager] addLongTaskWithStack:@"unrelated" duration:@(NSEC_PER_SEC)];
+    }
+    [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
+    FTLongTaskManager *manager = [[FTGlobalRumManager sharedInstance] valueForKey:@"longTaskManager"];
+    FTLongTaskDetector *detector = [manager valueForKey:@"longTaskDetector"];
+    __block FTLongTaskRunLoopSnapshot blockedInterval = {0};
+    dispatch_async(dispatch_get_main_queue(), ^{
+        XCTAssertTrue([detector readRunLoopSnapshot:&blockedInterval]);
+        XCTAssertTrue(blockedInterval.running);
+        // Exercise the live detector by blocking this RunLoop interval past the ANR threshold.
+        [NSThread sleepForTimeInterval:6];
     });
-    [self waitForExpectationsWithTimeout:45 handler:^(NSError *error) {
-        XCTAssertNil(error);
-    }];
-    [FTMobileAgent shutDown];
+    [self waitForExpectationsWithTimeout:45 handler:nil];
+    // The provider runs inside RUM processing, before the Error is written.
+    [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
+    XCTAssertEqual(providerCallCount, 1);
+    XCTAssertEqual(receivedIssue.category, FTIssueCategoryANR);
+    XCTAssertEqualObjects(receivedIssue.errorType, @"anr_error");
+    XCTAssertEqualObjects(receivedIssue.message, @"ios_anr");
+    XCTAssertEqualObjects(receivedIssue.appState, @"run");
+    XCTAssertEqualObjects(receivedIssue.threadName, @"main");
+    XCTAssertFalse(receivedIssue.isHistorical);
+    XCTAssertEqual(receivedIssue.occurredAtNanoseconds, blockedInterval.startTimeNs);
 
+    NSArray *records = [[FTTrackerEventDBTool sharedManager] getAllDatas];
+    NSPredicate *rum = [NSPredicate predicateWithFormat:@"op == %@", FT_DATA_TYPE_RUM];
+    __block NSUInteger anrCount = 0;
+    [FTModelHelper resolveModelArray:[records filteredArrayUsingPredicate:rum] timeCallBack:^(NSString *source, NSDictionary *tags, NSDictionary *fields, long long time, BOOL *stop) {
+        if ([source isEqualToString:FT_RUM_SOURCE_ERROR] && [tags[FT_KEY_ERROR_TYPE] isEqualToString:@"anr_error"]) {
+            anrCount++;
+            XCTAssertEqual(time, blockedInterval.startTimeNs);
+            XCTAssertEqualObjects(fields[@"current_anr_field"], @"current");
+        }
+    }];
+    XCTAssertEqual(anrCount, 1u);
+
+    [[FTExternalDataManager sharedManager] addErrorWithType:@"anr_error" message:@"manual" stack:@"manual stack"];
+    [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
+    XCTAssertEqual(providerCallCount, 1);
 }
+
 - (void)testNoTrackAnr{
     [self initSDKWithEnableTrackAppANR:NO longTask:NO];
     [self mockAnr];

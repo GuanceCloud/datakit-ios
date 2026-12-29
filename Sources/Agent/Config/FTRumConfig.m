@@ -254,6 +254,7 @@
 }
 -(NSString *)debugDescription{
     NSMutableDictionary *dict = [[self convertToDictionary] mutableCopy];
+    [dict setValue:@(self.rumMetrics) forKey:@"rumMetrics"];
     [dict setValue:@(self.sessionSamplingRate) forKey:@"sessionSamplingRate"];
     [dict setValue:@(self.sessionOnErrorSamplingRate) forKey:@"sessionOnErrorSamplingRate"];
     [dict setValue:_nextViewActionPredicate forKey:@"nextViewActionPredicate"];

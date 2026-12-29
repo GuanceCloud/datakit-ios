@@ -187,6 +187,64 @@
 #import <limits.h>
 #import <math.h>
 
+// Model a successful HTTPS task at the URLSession interceptor boundary.
+@interface FTRUMResourceTask : NSObject <NSCopying>
+@property (nonatomic, strong) NSURLRequest *currentRequest;
+@property (nonatomic, strong) NSHTTPURLResponse *response;
+@end
+
+@implementation FTRUMResourceTask
+- (id)copyWithZone:(NSZone *)zone { return self; }
+- (BOOL)ft_isWebSocketTask { return NO; }
+- (BOOL)ft_hasCompletion { return YES; }
+- (id)ft_visitorIDSnapshot { return nil; }
+- (NSError *)error { return nil; }
+- (NSURLSessionTaskState)state { return NSURLSessionTaskStateCompleted; }
+@end
+
+static NSDate *FTRUMResourceDate(NSTimeInterval offset) {
+    return [NSDate dateWithTimeIntervalSince1970:1700000000 + offset];
+}
+
+// Foundation does not support constructing task or transaction metrics directly.
+@interface FTRUMTransactionMetrics : NSObject
+@end
+
+@implementation FTRUMTransactionMetrics
+- (NSURLSessionTaskMetricsResourceFetchType)resourceFetchType { return NSURLSessionTaskMetricsResourceFetchTypeNetworkLoad; }
+- (NSDate *)domainLookupStartDate { return FTRUMResourceDate(0); }
+- (NSDate *)domainLookupEndDate { return FTRUMResourceDate(0.5); }
+- (NSDate *)connectStartDate { return FTRUMResourceDate(0.5); }
+- (NSDate *)secureConnectionStartDate { return FTRUMResourceDate(1); }
+- (NSDate *)secureConnectionEndDate { return FTRUMResourceDate(2); }
+- (NSDate *)connectEndDate { return FTRUMResourceDate(2); }
+- (NSDate *)requestStartDate { return FTRUMResourceDate(2); }
+- (NSDate *)requestEndDate { return FTRUMResourceDate(2.5); }
+- (NSDate *)responseStartDate { return FTRUMResourceDate(4); }
+- (NSDate *)responseEndDate { return FTRUMResourceDate(6.5); }
+- (int64_t)countOfRequestHeaderBytesSent { return 128; }
+- (int64_t)countOfRequestBodyBytesSent { return 0; }
+- (int64_t)countOfResponseHeaderBytesReceived { return 256; }
+- (int64_t)countOfResponseBodyBytesReceived { return 1024; }
+- (NSString *)remoteAddress { return @"192.0.2.1"; }
+- (NSString *)networkProtocolName { return @"h2"; }
+- (BOOL)isReusedConnection { return NO; }
+@end
+
+@interface FTRUMTaskMetrics : NSObject
+@end
+
+@implementation FTRUMTaskMetrics
+- (NSDateInterval *)taskInterval {
+    return [[NSDateInterval alloc] initWithStartDate:FTRUMResourceDate(0) endDate:FTRUMResourceDate(7)];
+}
+- (NSArray *)transactionMetrics { return @[[FTRUMTransactionMetrics new]]; }
+@end
+
+@interface FTURLSessionInterceptor (FTRUMResourceTesting)
+@property (nonatomic, readonly) dispatch_queue_t queue;
+@end
+
 @interface FTRUMTest : XCTestCase
 @property (nonatomic, copy) NSString *url;
 @property (nonatomic, copy) NSString *appid;
@@ -2161,71 +2219,75 @@
         }
     }];
 }
-- (void)testEnableResourceHostIP{
+- (void)testEnableResourceHostIP {
     [self setRumConfigEnableResourceHostIP:YES];
-    [self enableResource:^(NSDictionary *tags, NSDictionary *fields) {
-        XCTAssertNotNil(tags[FT_KEY_RESOURCE_HOST_IP]);
+    [self verifyResource:^(NSDictionary *tags, NSDictionary *fields) {
+        XCTAssertEqualObjects(tags[FT_KEY_RESOURCE_HOST_IP], @"192.0.2.1");
     }];
 }
-- (void)testDisableResourceHostIP{
+
+- (void)testDisableResourceHostIP {
     [self setRumConfigEnableResourceHostIP:NO];
-    [self enableResource:^(NSDictionary *tags, NSDictionary *fields) {
+    [self verifyResource:^(NSDictionary *tags, NSDictionary *fields) {
         XCTAssertNil(tags[FT_KEY_RESOURCE_HOST_IP]);
     }];
 }
-- (void)testResourceTagsAndFields{
+
+- (void)testResourceTagsAndFields {
     [self setRumConfigEnableResourceHostIP:YES];
-    [self enableResource:^(NSDictionary *tags, NSDictionary *fields) {
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_SIZE]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_REQUEST_SIZE]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_CONNECTION_REUSE]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_HTTP_PROTOCOL]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_DURATION]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_TCP]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_DNS]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_SSL]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_TTFB]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_TRANS]);
-        XCTAssertTrue([fields.allKeys containsObject:FT_KEY_RESOURCE_FIRST_BYTE]);
-        
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_ID]);
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_URL]);
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_URL_HOST]);
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_URL_PATH]);
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_URL_PATH_GROUP]);
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_TYPE]);
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_METHOD]);
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_STATUS]);
-        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESOURCE_STATUS_GROUP]);
-//        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESPONSE_CONTENT_ENCODING]);
-//        XCTAssertTrue([tags.allKeys containsObject:FT_KEY_RESPONSE_CONNECTION]);
+    [self verifyResource:^(NSDictionary *tags, NSDictionary *fields) {
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_SIZE], @1280);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_REQUEST_SIZE], @128);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_CONNECTION_REUSE], @NO);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_HTTP_PROTOCOL], @"h2");
+        XCTAssertEqualObjects(fields[FT_DURATION], @7000000000);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_TCP], @1500000000);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_DNS], @500000000);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_SSL], @1000000000);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_TTFB], @2000000000);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_TRANS], @2500000000);
+        XCTAssertEqualObjects(fields[FT_KEY_RESOURCE_FIRST_BYTE], @2000000000);
+
+        XCTAssertNotNil(tags[FT_KEY_RESOURCE_ID]);
+        XCTAssertEqualObjects(tags[FT_KEY_RESOURCE_URL_HOST], @"example.com");
+        XCTAssertEqualObjects(tags[FT_KEY_RESOURCE_URL_PATH], @"/items/42");
+        XCTAssertEqualObjects(tags[FT_KEY_RESOURCE_URL_PATH_GROUP], @"/items/?");
+        XCTAssertEqualObjects(tags[FT_KEY_RESOURCE_TYPE], @"native");
+        XCTAssertEqualObjects(tags[FT_KEY_RESOURCE_METHOD], @"GET");
+        XCTAssertEqualObjects(tags[FT_KEY_RESOURCE_STATUS], @200);
+        XCTAssertEqualObjects(tags[FT_KEY_RESOURCE_STATUS_GROUP], @"2xx");
     }];
 }
-- (void)enableResource:(void(^)(NSDictionary *tags,NSDictionary *fields))callback{
+
+- (void)verifyResource:(void (^)(NSDictionary *tags, NSDictionary *fields))callback {
     [FTModelHelper startView];
-    XCTestExpectation *expect = [self expectationWithDescription:@"testEnableResourceHostIP"];
-    NSURLSession *urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]];
-    NSURLSessionDataTask *dataTask = [urlSession dataTaskWithURL:[NSURL URLWithString:@"https://httpbin.org/encoding/utf8"] completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        [expect fulfill];
-    }];
-    [dataTask resume];
-    [urlSession finishTasksAndInvalidate];
-    [self waitForExpectations:@[expect]];
-    sleep(1);
+    NSURL *url = [NSURL URLWithString:@"https://example.com/items/42"];
+    FTRUMResourceTask *snapshot = [FTRUMResourceTask new];
+    snapshot.currentRequest = [NSURLRequest requestWithURL:url];
+    snapshot.response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:@"HTTP/2" headerFields:nil];
+    NSURLSessionTask *task = (id)snapshot;
+    FTURLSessionInstrumentation *instrumentation = [FTURLSessionInstrumentation sharedInstance];
+    XCTAssertTrue(instrumentation.shouldRUMInterceptor);
+    id<FTURLSessionInterceptorProtocol> interceptor = instrumentation.interceptor;
+    XCTAssertNotNil(interceptor);
+    if (!interceptor) return;
+    [interceptor interceptTask:task];
+    [interceptor taskMetricsCollected:task metrics:(id)[FTRUMTaskMetrics new] custom:NO];
+    [interceptor taskCompleted:task error:nil];
+    dispatch_sync([(FTURLSessionInterceptor *)interceptor queue], ^{});
     [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
-    NSArray *newArray = [[FTTrackerEventDBTool sharedManager] getFirstRecords:100 withType:FT_DATA_TYPE_RUM];
-    __block NSInteger hasResourceData = NO;
-    [FTModelHelper resolveModelArray:newArray callBack:^(NSString * _Nonnull source, NSDictionary * _Nonnull tags, NSDictionary * _Nonnull fields, BOOL * _Nonnull stop) {
-        if ([source isEqualToString:FT_RUM_SOURCE_RESOURCE]) {
-            if (callback) {
-                callback(tags,fields);
-            }
-            hasResourceData = YES;
-            *stop = YES;
+
+    NSArray *records = [[FTTrackerEventDBTool sharedManager] getFirstRecords:100 withType:FT_DATA_TYPE_RUM];
+    __block NSUInteger matches = 0;
+    [FTModelHelper resolveModelArray:records callBack:^(NSString *source, NSDictionary *tags, NSDictionary *fields, BOOL *stop) {
+        if ([source isEqualToString:FT_RUM_SOURCE_RESOURCE] && [tags[FT_KEY_RESOURCE_URL] isEqualToString:url.absoluteString]) {
+            matches++;
+            callback(tags, fields);
         }
     }];
-    XCTAssertTrue(hasResourceData);
+    XCTAssertEqual(matches, 1u);
 }
+
 - (void)testNoRUMView_resource{
     [self setRumConfig];
     [self addResource:nil endContext:nil];
