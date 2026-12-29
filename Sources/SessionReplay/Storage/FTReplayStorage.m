@@ -241,7 +241,10 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
 @property (nonatomic, assign) FTReplayAuthorization authorizationAfterRevocation;
 @end
 
-@implementation FTReplayStorage
+@implementation FTReplayStorage {
+    dispatch_once_t _availabilityOnce;
+    FTResourceAvailabilityStore *_resourceAvailabilityStore;
+}
 
 - (instancetype)initWithDirectory:(FTCoreDirectory *)directory performance:(FTPerformancePreset *)performance {
     self = [super init];
@@ -251,16 +254,28 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
         _authorizationState = [FTReplayAuthorizationState new];
         _filesQueue = dispatch_queue_create("com.ft.file.readwrite", DISPATCH_QUEUE_SERIAL);
         _contextQueue = dispatch_queue_create("com.ft.replay.context", DISPATCH_QUEUE_SERIAL);
-        NSURL *snapshotURL = [directory.directory.url URLByAppendingPathComponent:FTReplayResourceAvailabilityFile isDirectory:NO];
-        _resourceAvailabilityStore = snapshotURL ? [[FTResourceAvailabilityStore alloc] initWithSnapshotURL:snapshotURL queue:_filesQueue] :
-            [FTResourceAvailabilityStore new];
     }
     return self;
+}
+
+// A clear before startup must not consume the one-time snapshot read while
+// the root is inaccessible. Restore when the resource store is first used.
+- (FTResourceAvailabilityStore *)resourceAvailabilityStore {
+    dispatch_once(&_availabilityOnce, ^{
+        NSURL *url = [self.directory.directory.url URLByAppendingPathComponent:FTReplayResourceAvailabilityFile isDirectory:NO];
+        self->_resourceAvailabilityStore = [[FTResourceAvailabilityStore alloc] initWithSnapshotURL:url queue:self.filesQueue];
+    });
+    return _resourceAvailabilityStore;
 }
 
 - (FTFeatureStorage *)storageForFeature:(NSString *)name performance:(FTPerformancePreset *)performance {
     FTFeatureDirectories *directories = [self.directory featureDirectoriesForFeatureName:name];
     if (!directories) return nil;
+    return [self storageForFeature:name directories:directories performance:performance];
+}
+
+- (FTFeatureStorage *)storageForFeature:(NSString *)name directories:(FTFeatureDirectories *)directories
+                           performance:(FTPerformancePreset *)performance {
     FTResourceAvailabilityStore *availability = [name isEqualToString:FTReplayResourcesFeature] ? self.resourceAvailabilityStore : nil;
     FTFeatureStorage *store = [[FTFeatureStorage alloc] initWithFeatureName:name
                                                   queue:self.filesQueue
@@ -550,32 +565,38 @@ typedef NS_ENUM(NSUInteger, FTPendingStorageState) {
     self.latestClearTime = clearTime;
     self.latestClearEpochMillis = [NSDate ft_currentMillisecondTimeStamp];
     [FTProcessSuddenTerminationControl.sharedControl enqueueOnQueue:self.filesQueue operation:^{
-        BOOL success = YES;
+        BOOL success = [self.directory canInspectRoot];
         [self.errorsDuringRecovery removeAllObjects];
-        for (NSString *name in @[FTReplayRecordsFeature, FTReplayResourcesFeature]) {
-            @try {
-                FTFeatureStorage *storage = registeredStorages[name];
-                if (storage) {
-                    success &= [storage clearAllDataOnFileQueue];
-                } else {
-                    NSURL *url = [self.directory.directory.url URLByAppendingPathComponent:name isDirectory:YES];
-                    success &= [FTFeatureStorage clearReplayFilesAtURL:url];
-                }
-            } @catch (NSException *exception) {
-                success = NO;
-            }
-        }
-        if (success) self.pendingStorageState = FTPendingStorageReady;
-        @try {
-            FTFeatureDataStore *index = (FTFeatureDataStore *)[self dataStoreForFeature:FTReplayResourcesFeature];
-            success &= [index clearAllDataOnFileQueue];
-        } @catch (NSException *exception) {
-            success = NO;
-        }
+        if (success) success = [self clearFilesOnFileQueue:registeredStorages];
         self.completedClearTime = clearTime;
         if (!success) FTInnerLogError(@"[Session Replay] Failed to clear local data.");
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(success); });
     }];
+}
+
+- (BOOL)clearFilesOnFileQueue:(NSDictionary<NSString *, FTFeatureStorage *> *)registeredStorages {
+    BOOL success = YES;
+    for (NSString *name in @[FTReplayRecordsFeature, FTReplayResourcesFeature]) {
+        @try {
+            FTFeatureStorage *storage = registeredStorages[name];
+            if (storage) {
+                success &= [storage clearAllDataOnFileQueue];
+            } else {
+                NSURL *url = [self.directory.directory.url URLByAppendingPathComponent:name isDirectory:YES];
+                success &= [FTFeatureStorage clearReplayFilesAtURL:url];
+            }
+        } @catch (NSException *exception) {
+            success = NO;
+        }
+    }
+    if (success) self.pendingStorageState = FTPendingStorageReady;
+    @try {
+        FTFeatureDataStore *index = (FTFeatureDataStore *)[self dataStoreForFeature:FTReplayResourcesFeature];
+        success &= [index clearAllDataOnFileQueue];
+    } @catch (NSException *exception) {
+        success = NO;
+    }
+    return success;
 }
 
 @end

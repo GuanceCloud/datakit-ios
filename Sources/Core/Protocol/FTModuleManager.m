@@ -94,6 +94,7 @@ void *FTMessageBusQueueIdentityKey = &FTMessageBusQueueIdentityKey;
         _queue = dispatch_queue_create("com.ft.message-bus", 0);
         dispatch_queue_set_specific(_queue,FTMessageBusQueueIdentityKey, &FTMessageBusQueueIdentityKey, NULL);
         _receiverArray = [NSPointerArray pointerArrayWithOptions:NSPointerFunctionsWeakMemory];
+        _replayStartupToken = [NSObject new];
         _registerServices = [NSMapTable strongToWeakObjectsMapTable];
     }
     return self;
@@ -169,6 +170,17 @@ void *FTMessageBusQueueIdentityKey = &FTMessageBusQueueIdentityKey;
         }
     }
     [self.receiverArray compact];
+}
+- (BOOL)registerReplayLifecycle:(id<FTSessionReplayLifecycle>)instance forStartupToken:(NSObject *)token {
+    __block BOOL registered = NO;
+    [self syncProcess:^{
+        // Serialize the check and publication with Core's service lookup.
+        if (token && token == self.replayStartupToken) {
+            [self.registerServices setObject:instance forKey:NSStringFromProtocol(@protocol(FTSessionReplayLifecycle))];
+            registered = YES;
+        }
+    }];
+    return registered;
 }
 - (void)registerService:(Protocol *)service instance:(id)instance{
     NSString *key = NSStringFromProtocol(service);

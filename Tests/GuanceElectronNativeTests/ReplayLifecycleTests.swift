@@ -20,7 +20,8 @@ final class ReplayLifecycleTests: XCTestCase {
         }
     }
 
-    func runtime(config: FTSessionReplayConfig = FTSessionReplayConfig()) throws -> Runtime {
+    func runtime(config: FTSessionReplayConfig = FTSessionReplayConfig(),
+                 beforeStart: ((FTRumSessionReplay, URL) throws -> Void)? = nil) throws -> Runtime {
         let replay = FTRumSessionReplay()
         let core = try XCTUnwrap(replay.value(forKey: "coreDirectory") as? NSObject)
         let parent = try XCTUnwrap(core.value(forKey: "directory") as? NSObject)
@@ -28,6 +29,7 @@ final class ReplayLifecycleTests: XCTestCase {
         core.setValue(directory, forKey: "directory")
         let url = try XCTUnwrap(directory.value(forKey: "url") as? URL)
         config.externalRecorderMode = true
+        try beforeStart?(replay, url)
         replay.start(with: config)
         let features = try XCTUnwrap(replay.value(forKey: "features") as? [String: NSObject])
         let feature = try XCTUnwrap(features["session-replay"])
@@ -46,6 +48,39 @@ final class ReplayLifecycleTests: XCTestCase {
             try FileManager.default.removeItem(at: url)
         }
         return Runtime(replay: replay, feature: feature, coordinator: coordinator, storage: storage, processors: processors, writes: writes, directory: url)
+    }
+
+    func testFailedStorageIsNeverPublishedAndRetriesWithoutShutdown() throws {
+        let instance = try runtime { replay, root in
+            let config = FTSessionReplayConfig()
+            config.externalRecorderMode = true
+            for path in ["session-replay", "session-replay-resources", "session-replay.cache", "session-replay-resources.cache"] {
+                let url = root.appendingPathComponent(path)
+                if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+                try Data("obstruction".utf8).write(to: url)
+                for _ in 0..<2 {
+                    replay.start(with: config)
+                    XCTAssertNil(replay.value(forKey: "sessionReplayFeature"), path)
+                    XCTAssertEqual((replay.value(forKey: "stores") as? NSDictionary)?.count, 0)
+                    XCTAssertNil(replay.saveExternalImageResourceData(Data("image".utf8), mimeType: "image/png"))
+                }
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+        instance.replay.start(with: FTSessionReplayConfig())
+        XCTAssertTrue(instance.replay.value(forKey: "sessionReplayFeature") as? NSObject === instance.feature)
+        let identifier = try XCTUnwrap(instance.replay.saveExternalImageResourceData(Data("image".utf8), mimeType: "image/png"))
+        XCTAssertEqual(identifier, "78805a221a988e79ef3f42d7c5bfd418")
+        instance.replay.writeExternalSegment(identifier, viewID: "view")
+        drain(instance)
+        XCTAssertEqual(try storedPayloads(instance), [Data(identifier.utf8)])
+        let images = try storedPayloads(instance, resources: true)
+        XCTAssertEqual(images.count, 1)
+        let allowed: [AnyClass] = [try XCTUnwrap(NSClassFromString("FTEnrichedResource")), NSString.self,
+                                   NSData.self, NSDictionary.self, NSNumber.self]
+        let image = try XCTUnwrap(NSKeyedUnarchiver.unarchivedObject(ofClasses: allowed, from: XCTUnwrap(images.first)) as? NSObject)
+        XCTAssertEqual(image.value(forKey: "identifier") as? String, identifier)
+        XCTAssertEqual(image.value(forKey: "data") as? Data, Data("image".utf8))
     }
 
     func testDefaultExternalWritesAndCleanupAfterShutdown() throws {

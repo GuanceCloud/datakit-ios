@@ -17,6 +17,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Core closes admission before looking up the registered lifecycle service.
+// A start still preparing storage must not publish across that boundary.
+@interface FTModuleManager ()
+@property (atomic, strong, nullable) NSObject *replayStartupToken;
+- (BOOL)registerReplayLifecycle:(id<FTSessionReplayLifecycle>)instance forStartupToken:(NSObject *)token;
+@end
+
 typedef NS_ENUM(NSInteger, FTReplayAuthorization) {
     FTReplayAuthorizationGranted,
     FTReplayAuthorizationPending,

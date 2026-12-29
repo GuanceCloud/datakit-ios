@@ -63,6 +63,15 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
 
 @end
 @implementation FTSessionReplayFeature
++ (FTPerformancePresetOverride *)recordPerformanceOverride {
+    FTPerformancePresetOverride *performancePresetOverride = [[FTPerformancePresetOverride alloc]initWithMeanFileAge:2 minUploadDelay:0.6];
+    performancePresetOverride.maxFileSize = FT_MAX_DATA_LENGTH;
+    performancePresetOverride.maxObjectSize = FT_MAX_DATA_LENGTH;
+    performancePresetOverride.initialUploadDelay = 1;
+    performancePresetOverride.uploadDelayChangeRate = 0.75;
+    return performancePresetOverride;
+}
+
 -(instancetype)initWithConfig:(FTSessionReplayConfig *)config{
     self = [super init];
     if(self){
@@ -70,12 +79,7 @@ NSString * const FTSessionReplayRUMContextSampledForErrorSessionKey = @"sampledF
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         _processorsQueue = dispatch_queue_create("com.ft.session-replay.processors", attr);
         _requestBuilder = [[FTSegmentRequest alloc]init];
-        FTPerformancePresetOverride *performancePresetOverride = [[FTPerformancePresetOverride alloc]initWithMeanFileAge:2 minUploadDelay:0.6];
-        performancePresetOverride.maxFileSize = FT_MAX_DATA_LENGTH;
-        performancePresetOverride.maxObjectSize = FT_MAX_DATA_LENGTH;
-        performancePresetOverride.initialUploadDelay = 1;
-        performancePresetOverride.uploadDelayChangeRate = 0.75;
-        _performanceOverride = performancePresetOverride;
+        _performanceOverride = [FTSessionReplayFeature recordPerformanceOverride];
         _windowObserver = [[FTWindowObserver alloc]init];
         FTSessionReplayTouches *touches = [[FTSessionReplayTouches alloc]initWithWindowObserver:_windowObserver];
         _config = [config copy];

@@ -53,6 +53,7 @@
 #import "FTTrackerEventDBTool.h"
 #import "FTDataWriterWorker.h"
 #import "FTModuleManager.h"
+#import "FTModuleManager+Replay.h"
 #import "FTRemoteConfigManager.h"
 #import "FTDataFilterManager.h"
 #import "FTRemoteConfigurationProtocol.h"
@@ -549,11 +550,13 @@ static atomic_bool sdkInitialized;
             return;
         }
         atomic_store(&sdkInitialized, false);
+        FTModuleManager.sharedInstance.replayStartupToken = nil;
         [[FTRemoteConfigManager sharedInstance] shutDown];
         [sharedInstance.metricWriter stop];
         [FTMetrics sharedInstance].writer = nil;
         [sharedInstance releaseInternalResources];
         sharedInstance = nil;
+        FTModuleManager.sharedInstance.replayStartupToken = [NSObject new];
     }
 }
 + (void)clearAllData{

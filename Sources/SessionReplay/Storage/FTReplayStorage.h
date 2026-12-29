@@ -17,7 +17,7 @@
 #import <Foundation/Foundation.h>
 #import "FTModuleManager+Replay.h"
 
-@class FTCoreDirectory, FTFeatureStorage, FTPerformancePreset;
+@class FTFeatureDirectories, FTCoreDirectory, FTFeatureStorage, FTPerformancePreset;
 @protocol FTDataStore, FTSessionOnErrorDataHandler;
 
 NS_ASSUME_NONNULL_BEGIN
@@ -38,6 +38,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic, strong, readonly) FTReplayAuthorizationState *authorizationState;
 - (instancetype)initWithDirectory:(FTCoreDirectory *)directory performance:(FTPerformancePreset *)performance;
 - (nullable FTFeatureStorage *)storageForFeature:(NSString *)name performance:(FTPerformancePreset *)performance;
+- (nullable FTFeatureStorage *)storageForFeature:(NSString *)name directories:(FTFeatureDirectories *)directories
+                                    performance:(FTPerformancePreset *)performance;
 - (id<FTDataStore>)dataStoreForFeature:(NSString *)name;
 
 /// Enqueues an error without waiting for the file queue.

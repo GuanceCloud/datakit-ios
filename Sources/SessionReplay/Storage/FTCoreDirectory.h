@@ -25,7 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) FTDirectory *directory;
 
 - (instancetype)initWithDirectory:(FTDirectory *)directory;
-- (instancetype)initWithSubdirectoryPath:(NSString *)path;
+- (nullable instancetype)initWithSubdirectoryPath:(NSString *)path;
+- (BOOL)canInspectRoot;
+- (nullable FTFeatureDirectories *)writableDirectoriesForFeatureName:(NSString *)featureName;
 - (nullable FTFeatureDirectories *)featureDirectoriesForFeatureName:(NSString *)featureName;
 @end
 

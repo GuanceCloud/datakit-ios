@@ -29,6 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) FTPerformancePresetOverride *performanceOverride;
 @property (nonatomic, strong) id<FTFeatureRequestBuilder> requestBuilder;
 
++ (FTPerformancePresetOverride *)recordPerformanceOverride;
 -(instancetype)initWithConfig:(FTSessionReplayConfig *)config;
 
 -(void)startWithRecordStorage:(FTFeatureStorage *)recordStorage resourceStorage:(FTFeatureStorage *)resourceStorage;
