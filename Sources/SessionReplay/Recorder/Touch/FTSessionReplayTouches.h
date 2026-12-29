@@ -33,6 +33,8 @@ NS_ASSUME_NONNULL_BEGIN
 #elif TARGET_OS_OSX
 /// Installs the AppKit event monitor on the main thread.
 - (void)startMonitoringMouseEvents;
+/// Removes the AppKit monitor and discards buffered pointer events on the main thread.
+- (void)stopMonitoringMouseEvents;
 #endif
 /// Get collection of touch points (main thread operation)
 -(nullable FTTouchSnapshot *)takeTouchSnapshotWithContext:(FTSRContext *)context;

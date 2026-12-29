@@ -232,6 +232,10 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
 
 - (void)shutDown {
     self.collectionAllowed = ^BOOL{ return NO; };
+    [self stopMonitoringMouseEvents];
+}
+
+- (void)stopMonitoringMouseEvents {
     [self reset];
     if (self.eventMonitor) [NSEvent removeMonitor:self.eventMonitor];
     self.eventMonitor = nil;
@@ -258,6 +262,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
 }
 
 - (void)startMonitoringMouseEvents {
+    if (self.eventMonitor) return;
     NSEventMask eventMask = NSEventMaskLeftMouseDown
                           | NSEventMaskLeftMouseDragged
                           | NSEventMaskLeftMouseUp

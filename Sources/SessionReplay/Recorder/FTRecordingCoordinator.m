@@ -60,21 +60,9 @@ static NSString * const FTDefaultExternalRecorderOwner = @"external";
         _activeExternalRecorderOwners = [NSMutableSet set];
         __weak typeof(self) weakSelf = self;
         _touches.collectionAllowed = ^BOOL{
-#if TARGET_OS_IOS
             return [weakSelf canCaptureNativeViews];
-#else
-            return !weakSelf.invalidated && weakSelf.recordingEnabled;
-#endif
         };
         [self setScheduler:scheduler];
-#if TARGET_OS_OSX
-        // Replay startup may hold its lifecycle lock on a background thread.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.invalidated) return;
-            [strongSelf.touches startMonitoringMouseEvents];
-        });
-#endif
     }
     return self;
 }
@@ -122,13 +110,15 @@ static NSString * const FTDefaultExternalRecorderOwner = @"external";
 #if TARGET_OS_IOS
         [self.touches stopMonitoringTouches];
 #else
-        [self.touches reset];
+        [self.touches stopMonitoringMouseEvents];
 #endif
     }
     if (eligible) {
         if (explicitStart || interrupted) [self.recorder forceFullSnapshot];
 #if TARGET_OS_IOS
         [self.touches startMonitoringTouches];
+#else
+        [self.touches startMonitoringMouseEvents];
 #endif
         [self.scheduler start];
     }
@@ -248,6 +238,11 @@ static NSString * const FTDefaultExternalRecorderOwner = @"external";
 
 - (void)onRUMContextChanged:(NSDictionary *)context{
     NSDictionary *rumContext = [self.currentRUMContext copy];
+    // A live context can precede storage setup. Reconcile updates missed before registration
+    // on the scheduler queue before making the first sampling decision.
+    if (!rumContext) {
+        [self.config mergeWithRemoteConfigModel:FTRemoteConfigManager.sharedInstance.lastRemoteModel];
+    }
     if ([context[FT_RUM_KEY_SESSION_ID] length] == 0) {
         self.sampleState = FTRecordingSampleStateNone;
     } else if(rumContext == nil || ![context[FT_RUM_KEY_SESSION_ID] isEqualToString:rumContext[FT_RUM_KEY_SESSION_ID]]){
@@ -352,6 +347,10 @@ static NSString * const FTDefaultExternalRecorderOwner = @"external";
 
 - (void)evaluateRecordingConditionsForSamplingRateUpdate{
     [self.config mergeWithRemoteConfigModel:[FTRemoteConfigManager sharedInstance].lastRemoteModel];
+    // Keep the new rates for the first session without starting monitors before it exists.
+    NSDictionary *context = self.currentRUMContext;
+    if (![context[FT_RUM_KEY_SESSION_ID] length]) return;
+
     BOOL needUpdate = NO;
     FTRecordingSampleState sampleState = self.sampleState;
 
@@ -369,7 +368,7 @@ static NSString * const FTDefaultExternalRecorderOwner = @"external";
     }
 
     if (needUpdate) {
-        [self updateSamplingStatusWithRUMContext:[self.currentRUMContext copy]];
+        [self updateSamplingStatusWithRUMContext:context];
         [self evaluateRecordingConditions];
     }
 }
