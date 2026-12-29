@@ -49,6 +49,8 @@
 
 #if !TARGET_OS_TV
 #import "FTSessionReplayConfig+Private.h"
+#import "FTRumSessionReplay+ExternalRecorder.h"
+#import "FTModuleManager.h"
 #endif
 @interface FTDataUploadWorker (Testing)
 @property (nonatomic, assign,readonly) int uploadPageSize;
@@ -680,6 +682,44 @@
     XCTAssertNil(deleted.toDictionary[FT_R_LOG_SAMPLERATE]);
     XCTAssertEqualObjects(deleted.toDictionary[@"unknownKey"], @"preserved");
 }
+
+#if !TARGET_OS_TV
+- (void)testRemoteResponseEnablesZeroRateExternalReplayInCurrentView {
+    FTRemoteTestSession *transport = [self startWithControlledTransport];
+    FTModuleManager *bus = FTModuleManager.sharedInstance;
+    FTRumSessionReplay *replay = [FTRumSessionReplay new];
+    [bus registerRUMContextSource:self];
+    @try {
+        [bus postRUMContext:@{FT_APP_ID:@"test-app", FT_RUM_KEY_SESSION_ID:@"session", FT_KEY_VIEW_ID:@"view"}
+                     source:self];
+        FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+        config.externalRecorderMode = YES;
+        config.sessionReplaySamplingRate = 0;
+        config.sessionReplayOnErrorSamplingRate = 0;
+        [replay startWithSessionReplayConfig:config];
+        // Each read follows prior bus messages and their main-queue sampling decisions.
+        void (^settle)(void) = ^{
+            XCTestExpectation *ready = [self expectationWithDescription:@"Replay sampling applied"];
+            [bus rumContextWithCompletion:^(NSDictionary *context) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [ready fulfill]; });
+            }];
+            [self waitForExpectations:@[ready] timeout:2];
+        };
+        settle();
+        XCTAssertNil(replay.currentExternalRUMContext);
+        [FTMobileAgent updateRemoteConfigWithMiniUpdateInterval:0 completion:nil];
+        XCTAssertTrue(transport.lastTask.resumed);
+        [transport.lastTask deliverContent:@{FT_R_SR_SAMPLING_RATE:@100, FT_R_SR_ON_ERROR_SAMPLING_RATE:@0}];
+        settle();
+        NSDictionary *context = replay.currentExternalRUMContext;
+        XCTAssertEqualObjects(context[FTSessionReplayRUMContextSessionIDKey], @"session");
+        XCTAssertEqualObjects(context[FTSessionReplayRUMContextViewIDKey], @"view");
+    } @finally {
+        [replay shutDown];
+        [bus unregisterRUMContextSource:self];
+    }
+}
+#endif
 
 - (void)testSamplingRateHotUpdateCacheInvalidUpdateAndDeletion{
     FTRemoteConfigManager *manager = [FTRemoteConfigManager sharedInstance];

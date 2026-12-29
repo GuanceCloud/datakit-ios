@@ -80,10 +80,8 @@ static dispatch_once_t onceToken;
         FTInnerLogInfo(@"[session-replay] already initialized; reusing existing feature stores");
         return;
     }
-    if(config.sessionReplaySamplingRate<=0&&config.sessionReplayOnErrorSamplingRate<=0){
-        FTInnerLogWarning(@"[session-replay] skipped: both sampleRate and sessionReplayOnErrorSampleRate are disabled");
-        return;
-    }
+    if (!config) return;
+    // Zero rates leave recording idle but still allow cached and live remote updates.
     FTSessionReplayConfig *copyConfig = [config copy];
     [copyConfig mergeWithRemoteConfigModel:[FTRemoteConfigManager sharedInstance].lastRemoteModel];
     FTInnerLogInfo(@"[session-replay] %@",copyConfig.debugDescription);

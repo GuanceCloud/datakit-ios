@@ -23,6 +23,9 @@
 #import <JavaScriptCore/JavaScriptCore.h>
 #import "FTWKWebViewHandler.h"
 #import "FTSDKAgent.h"
+#import "FTRemoteConfigManager.h"
+#import "FTRemoteConfigModel.h"
+#import "FTWindowObserver.h"
 #import "FTRUMManager.h"
 #import "FTResourceContentModel.h"
 #import "FTMessageReceiver.h"
@@ -227,6 +230,32 @@
 
 @interface FTModuleManager (ReplayTestDrain)
 - (void)syncProcess;
+@end
+@interface FTRemoteConfigManager (ReplaySamplingTests)
+- (void)setLastRemoteModel:(nullable FTRemoteConfigModel *)model;
+@end
+
+// Deliver a remote change between the startup cache read and receiver registration.
+@interface FTReplayStartupRaceConfig : FTSessionReplayConfig
+@end
+@implementation FTReplayStartupRaceConfig
+- (void)mergeWithRemoteConfigModel:(FTRemoteConfigModel *)model {
+    [super mergeWithRemoteConfigModel:model];
+    if (model.sessionReplayOnErrorSamplingRate) return;
+    FTRemoteConfigModel *updated = [FTRemoteConfigModel new];
+    updated.sessionReplaySamplingRate = @0;
+    updated.sessionReplayOnErrorSamplingRate = @100;
+    [FTRemoteConfigManager.sharedInstance setLastRemoteModel:updated];
+    [FTModuleManager.sharedInstance postMessageWithKey:FTMessageKeySRSampleRateUpdate message:@{} sync:YES];
+}
+@end
+
+@interface FTReplayFixtureWindowObserver : FTWindowObserver
+@property (nonatomic, strong) UIWindow *window;
+@end
+@implementation FTReplayFixtureWindowObserver
+- (NSArray *)rootViews { return @[self.window]; }
+- (UIView *)referenceView { return self.window; }
 @end
 @interface FTRUMManager (ReplayTestLifecycle)
 - (void)shutDown;
@@ -2915,16 +2944,182 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
     }
 }
 
+- (FTRecordingCoordinator *)startZeroRateReplayWithConfig:(FTSessionReplayConfig *)config
+                                             cachedModel:(FTRemoteConfigModel *)model
+                                      sessionDuringStart:(BOOL)sessionDuringStart {
+    FTRemoteConfigManager *remote = FTRemoteConfigManager.sharedInstance;
+    FTRemoteConfigModel *previous = remote.lastRemoteModel;
+    [remote setLastRemoteModel:model];
+    FTModuleManager *bus = FTModuleManager.sharedInstance;
+    [bus registerRUMContextSource:self];
+    __weak typeof(self) source = self;
+    [self addTeardownBlock:^{
+        [remote setLastRemoteModel:previous];
+        [bus unregisterRUMContextSource:source];
+    }];
+    FTReplayOfflineTestRuntime *offline = [FTReplayOfflineTestRuntime new];
+    if (sessionDuringStart) {
+        offline.beforeFirstFeatureRegistration = ^{
+            [source publishReplaySession];
+            [source drainMainQueue];
+        };
+    }
+    self.replay = offline;
+    [self.replay setValue:self.sharedStorage forKey:@"replayStorage"];
+    config.sessionReplaySamplingRate = 0;
+    config.sessionReplayOnErrorSamplingRate = 0;
+    [self.replay startWithSessionReplayConfig:config];
+    [bus syncProcess];
+    [self drainMainQueue];
+    FTRecordingCoordinator *coordinator = [self.replay valueForKeyPath:@"sessionReplayFeature.recordingCoordinator"];
+    XCTAssertNotNil(coordinator);
+    if (!coordinator) return nil;
+    [coordinator.scheduler stop];
+    FTReplayTestScheduler *scheduler = [FTReplayTestScheduler new];
+    coordinator.scheduler = scheduler;
+    FTRumSessionReplay *runtime = self.replay;
+    [self addTeardownBlock:^{
+        [runtime shutDown];
+        [scheduler.queue drain];
+    }];
+    FTReplayFixtureWindowObserver *observer = [FTReplayFixtureWindowObserver new];
+    observer.window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 640)];
+    observer.window.backgroundColor = UIColor.blueColor;
+    [coordinator.recorder setValue:observer forKey:@"windowObserver"];
+    return coordinator;
+}
+
+- (void)publishReplayRates:(NSNumber *)normal error:(NSNumber *)error {
+    FTRemoteConfigModel *model = [FTRemoteConfigModel new];
+    model.sessionReplaySamplingRate = normal;
+    model.sessionReplayOnErrorSamplingRate = error;
+    [FTRemoteConfigManager.sharedInstance setLastRemoteModel:model];
+    [FTModuleManager.sharedInstance postMessageWithKey:FTMessageKeySRSampleRateUpdate message:@{} sync:YES];
+}
+
+- (void)publishReplaySession {
+    [FTModuleManager.sharedInstance postRUMContext:@{FT_APP_ID:@"app", FT_RUM_KEY_SESSION_ID:@"session",
+                                                   FT_KEY_VIEW_ID:@"view"} source:self];
+    [FTModuleManager.sharedInstance syncProcess];
+}
+
+- (void)verifyZeroRateReplayRecoveryForError:(BOOL)error {
+    FTRecordingCoordinator *coordinator = [self startZeroRateReplayWithConfig:[FTSessionReplayConfig new]
+                                                                    cachedModel:nil
+                                                             sessionDuringStart:NO];
+    if (!coordinator) return;
+    FTReplayTestScheduler *scheduler = (id)coordinator.scheduler;
+    FTSessionReplayTouches *touches = [coordinator valueForKey:@"touches"];
+    dispatch_queue_t processors = [self.replay valueForKeyPath:@"sessionReplayFeature.processorsQueue"];
+    [self publishReplaySession];
+    [scheduler.queue drain];
+    XCTAssertEqualObjects(coordinator.currentRUMContext[FT_KEY_VIEW_ID], @"view");
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNone);
+    XCTAssertFalse(scheduler.running);
+    XCTAssertFalse(touches.collectionAllowed());
+    XCTAssertNil(self.replay.currentExternalRUMContext);
+    [coordinator requestSnapshot];
+    [scheduler.queue drain];
+    dispatch_sync(processors, ^{});
+    [self drainFiles];
+    XCTAssertEqual(self.records.granted.files.count + self.records.errorSampled.files.count, 0u);
+
+    [self publishReplayRates:error ? @0 : @100 error:error ? @100 : @0];
+    XCTAssertFalse(scheduler.running);
+    [scheduler.queue drain];
+    XCTAssertEqual(coordinator.sampleState, error ? FTRecordingSampleStateError : FTRecordingSampleStateNormal);
+    XCTAssertTrue(scheduler.running);
+    XCTAssertTrue(touches.collectionAllowed());
+    XCTAssertEqualObjects(self.replay.currentExternalRUMContext[FTSessionReplayRUMContextViewIDKey], @"view");
+    scheduler.capture();
+    dispatch_sync(processors, ^{});
+    [self drainFiles];
+    NSArray *frames = [self payloads:error ? self.records.errorSampled : self.records.granted];
+    XCTAssertEqual(frames.count, 1u);
+    XCTAssertEqual([self payloads:error ? self.records.granted : self.records.errorSampled].count, 0u);
+    if (frames.count) {
+        NSDictionary *frame = [NSJSONSerialization JSONObjectWithData:frames.firstObject options:0 error:nil];
+        XCTAssertEqualObjects(frame[@"applicationID"], @"app");
+        XCTAssertEqualObjects(frame[@"sessionID"], @"session");
+        XCTAssertEqualObjects(frame[@"viewID"], @"view");
+        XCTAssertEqualObjects([frame[@"records"] valueForKey:@"type"], (@[@4, @6, @10]));
+    }
+    [self publishReplayRates:@0 error:@0];
+    [scheduler.queue drain];
+    XCTAssertFalse(scheduler.running);
+    XCTAssertFalse(touches.collectionAllowed());
+}
+
+- (void)testZeroRatesRecoverNormalRecording { [self verifyZeroRateReplayRecoveryForError:NO]; }
+- (void)testZeroRatesRecoverErrorRecording { [self verifyZeroRateReplayRecoveryForError:YES]; }
+
+- (void)testZeroRatesUseCachedRemoteSampling {
+    FTRemoteConfigModel *model = [FTRemoteConfigModel new];
+    model.sessionReplaySamplingRate = @100;
+    FTRecordingCoordinator *coordinator = [self startZeroRateReplayWithConfig:[FTSessionReplayConfig new]
+                                                                    cachedModel:model
+                                                             sessionDuringStart:NO];
+    FTReplayTestScheduler *scheduler = (id)coordinator.scheduler;
+    [self publishReplaySession];
+    [scheduler.queue drain];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNormal);
+    XCTAssertTrue(scheduler.running);
+}
+
+- (void)testZeroRatesRecoverUpdateDuringRegistration {
+    FTRecordingCoordinator *coordinator = [self startZeroRateReplayWithConfig:[FTReplayStartupRaceConfig new]
+                                                                    cachedModel:nil
+                                                             sessionDuringStart:NO];
+    FTReplayTestScheduler *scheduler = (id)coordinator.scheduler;
+    [self publishReplaySession];
+    [scheduler.queue drain];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateError);
+    XCTAssertTrue(scheduler.running);
+}
+
+- (void)testFirstLiveSessionUsesRemoteRatesBeforeStorageIsReady {
+    FTRemoteConfigModel *cached = [FTRemoteConfigModel new];
+    cached.sessionReplaySamplingRate = @100;
+    FTRecordingCoordinator *coordinator = [self startZeroRateReplayWithConfig:[FTReplayStartupRaceConfig new]
+                                                                    cachedModel:cached
+                                                             sessionDuringStart:YES];
+    XCTAssertEqualObjects(coordinator.currentRUMContext[FT_RUM_KEY_SESSION_ID], @"session");
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateError);
+}
+
+- (void)testZeroRatesWaitForSessionAndRespectManualPause {
+    FTRecordingCoordinator *coordinator = [self startZeroRateReplayWithConfig:[FTSessionReplayConfig new]
+                                                                    cachedModel:nil
+                                                             sessionDuringStart:NO];
+    FTReplayTestScheduler *scheduler = (id)coordinator.scheduler;
+    [self publishReplayRates:@100 error:@0];
+    [scheduler.queue drain];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNone);
+    XCTAssertFalse(scheduler.running);
+    [self.replay stopRecording];
+    [self publishReplaySession];
+    [scheduler.queue drain];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNormal);
+    XCTAssertFalse(scheduler.running);
+    [self publishReplayRates:@0 error:@0];
+    [scheduler.queue drain];
+    [self publishReplayRates:@50 error:@0];
+    [scheduler.queue drain];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNone);
+    [self publishReplayRates:@100 error:@0];
+    [scheduler.queue drain];
+    XCTAssertEqual(coordinator.sampleState, FTRecordingSampleStateNormal);
+    XCTAssertFalse(scheduler.running);
+    [self.replay startRecording];
+    [scheduler.queue drain];
+    XCTAssertTrue(scheduler.running);
+}
+
 - (void)testConsentOutsideInstanceDoesNotCreateStorageOrChangeNextStartup {
     FTRumSessionReplay *runtime = [FTReplayOfflineTestRuntime new];
     [runtime setValue:[[FTCoreDirectory alloc] initWithDirectory:self.root] forKey:@"coreDirectory"];
     [runtime applyReplayAuthorization:FTReplayAuthorizationNotGranted];
     XCTAssertNil([runtime valueForKey:@"replayStorage"]);
-    FTSessionReplayConfig *disabled = [FTSessionReplayConfig new];
-    disabled.sessionReplaySamplingRate = 0;
-    disabled.sessionReplayOnErrorSamplingRate = 0;
-    [runtime startWithSessionReplayConfig:disabled];
-    XCTAssertNil([runtime valueForKey:@"sessionReplayFeature"]);
     [runtime applyReplayAuthorization:FTReplayAuthorizationPending];
     XCTAssertNil([runtime valueForKey:@"replayStorage"]);
     [runtime startWithSessionReplayConfig:[FTSessionReplayConfig new]];
