@@ -35,6 +35,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)updateSampleRate:(float)sampleRate sessionOnErrorSampleRate:(float)sessionOnErrorSampleRate;
 
+- (void)refreshMetricIdentity;
+
 /// Shut down singleton
 - (void)shutDown;
 @end

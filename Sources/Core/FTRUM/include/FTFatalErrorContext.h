@@ -64,10 +64,13 @@ typedef void (^FTCrashContextChange)(NSDictionary *context);
 
 
 @property (atomic, copy, nullable) FTCrashContextChange onChange;
-@property (nonatomic, copy, nullable) NSDictionary *metricTags;
+/// Crash installation can read this snapshot while a user change is being published.
+@property (atomic, copy, nullable) NSDictionary *metricTags;
 @property (nonatomic, assign) int64_t metricFreezeThresholdNs;
 /// Publish the initial snapshot even if the current session was dropped.
 - (void)publishCurrentContext;
+/// Refresh the saved crash and hang tags on the context queue after a user change.
+- (void)updateMetricTags:(NSDictionary *)tags;
 
 - (instancetype)initWithErrorInfoProvider:(nullable id<FTErrorMonitorInfoProvider>)provider;
 - (instancetype)init NS_UNAVAILABLE;

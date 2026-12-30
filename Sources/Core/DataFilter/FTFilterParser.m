@@ -45,6 +45,7 @@ typedef NS_ENUM(NSUInteger, FTFilterOperator) {
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic, assign) FTFilterOperator op;
 @property (nonatomic, strong) id value;
+@property (nonatomic, assign) BOOL typedValues;
 @property (nonatomic, copy) NSArray<NSRegularExpression *> *regexes;
 - (BOOL)evaluate:(NSDictionary<NSString *, id> *)values;
 @end
@@ -58,13 +59,13 @@ typedef NS_ENUM(NSUInteger, FTFilterOperator) {
     }
     switch (self.op) {
         case FTFilterOperatorEqual:
-            return [[self stringValue:actual] isEqualToString:[self stringValue:self.value]];
+            return [self value:actual equals:self.value];
         case FTFilterOperatorNotEqual:
-            return ![[self stringValue:actual] isEqualToString:[self stringValue:self.value]];
+            return ![self value:actual equals:self.value];
         case FTFilterOperatorRegex:
-            return [self regexMatches:[self stringValue:actual]];
+            return [self regexMatches:actual];
         case FTFilterOperatorNotRegex:
-            return ![self regexMatches:[self stringValue:actual]];
+            return ![self regexMatches:actual];
         case FTFilterOperatorGreaterThan:
             return [self numberValue:actual] > [self numberValue:self.value];
         case FTFilterOperatorGreaterThanOrEqual:
@@ -97,18 +98,24 @@ typedef NS_ENUM(NSUInteger, FTFilterOperator) {
     return 0;
 }
 
+- (BOOL)value:(id)actual equals:(id)expected {
+    if (self.typedValues) return [actual isEqual:expected];
+    return [[self stringValue:actual] isEqualToString:[self stringValue:expected]];
+}
+
 - (BOOL)value:(id)actual isIn:(id)expected {
     NSArray *array = [expected isKindOfClass:NSArray.class] ? expected : @[expected ?: @""];
-    NSString *actualString = [self stringValue:actual];
     for (id item in array) {
-        if ([actualString isEqualToString:[self stringValue:item]]) {
+        if ([self value:actual equals:item]) {
             return YES;
         }
     }
     return NO;
 }
 
-- (BOOL)regexMatches:(NSString *)value {
+- (BOOL)regexMatches:(id)actual {
+    if (self.typedValues && ![actual isKindOfClass:NSString.class]) return NO;
+    NSString *value = [self stringValue:actual];
     if (self.regexes.count == 0 || value.length == 0) {
         return NO;
     }
@@ -126,11 +133,15 @@ typedef NS_ENUM(NSUInteger, FTFilterOperator) {
 @implementation FTFilterParser
 
 + (nullable FTDataFilterRuleBlock)predicateWithRule:(NSString *)rule {
+    return [self predicateWithRule:rule typedValues:NO];
+}
+
++ (nullable FTDataFilterRuleBlock)predicateWithRule:(NSString *)rule typedValues:(BOOL)typedValues {
     NSString *body = [self ruleBody:rule];
     if (body.length == 0) {
         return nil;
     }
-    return [self predicateWithExpression:body];
+    return [self predicateWithExpression:body typedValues:typedValues];
 }
 
 + (NSString *)ruleBody:(NSString *)rule {
@@ -144,7 +155,7 @@ typedef NS_ENUM(NSUInteger, FTFilterOperator) {
     return [self trimmed:body];
 }
 
-+ (nullable FTDataFilterRuleBlock)predicateWithExpression:(NSString *)expression {
++ (nullable FTDataFilterRuleBlock)predicateWithExpression:(NSString *)expression typedValues:(BOOL)typedValues {
     NSString *body = [self stripEnclosingParentheses:[self trimmed:expression]];
     if (body.length == 0) {
         return nil;
@@ -154,7 +165,7 @@ typedef NS_ENUM(NSUInteger, FTFilterOperator) {
     if (orParts.count > 1) {
         NSMutableArray *predicates = [NSMutableArray arrayWithCapacity:orParts.count];
         for (NSString *part in orParts) {
-            FTDataFilterRuleBlock predicate = [self predicateWithExpression:part];
+            FTDataFilterRuleBlock predicate = [self predicateWithExpression:part typedValues:typedValues];
             if (!predicate) {
                 return nil;
             }
@@ -174,7 +185,7 @@ typedef NS_ENUM(NSUInteger, FTFilterOperator) {
     if (andParts.count > 1) {
         NSMutableArray *predicates = [NSMutableArray arrayWithCapacity:andParts.count];
         for (NSString *part in andParts) {
-            FTDataFilterRuleBlock predicate = [self predicateWithExpression:part];
+            FTDataFilterRuleBlock predicate = [self predicateWithExpression:part typedValues:typedValues];
             if (!predicate) {
                 return nil;
             }
@@ -194,6 +205,7 @@ typedef NS_ENUM(NSUInteger, FTFilterOperator) {
     if (!condition) {
         return nil;
     }
+    condition.typedValues = typedValues;
     return ^BOOL(NSDictionary<NSString *, id> *values) {
         return [condition evaluate:values];
     };

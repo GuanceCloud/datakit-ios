@@ -160,6 +160,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 
 @interface FTMetricTestClient : FTHTTPClient
 @property (nonatomic, strong) NSMutableArray<NSData *> *requests;
+@property (nonatomic, copy) NSDictionary *remoteFilters;
 @property (nonatomic, copy) dispatch_block_t beforeSuccess;
 @property (nonatomic) BOOL rejectMetrics;
 @property (nonatomic) NSUInteger metricAttempts;
@@ -167,6 +168,11 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 @implementation FTMetricTestClient
 - (void)sendRequest:(id<FTRequestProtocol>)request
          completion:(void (^)(NSHTTPURLResponse *, NSData *, NSError *))completion {
+    if (self.remoteFilters && [request.path isEqualToString:@"/v1/datakit/pull"]) {
+        NSData *body = [NSJSONSerialization dataWithJSONObject:@{@"filters":self.remoteFilters} options:0 error:nil];
+        completion([[NSHTTPURLResponse alloc] initWithURL:request.absoluteURL statusCode:200 HTTPVersion:nil headerFields:nil], body, nil);
+        return;
+    }
     NSMutableURLRequest *wire = [request adaptedRequest:[NSMutableURLRequest requestWithURL:request.absoluteURL]];
     [self.requests addObject:wire.HTTPBody];
     NSInteger status = !self.beforeSuccess && self.requests.count == 1 ? 429 : 200;
@@ -242,7 +248,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     deps.fatalErrorContext = self.fatalContext;
     self.points = [NSMutableArray array];
     if (metrics) {
-        deps.viewMetric = ^(NSDictionary *fields, int64_t time) { [self.points addObject:fields]; };
+        deps.viewMetric = ^(NSDictionary *fields, int64_t time, NSDictionary *tags) { [self.points addObject:fields]; };
     }
     deps.monitor = [[FTRUMMonitor alloc] initWithMonitorType:DeviceMetricsMonitorFps frequency:0];
     self.display = [FTDisplayRateMonitor new];
@@ -288,6 +294,17 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 
 #endif
 
+// Bind between dependency construction and publication without racing two threads.
+@interface FTMetricBindingObserver : NSObject
+@end
+@implementation FTMetricBindingObserver
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if ([change[NSKeyValueChangeNotificationIsPriorKey] boolValue]) {
+        [FTSDKAgent.sharedInstance bindUserWithUserID:@"at-install"];
+    }
+}
+@end
+
 @interface FTMetricsTest : XCTestCase
 @end
 @implementation FTMetricsTest
@@ -321,6 +338,62 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 - (NSArray<FTRecordModel *> *)metricTestRecords {
     [[FTSDKAgent sharedInstance] syncProcess];
     return [[FTTrackerEventDBTool sharedManager] getFirstRecords:100 withType:FT_DATA_TYPE_METRIC];
+}
+
+- (void)testMetricCountPreservesExplicitEventTime {
+    [self startSDKBeforeSeedingHistoricalCache];
+    [FTSDKAgent.sharedInstance startRumWithConfigOptions:[[FTRumConfig alloc] initWithAppid:@"A"]];
+    FTMetrics *metrics = FTMetrics.sharedInstance;
+    int64_t time = 1797811350000000123LL;
+    [metrics addMetricCount:@"business" fieldName:@"share" timestamp:time];
+    [metrics addMetricCount:@"business" fieldName:@"share" tags:@{@"result":@"ok"} timestamp:time];
+    [metrics addMetricCount:@"business" fieldName:@"share" tags:nil timestamp:time
+                rumLinkKeys:@[@"app_id", @"device_uuid"]];
+    [metrics addMetricCount:@"business" fieldName:@"share" timestamp:0];
+    [metrics addMetricCount:@"business" fieldName:@"share" tags:nil timestamp:-1];
+    [metrics addMetricCount:@"business" fieldName:@"" timestamp:time];
+
+    NSArray<FTRecordModel *> *rows = [self metricTestRecords];
+    XCTAssertEqualObjects([rows valueForKey:@"tm"], (@[@(time), @(time), @(time)]));
+    FTRequest *request = [FTRequest createRequestWithEvents:rows type:FT_DATA_TYPE_METRIC];
+    NSURLRequest *wire = [request adaptedRequest:[NSMutableURLRequest requestWithURL:request.absoluteURL]];
+    NSString *expected = @"business share=1i 1797811350000000123\n"
+                         @"business,result=ok share=1i 1797811350000000123\n"
+                         @"business,app_id=A share=1i 1797811350000000123";
+    XCTAssertEqualObjects([[NSString alloc] initWithData:wire.HTTPBody encoding:NSUTF8StringEncoding], expected);
+}
+
+- (void)testMetricDataFilterUsesFinalPointBeforeStorage {
+    FTSDKConfig *config = [FTSDKConfig new];
+    config.autoSync = NO;
+    config.dataFilters = @{@"MeTrIc":@[
+        @"{ measurement in ['cpu', 'memory'] }",
+        @"{ measurement in ['network'] and env in ['test'] }",
+        @"{ usage in [80] }",
+        @"{ app_id = 'linked' and env = 'final' and usage = 81.5 }"
+    ]};
+    config.dataModifier = ^id(NSString *key, id value) {
+        return [key isEqual:@"env"] && [value isEqual:@"raw"] ? @"final" : value;
+    };
+    config.lineDataModifier = ^NSDictionary *(NSString *name, NSDictionary *values) {
+        return [name isEqual:@"modified"] ? @{@"usage":@81.5} : nil;
+    };
+    [FTSDKAgent startWithConfigOptions:config];
+    [FTSDKAgent.sharedInstance startRumWithConfigOptions:[[FTRumConfig alloc] initWithAppid:@"linked"]];
+    FTMetrics *metrics = FTMetrics.sharedInstance;
+    [metrics addMetric:@"cpu" tags:nil fields:@{@"usage":@1} timestamp:1];
+    [metrics addMetric:@"network" tags:@{@"env":@"prod"} fields:@{@"usage":@79} timestamp:2];
+    [metrics addMetric:@"network" tags:@{@"env":@"test"} fields:@{@"usage":@79} timestamp:3];
+    [metrics addMetric:@"disk" tags:nil fields:@{@"usage":@80} timestamp:4];
+    [metrics addMetric:@"modified" tags:@{@"env":@"raw"} fields:@{@"usage":@1} timestamp:5 rumLinkKeys:@[@"app_id"]];
+    [metrics addMetric:@"modified" tags:@{@"env":@"raw"} fields:@{@"usage":@80} timestamp:6 rumLinkKeys:@[]];
+    [metrics.writer writeRumFields:@{@"usage":@80} tags:@{@"app_id":@"linked", @"platform":expectedPlatform} time:7];
+    NSArray *lines = [[self metricTestRecords] valueForKey:@"data"];
+    XCTAssertEqualObjects(lines, (@[@"network,env=prod usage=79i 2", @"modified,env=final usage=81.5 6"]));
+
+    [FTDataFilterManager.sharedInstance enable:NO localFilters:config.dataFilters];
+    [metrics addMetric:@"cpu" tags:nil fields:@{@"usage":@80} timestamp:8];
+    XCTAssertEqualObjects([self metricTestRecords].lastObject.data, @"cpu usage=80i 8");
 }
 
 - (void)testMetricsBaseOnlyWireFormatAndRetry {
@@ -1645,7 +1718,20 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     FTMetricTestClient *client = [[FTMetricTestClient alloc] initWithTimeoutIntervalForRequest:1];
     client.requests = [NSMutableArray array];
     uploader.httpClient = client;
-    XCTAssertFalse([uploader privateUpload]);
+    // Refresh after persistence. Only the later matching point should be discarded.
+    FTDataFilterManager *manager = FTDataFilterManager.sharedInstance;
+    FTHTTPClient *original = [manager valueForKey:@"httpClient"];
+    client.remoteFilters = @{@"Metric":@[@"{ measurement = 'business' }"], @"logging":@[@"{ status = 'error' }"]};
+    [manager setValue:client forKey:@"httpClient"];
+    @try {
+        [manager enable:YES localFilters:@{}];
+        XCTAssertTrue(manager.shouldDisableServerFilter);
+        [FTMetrics.sharedInstance addMetric:@"business" tags:nil fields:@{@"n":@2} timestamp:5678];
+        XCTAssertEqualObjects([[self metricTestRecords] valueForKey:@"data"], (@[@"business n=1i 1234"]));
+        XCTAssertFalse([uploader privateUpload]);
+    } @finally {
+        [manager setValue:original forKey:@"httpClient"];
+    }
     XCTAssertEqual(client.requests.count, 2u);
     XCTAssertEqual(uploader.delay, 0.5);
     XCTAssertEqualObjects(client.requests.firstObject, [@"business n=1i 1234" dataUsingEncoding:NSUTF8StringEncoding]);
@@ -1684,6 +1770,126 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 
 #endif
 
+- (NSString *)fieldsForRumMetricWithDefaultTags:(NSString *)line {
+    // Numeric fields and the timestamp follow the tags. An OS name can contain escaped spaces.
+    NSArray *parts = [line componentsSeparatedByString:@" "];
+    if (parts.count < 3) {
+        XCTFail(@"Missing metric fields or timestamp");
+        return @"";
+    }
+    NSString *header = [[parts subarrayWithRange:NSMakeRange(0, parts.count - 2)] componentsJoinedByString:@" "];
+    NSArray *tags = [header componentsSeparatedByString:@","];
+    NSDictionary *rumTags = FTPresetProperty.sharedInstance.rumTags;
+    XCTAssertTrue([tags containsObject:@"app_id=A"]);
+    XCTAssertTrue([tags containsObject:[@"platform=" stringByAppendingString:expectedPlatform]]);
+    for (NSString *key in @[@"os", @"os_version", @"service", @"device_uuid"]) {
+        NSString *value = [rumTags[key] stringByReplacingOccurrencesOfString:@" " withString:@"\\ "];
+        NSString *expected = [NSString stringWithFormat:@"%@=%@", key, value];
+        XCTAssertTrue([tags containsObject:expected], @"Missing %@", expected);
+    }
+    return parts[parts.count - 2];
+}
+
+- (void)testStabilityWithoutCollectorsSkipsIdentity {
+    [self startMetricTestSDK];
+    FTRumConfig *config = [[FTRumConfig alloc] initWithAppid:@"A"];
+    config.rumMetrics = FTRumMetricStability;
+    [FTSDKAgent.sharedInstance startRumWithConfigOptions:config];
+    FTRUMDependencies *deps = [FTGlobalRumManager.sharedInstance valueForKey:@"dependencies"];
+    XCTAssertNotNil(deps.fatalErrorContext);
+    XCTAssertNil(deps.onLongTaskInterval);
+    XCTAssertNil(deps.fatalErrorContext.currentContextModel.metricTags);
+    [FTSDKAgent.sharedInstance bindUserWithUserID:@"unused"];
+    XCTAssertNil(deps.fatalErrorContext.currentContextModel.metricTags);
+    [FTSDKAgent.sharedInstance unbindUser];
+    XCTAssertNil(deps.fatalErrorContext.currentContextModel.metricTags);
+}
+
+- (void)testEachStabilityCollectorKeepsIdentity {
+    for (NSString *collector in @[@"crash", @"anr", @"freeze"]) {
+        [self startMetricTestSDK];
+        [FTSDKAgent.sharedInstance bindUserWithUserID:@"initial"];
+        FTRumConfig *config = [[FTRumConfig alloc] initWithAppid:@"A"];
+        config.rumMetrics = FTRumMetricStability;
+        config.enableTrackAppCrash = [collector isEqual:@"crash"];
+        config.crashMonitoring = 0;
+        config.enableTrackAppANR = [collector isEqual:@"anr"];
+        config.enableTrackAppFreeze = [collector isEqual:@"freeze"];
+        [FTSDKAgent.sharedInstance startRumWithConfigOptions:config];
+        FTFatalErrorContext *context = [FTGlobalRumManager.sharedInstance valueForKeyPath:@"dependencies.fatalErrorContext"];
+        XCTAssertEqualObjects(context.currentContextModel.metricTags[@"userid"], @"initial", @"%@", collector);
+        [FTSDKAgent.sharedInstance bindUserWithUserID:@"updated"];
+        XCTAssertEqualObjects(context.currentContextModel.metricTags[@"userid"], @"updated", @"%@", collector);
+        [FTSDKAgent.sharedInstance unbindUser];
+        NSDictionary *tags = context.currentContextModel.metricTags;
+        XCTAssertNil(tags[@"userid"], @"%@", collector);
+        XCTAssertEqualObjects(tags[@"device_uuid"], FTPresetProperty.sharedInstance.rumTags[@"device_uuid"], @"%@", collector);
+        [FTSDKAgent shutDown];
+    }
+}
+
+- (void)testStabilityTagsFollowQueuedUserChangesInOrder {
+    [self startMetricTestSDK];
+    FTRumConfig *config = [[FTRumConfig alloc] initWithAppid:@"A"];
+    config.rumMetrics = FTRumMetricStability;
+    config.enableTrackAppCrash = YES;
+    config.crashMonitoring = 0;
+    [FTSDKAgent.sharedInstance startRumWithConfigOptions:config];
+    FTFatalErrorContext *context = [FTGlobalRumManager.sharedInstance valueForKeyPath:@"dependencies.fatalErrorContext"];
+    dispatch_queue_t queue = [context valueForKey:@"queue"];
+    __block NSString *first, *second;
+    dispatch_suspend(queue);
+    @try {
+        [FTSDKAgent.sharedInstance bindUserWithUserID:@"first"];
+        dispatch_async(queue, ^{ first = context.metricTags[@"userid"]; });
+        [FTSDKAgent.sharedInstance bindUserWithUserID:@"second"];
+        dispatch_async(queue, ^{ second = context.metricTags[@"userid"]; });
+        [FTSDKAgent.sharedInstance unbindUser];
+    } @finally {
+        dispatch_resume(queue);
+    }
+    XCTAssertNil(context.currentContextModel.metricTags[@"userid"]);
+    XCTAssertEqualObjects(first, @"first");
+    XCTAssertEqualObjects(second, @"second");
+}
+
+- (void)testStabilityCapturesBindingDuringDependencyInstallation {
+    [self startMetricTestSDK];
+    [FTSDKAgent.sharedInstance bindUserWithUserID:@"before-install"];
+    FTRumConfig *config = [[FTRumConfig alloc] initWithAppid:@"A"];
+    config.rumMetrics = FTRumMetricStability;
+    config.enableTrackAppCrash = YES;
+    config.crashMonitoring = 0;
+    FTGlobalRumManager *manager = FTGlobalRumManager.sharedInstance;
+    FTMetricBindingObserver *observer = [FTMetricBindingObserver new];
+    [manager addObserver:observer forKeyPath:@"dependencies" options:NSKeyValueObservingOptionPrior context:NULL];
+    @try {
+        [FTSDKAgent.sharedInstance startRumWithConfigOptions:config];
+    } @finally {
+        [manager removeObserver:observer forKeyPath:@"dependencies"];
+    }
+    FTRUMDependencies *deps = [manager valueForKey:@"dependencies"];
+    XCTAssertEqualObjects(deps.fatalErrorContext.currentContextModel.metricTags[@"userid"], @"at-install");
+    XCTAssertEqualObjects(FTCrash.shared.userInfo[@"metricTags"][@"userid"], @"at-install");
+    [FTSDKAgent.sharedInstance unbindUser];
+}
+
+- (void)testLiveViewPreservesSelectedPresetTags {
+    [self startMetricTestSDK];
+    FTRumConfig *config = [[FTRumConfig alloc] initWithAppid:@"A"];
+    config.rumMetrics = FTRumMetricVital;
+    config.enableTraceUserView = YES;
+    config.enableTraceUserViewLoadingTime = YES;
+    [FTSDKAgent.sharedInstance startRumWithConfigOptions:config];
+    FTRUMDependencies *deps = [FTGlobalRumManager.sharedInstance valueForKey:@"dependencies"];
+    XCTAssertNotNil(deps.viewMetric);
+    if (!deps.viewMetric) return;
+    // Model a new key selected by the preset without repeating its allowlist in the live sink.
+    deps.viewMetric(@{@"loading_time":@42}, 1797811200000000000LL, @{@"app_id":@"A", @"new_preset":@"selected"});
+    NSString *line = [NSString stringWithFormat:@"rum_metrics,app_id=A,new_preset=selected,platform=%@ loading_time=42i 1797811200000000000", expectedPlatform];
+    XCTAssertEqualObjects([self metricTestRecords].lastObject.data, line);
+}
+
 - (void)testAutomaticAndCustomPointsHaveIndependentTotals {
     [self startMetricTestSDK];
     FTRumConfig *rum = [[FTRumConfig alloc] initWithAppid:@"A"];
@@ -1713,6 +1919,13 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     XCTAssertNotNil(deps.onLongTaskInterval);
     if (!recovered || !deps.onLongTaskInterval) return;
     FTFatalErrorContextModel *context = deps.fatalErrorContext.currentContextModel;
+    XCTAssertEqualObjects(context.metricTags[@"userid"], @"U1");
+    XCTAssertEqualObjects(FTCrash.shared.userInfo[@"metricTags"][@"userid"], @"U1");
+    [FTSDKAgent.sharedInstance bindUserWithUserID:@"U2"];
+    XCTAssertEqualObjects(deps.fatalErrorContext.currentContextModel.metricTags[@"userid"], @"U2");
+    [FTSDKAgent.sharedInstance unbindUser];
+    XCTAssertNil(deps.fatalErrorContext.currentContextModel.metricTags[@"userid"]);
+    XCTAssertNil(FTCrash.shared.userInfo[@"metricTags"][@"userid"]);
     recovered(context, 1797811260000000000LL);
     context.metricFreezeThresholdNs = 250000000;
     deps.onLongTaskInterval(context, 1797811270000000000LL, 5000000001LL);
@@ -1726,13 +1939,15 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     if (rows.count != 6) return;
     NSString *device = [[FTPresetProperty sharedInstance] metricTagsIncludingDevice:YES user:NO][@"device_uuid"];
     XCTAssertTrue(device.length > 0);
-    for (NSUInteger i = 0; i < 2; i++) {
-        XCTAssertTrue([rows[i].data containsString:@",userid=U1"]);
+    for (NSUInteger i = 0; i < 4; i++) {
+        XCTAssertTrue([rows[i].data containsString:@",userid=U1,"]);
         XCTAssertTrue(([rows[i].data containsString:[NSString stringWithFormat:@",device_uuid=%@", device]]));
-        XCTAssertTrue([rows[i].data containsString:@" launch=1i "]);
+        if (i < 2) XCTAssertTrue([rows[i].data containsString:@" launch=1i "]);
     }
     XCTAssertTrue([rows[2].data hasSuffix:@" crash=1i 1797811260000000000"]);
     XCTAssertTrue([rows[3].data hasSuffix:@" anr=1i 1797811270000000000"]);
+    [self fieldsForRumMetricWithDefaultTags:rows[2].data];
+    [self fieldsForRumMetricWithDefaultTags:rows[3].data];
     XCTAssertEqualObjects(rows[4].data, @"business,action_type=login,result=success duration_ms=320i,event_count=1i 1797811350000000000");
     XCTAssertEqualObjects(rows[5].data, @"business,action_type=login,result=failure duration_ms=850i,event_count=1i 1797811360000000000");
 }
@@ -1768,6 +1983,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 
 - (void)testSingleGroupAndRuntimeSamplingChanges {
     [self startMetricTestSDK];
+    [FTSDKAgent.sharedInstance unbindUser];
     FTRumConfig *config = [[FTRumConfig alloc] initWithAppid:@"A"];
     config.rumMetrics = FTRumMetricVital;
     config.enableTraceUserAction = YES;
@@ -1785,7 +2001,8 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
             if (row.tm != ns) continue;
             hits++;
             XCTAssertTrue(([row.data hasSuffix:[NSString stringWithFormat:@" launch_cold=%lui %lld", (unsigned long)(1000+i), ns]]));
-            XCTAssertFalse([row.data containsString:@"device_uuid="]);
+            [self fieldsForRumMetricWithDefaultTags:row.data];
+            XCTAssertFalse([row.data containsString:@"userid="]);
         }
         XCTAssertEqual(hits, 1u);
     }
@@ -1812,8 +2029,16 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 #if TARGET_OS_IOS || TARGET_OS_TV
     [manager addLaunch:@"hot" type:FT_LAUNCH_HOT launchTime:[start dateByAddingTimeInterval:2] duration:@222 property:nil];
 #endif
-    [manager onCreateView:@"page" loadTime:@456789];
-    [manager startViewWithViewID:@"V" viewName:@"page" property:nil];
+    [FTSDKAgent.sharedInstance bindUserWithUserID:@"view-user"];
+    dispatch_queue_t queue = [manager valueForKey:@"rumQueue"];
+    dispatch_suspend(queue);
+    @try {
+        [manager onCreateView:@"page" loadTime:@456789];
+        [manager startViewWithViewID:@"V" viewName:@"page" property:nil];
+        [FTSDKAgent.sharedInstance bindUserWithUserID:@"later-user"];
+    } @finally {
+        dispatch_resume(queue);
+    }
     [manager updateViewLoadingTime:@999];
     [manager updateViewLoadingTime:@111];
     [manager stopViewWithViewID:@"V" property:nil];
@@ -1827,13 +2052,15 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     XCTAssertEqual([[FTTrackerEventDBTool sharedManager] getDatasCountWithType:FT_DATA_TYPE_RUM_CACHE], 0);
     NSMutableArray *values = [NSMutableArray array];
     for (FTRecordModel *row in rows) {
-        NSArray *parts = [row.data componentsSeparatedByString:@" "];
-        XCTAssertTrue([[parts.firstObject componentsSeparatedByString:@","] containsObject:
-                       [@"platform=" stringByAppendingString:expectedPlatform]]);
-        XCTAssertTrue([parts.firstObject containsString:@"app_id=A"]);
-        [values addObject:parts[1]];
-        XCTAssertEqual([row.data containsString:@"userid=U1"], row.tm == 1797811200000000000LL && [parts[1] isEqual:@"launch=1i"]);
-        if (![parts[1] isEqual:@"launch=1i"]) XCTAssertFalse([row.data containsString:@"device_uuid="]);
+        NSString *fields = [self fieldsForRumMetricWithDefaultTags:row.data];
+        [values addObject:fields];
+        if (row.tm == 1797811200000000000LL) {
+            XCTAssertTrue([row.data containsString:@",userid=U1,"]);
+        } else if ([fields isEqual:@"loading_time=456789i"]) {
+            XCTAssertTrue([row.data containsString:@",userid=view-user,"]);
+        } else {
+            XCTAssertFalse([row.data containsString:@"userid="]);
+        }
     }
     NSMutableArray *expected = [@[@"launch=1i", @"launch_cold=123456789i", @"launch=1i"] mutableCopy];
 #if TARGET_OS_IOS || TARGET_OS_TV
@@ -1841,6 +2068,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 #endif
     [expected addObject:@"loading_time=456789i"];
     XCTAssertEqualObjects(values, expected);
+    [FTSDKAgent.sharedInstance unbindUser];
 }
 
 - (FTCrashReportDictionary *)crashWithID:(NSString *)identifier timestamp:(NSString *)timestamp {
@@ -2065,7 +2293,8 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     };
     FTFatalErrorContextModel *saved = [[FTFatalErrorContextModel alloc] initWithAppState:@"startup"
         lastSessionState:nil lastViewContext:nil dynamicContext:nil globalAttributes:@{} errorMonitorInfo:@{}];
-    saved.metricTags = @{@"app_id":@"previous", @"version":@"1.0", @"userid":@"omit", @"device_uuid":@"omit", @"platform":@"old"};
+    saved.metricTags = @{@"app_id":@"previous", @"version":@"1.0", @"userid":@"previous-user", @"device_uuid":@"previous-device",
+                         @"new_preset":@"unknown", @"platform":@"old", @"os":@"savedOS", @"os_version":@"15.1", @"service":@"previous-service"};
     NSDictionary *report = @{
         FTCrashField_Report:@{FTCrashField_Version:@3, FTCrashField_Timestamp:@"2024-01-01T00:00:00.000000Z"},
         FTCrashField_System:@{FTCrashField_CPUArch:@"arm64"},
@@ -2081,8 +2310,12 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     NSArray<FTRecordModel *> *rows = [self metricTestRecords];
     XCTAssertEqual(rows.count, 1u);
     XCTAssertEqual(recoveries, 1u);
-    NSString *line = [NSString stringWithFormat:@"rum_metrics,app_id=previous,platform=%@,version=1.0 crash=1i 1704067200000000000", expectedPlatform];
+    NSString *prefix = [NSString stringWithFormat:@"rum_metrics,app_id=previous,device_uuid=previous-device,os=savedOS,os_version=15.1,platform=%@,service=previous-service,userid=previous-user,version=1.0 crash=1i ", expectedPlatform];
+    NSString *line = [prefix stringByAppendingString:@"1704067200000000000"];
     XCTAssertEqualObjects(rows.firstObject.data, line);
+    FTRequest *request = [FTRequest createRequestWithEvents:rows type:FT_DATA_TYPE_METRIC];
+    NSURLRequest *wire = [request adaptedRequest:[NSMutableURLRequest requestWithURL:request.absoluteURL]];
+    XCTAssertEqualObjects([[NSString alloc] initWithData:wire.HTTPBody encoding:NSUTF8StringEncoding], line);
 
     // Different reports can have the same formatted time. A repeated ID counts only once.
     NSMutableArray *batch = [NSMutableArray array];
@@ -2096,7 +2329,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     XCTAssertEqual(recoveries, 3u);
     NSArray<FTRecordModel *> *allRows = [self metricTestRecords];
     XCTAssertEqual(allRows.count, 3u);
-    NSString *second = [NSString stringWithFormat:@"rum_metrics,app_id=previous,platform=%@,version=1.0 crash=1i 1704067201000000000", expectedPlatform];
+    NSString *second = [prefix stringByAppendingString:@"1704067201000000000"];
     for (NSUInteger index = 1; index < allRows.count; index++) {
         XCTAssertEqualObjects(allRows[index].data, second);
     }
@@ -2123,7 +2356,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     if (!deps.onLongTaskInterval) return;
     FTFatalErrorContextModel *context = deps.fatalErrorContext.currentContextModel;
     XCTAssertEqual(context.metricFreezeThresholdNs, 250000000LL);
-    context.metricTags = @{@"app_id":@"saved"};
+    context.metricTags = @{@"app_id":@"saved", @"new_preset":@"selected"};
     deps.onLongTaskInterval(context, 100, 250000000LL);
     deps.onLongTaskInterval(context, 200, 250000001LL);
     deps.onLongTaskInterval(context, 300, 5000000000LL);
@@ -2132,7 +2365,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     deps.onLongTaskInterval(context, 500, 5000000001LL);
     context.metricTags = nil;
     deps.onLongTaskInterval(context, 600, 5000000001LL);
-    NSString *prefix = [NSString stringWithFormat:@"rum_metrics,app_id=saved,platform=%@ ", expectedPlatform];
+    NSString *prefix = [NSString stringWithFormat:@"rum_metrics,app_id=saved,new_preset=selected,platform=%@ ", expectedPlatform];
     NSArray *expected = @[[prefix stringByAppendingString:@"long_task=1i 200"],
                           [prefix stringByAppendingString:@"long_task=1i 300"],
                           [prefix stringByAppendingString:@"anr=1i,long_task=1i 400"],
@@ -2160,11 +2393,15 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     FTRUMDependencies *deps = [[FTGlobalRumManager sharedInstance] valueForKey:@"dependencies"];
     FTFatalErrorContextModel *saved = deps.fatalErrorContext.currentContextModel;
     saved.metricFreezeThresholdNs = 250000000;
-    saved.metricTags = @{@"app_id":@"original", @"version":@"1.0"};
+    saved.metricTags = @{@"app_id":@"original", @"version":@"1.0", @"device_uuid":@"D1", @"userid":@"U1",
+                         @"new_preset":@"unknown"};
     FTLongTaskActiveEvent *event = [[FTLongTaskActiveEvent alloc] initWithStartTimeNs:1797811200000000001LL
         freezeDurationMs:250 appState:@"run"];
     event.effectiveDurationNs = 6000000000LL;
     event.lastObservedTimeNs = 1797811206000000001LL;
+    [event updateErrorContext:saved];
+    // A delayed stack capture refreshes the details after the user switches.
+    saved.metricTags = @{@"app_id":@"original", @"device_uuid":@"D1", @"userid":@"U2"};
     [event updateErrorContext:saved];
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     FTLongTaskANRDataStore *live = [FTLongTaskANRDataStore new];
@@ -2181,7 +2418,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path]);
     NSArray<FTRecordModel *> *rows = [self metricTestRecords];
     XCTAssertEqual(rows.count, 1u);
-    NSString *line = [NSString stringWithFormat:@"rum_metrics,app_id=original,platform=%@,version=1.0 anr=1i,long_task=1i 1797811200000000001", expectedPlatform];
+    NSString *line = [NSString stringWithFormat:@"rum_metrics,app_id=original,device_uuid=D1,platform=%@,userid=U1,version=1.0 anr=1i,long_task=1i 1797811200000000001", expectedPlatform];
     XCTAssertEqualObjects(rows.firstObject.data, line);
     [[FTTrackerEventDBTool sharedManager] deleteDatasWithType:FT_DATA_TYPE_METRIC];
     FTANRProcessor *restart = [[FTANRProcessor alloc] initWithDependencies:deps
@@ -2261,6 +2498,7 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     FTRUMDependencies *deps = [[FTGlobalRumManager sharedInstance] valueForKey:@"dependencies"];
     XCTAssertNil(deps.monitor.displayMonitor);
     XCTAssertNotNil([FTAutoTrackHandler sharedInstance].onWindowFirstKey);
+    [FTSDKAgent.sharedInstance bindUserWithUserID:@"window-user"];
     FTMetricTestWindow *window = [[FTMetricTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 160, 120)
         styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
     XCTAssertNotNil(window.datakit_viewLoadStartTime);
@@ -2280,8 +2518,10 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     [panel datakit_recordFirstKeyAtDate:firstKey];
     NSArray<FTRecordModel *> *rows = [self metricTestRecords];
     XCTAssertEqual(rows.count, 1u);
-    XCTAssertTrue([rows.firstObject.data containsString:@",platform=macos"]);
+    [self fieldsForRumMetricWithDefaultTags:rows.firstObject.data];
+    XCTAssertTrue([rows.firstObject.data containsString:@",userid=window-user,"]);
     XCTAssertTrue([rows.firstObject.data hasSuffix:@" loading_time=2500000000i 1797811200000000000"]);
+    [FTSDKAgent.sharedInstance unbindUser];
     [FTSDKAgent shutDown];
     XCTAssertNil([FTAutoTrackHandler sharedInstance].onWindowFirstKey);
 }
@@ -2532,6 +2772,11 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
 }
 
 - (void)testSharedFPSFreezesBeforeMetricDelivery {
+    [self startMetricTestSDK];
+    [FTSDKAgent.sharedInstance startRumWithConfigOptions:[[FTRumConfig alloc] initWithAppid:@"A"]];
+    [FTSDKAgent.sharedInstance bindUserWithUserID:@"fps-user"];
+    NSString *device = FTPresetProperty.sharedInstance.rumTags[@"device_uuid"];
+    XCTAssertTrue(device.length > 0);
     FTMetricFPSRecorder *recorder = [FTMetricFPSRecorder new];
     FTRUMManager *manager = [recorder managerWithRate:100 errorRate:0 metrics:YES];
     [manager startViewWithViewID:@"A" viewName:@"one" property:nil];
@@ -2539,7 +2784,10 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     [recorder sendFPS:64];
     FTReadWriteHelper<FTMonitorValue *> *helper = recorder.subscribers.firstObject;
     FTRUMDependencies *deps = [manager valueForKey:@"rumDependencies"];
-    deps.viewMetric = ^(NSDictionary *fields, int64_t time) {
+    [FTSDKAgent.sharedInstance unbindUser];
+    deps.viewMetric = ^(NSDictionary *fields, int64_t time, NSDictionary *tags) {
+        XCTAssertEqualObjects(tags[@"userid"], @"fps-user");
+        XCTAssertEqualObjects(tags[@"device_uuid"], device);
         [recorder.points addObject:fields];
         // A frame was already in flight when main received the unsubscribe.
         [helper concurrentWrite:^(FTMonitorValue *value) { [value addSample:32]; }];

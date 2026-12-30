@@ -26,6 +26,12 @@ enum SwiftConsumer {
         if FTSDKAgent.isInitialized() {
             FTSDKAgent.sharedInstance().startMetrics(withConfigOptions: metrics)
             FTMetrics.sharedInstance().addMetricCount("business", fieldName: "share")
+            let eventTime: Int64 = 1_797_811_350_000_000_123
+            FTMetrics.sharedInstance().addMetricCount("business", fieldName: "share", timestamp: eventTime)
+            FTMetrics.sharedInstance().addMetricCount("business", fieldName: "share", tags: ["result": "ok"],
+                                                     timestamp: eventTime)
+            FTMetrics.sharedInstance().addMetricCount("business", fieldName: "share", tags: nil,
+                                                     timestamp: eventTime, rumLinkKeys: ["app_id"])
             FTMetrics.sharedInstance().addMetric("business", tags: ["result": "success"],
                                                 fields: ["duration_ms": 320], timestamp: 1_797_811_350_000_000_000)
         }

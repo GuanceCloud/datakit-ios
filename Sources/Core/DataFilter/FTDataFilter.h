@@ -24,6 +24,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface FTDataFilter : NSObject
 
+/// Only a nonempty, fully compiled set of Logging/RUM rules permits DataKit bypass.
+@property (nonatomic, readonly) BOOL canDisableServerFilter;
+
 - (instancetype)initWithFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)filters;
 - (BOOL)isMatchedWithCategory:(NSString *)category
                        source:(NSString *)source

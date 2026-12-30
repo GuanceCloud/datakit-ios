@@ -27,6 +27,7 @@ typedef BOOL (^FTDataFilterRuleBlock)(NSDictionary<NSString *, id> *values);
 @interface FTFilterParser : NSObject
 
 + (nullable FTDataFilterRuleBlock)predicateWithRule:(NSString *)rule;
++ (nullable FTDataFilterRuleBlock)predicateWithRule:(NSString *)rule typedValues:(BOOL)typedValues;
 
 @end
 

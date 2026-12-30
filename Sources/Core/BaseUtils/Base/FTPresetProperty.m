@@ -774,6 +774,8 @@ static Class FTPresetExpectedValueClass(id value) {
             if (base.version.length) tags[FT_VERSION] = base.version;
             if (base.env.length) tags[FT_ENV] = base.env;
             if (base.service.length) tags[FT_KEY_SERVICE] = base.service;
+            if (rum.os.length) tags[FT_COMMON_PROPERTY_OS] = rum.os;
+            if (rum.osVersion.length) tags[FT_COMMON_PROPERTY_OS_VERSION] = rum.osVersion;
             if (device && base.deviceUUID.length) tags[FT_COMMON_PROPERTY_DEVICE_UUID] = base.deviceUUID;
             NSString *user = includeUser ? rum.userInfo[FT_USER_ID] : nil;
             if (includeUser && _publishedUserRevision == _userRevision && _userInfo.isSignIn && ![rum.userExtraKeys containsObject:FT_USER_ID] &&

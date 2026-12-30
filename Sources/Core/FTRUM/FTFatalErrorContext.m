@@ -93,7 +93,16 @@ static BOOL FTObjectIsEqual(id a, id b) {
     if (self) {
         _dynamicContext = dynamicContext;
         _globalAttributes = globalAttributes;
-        if ([dict[@"metricTags"] isKindOfClass:NSDictionary.class]) _metricTags = [dict[@"metricTags"] copy];
+        // Only trust known keys from saved incidents. Never fill gaps from the current user.
+        NSDictionary *saved = dict[@"metricTags"];
+        if ([saved isKindOfClass:NSDictionary.class]) {
+            NSMutableDictionary *tags = [NSMutableDictionary dictionary];
+            for (NSString *key in @[FT_APP_ID, FT_ENV, FT_VERSION, FT_KEY_SERVICE, FT_COMMON_PROPERTY_OS,
+                                    FT_COMMON_PROPERTY_OS_VERSION, FT_COMMON_PROPERTY_DEVICE_UUID, FT_USER_ID, @"platform"]) {
+                if ([saved[key] isKindOfClass:NSString.class]) tags[key] = saved[key];
+            }
+            _metricTags = [tags copy];
+        }
         if ([dict[@"metricFreezeThresholdNs"] isKindOfClass:NSNumber.class])
             _metricFreezeThresholdNs = [dict[@"metricFreezeThresholdNs"] longLongValue];
     }
@@ -249,6 +258,14 @@ static BOOL FTObjectIsEqual(id a, id b) {
 }
 - (void)publishCurrentContext {
     dispatch_async(self.queue, ^{ [self triggerChangeCallbackIfNeeded]; });
+}
+- (void)updateMetricTags:(NSDictionary *)tags {
+    NSDictionary *snapshot = [tags copy];
+    dispatch_async(self.queue, ^{
+        if (FTDictionaryIsEqual(self.metricTags, snapshot)) return;
+        self.metricTags = snapshot;
+        [self triggerChangeCallbackIfNeeded];
+    });
 }
 // call in async queue
 - (void)triggerChangeCallbackIfNeeded{

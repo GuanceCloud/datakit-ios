@@ -161,7 +161,7 @@ typedef FTTraceContext*_Nullable(^FTTraceInterceptor)(NSURLRequest *_Nonnull req
 /// Whether to enable SDK-side DataKit-compatible blacklist filtering, including local and remote filters. Default: YES.
 @property (nonatomic, assign) BOOL enableDataFilter;
 
-/// Local DataKit-compatible blacklist filter rules managed by the app. Supported keys: logging, rum.
+/// Local DataKit-compatible blacklist rules. Keys are case-insensitive: logging, rum, metric.
 @property (nonatomic, copy) NSDictionary<NSString *, NSArray<NSString *> *> *dataFilters;
 
 /// Hosts or domains allowed to use the automatic WebView Bridge.

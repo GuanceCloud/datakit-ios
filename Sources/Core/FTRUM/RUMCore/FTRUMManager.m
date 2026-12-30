@@ -98,6 +98,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
 @property (nonatomic, strong) NSDate *start;
 @property (nonatomic, strong, nullable) FTViewFPSAccumulator *display;
 @property (nonatomic, assign) BOOL loadingSent;
+@property (nonatomic, copy) NSDictionary *metricTags;
 @end
 @implementation FTMetricViewWindow
 @end
@@ -303,6 +304,8 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     viewId = [viewId copy];
     NSDate *time = [NSDate date];
     NSString *name = [viewName copy];
+    NSDictionary *metricTags = self.rumDependencies.viewMetric && trackingType == FTRUMViewTrackingTypeAutomatic
+        ? [FTPresetProperty.sharedInstance metricTagsIncludingDevice:YES user:YES] : nil;
     dispatch_async(self.rumQueue, ^{
         @try {
             NSDictionary *info = self.preViewDuration[name];
@@ -315,6 +318,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
             viewModel.loading_time = duration;
             viewModel.loading_start_epoch_ns = duration.longLongValue > 0 && loadingStartEpochNs.longLongValue < [time ft_nanosecondTimeStamp] ? loadingStartEpochNs : nil;
             viewModel.trackingType = trackingType;
+            viewModel.metricTags = metricTags;
             viewModel.type = FTRUMDataViewStart;
             viewModel.fields = property;
             viewModel.customFieldKeys = FTRUMDecodeCustomKeys(property.allKeys);
@@ -808,6 +812,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
                 FTMetricViewWindow *window = [FTMetricViewWindow new];
                 window.viewID = view.view_id;
                 window.start = view.time;
+                window.metricTags = view.metricTags;
                 FTDisplayRateMonitor *monitor = self.rumDependencies.monitor.displayMonitor;
                 if (monitor) {
                     window.display = [[FTViewFPSAccumulator alloc] initWithValue:[FTMonitorValue new]];
@@ -844,7 +849,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     FTMetricViewWindow *window = self.metricWindow;
     if (!window || window.loadingSent || duration.longLongValue <= 0) return;
     window.loadingSent = YES;
-    self.rumDependencies.viewMetric(@{FT_KEY_LOADING_TIME:@(duration.longLongValue)}, window.start.ft_nanosecondTimeStamp);
+    self.rumDependencies.viewMetric(@{FT_KEY_LOADING_TIME:@(duration.longLongValue)}, window.start.ft_nanosecondTimeStamp, window.metricTags);
 }
 
 - (void)finishMetricView {
@@ -857,7 +862,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     NSMutableDictionary *fields = [NSMutableDictionary dictionary];
     if (isfinite(fps.meanValue) && fps.meanValue > 0) fields[FT_FPS_AVG] = @(fps.meanValue);
     if (isfinite(fps.minValue) && fps.minValue > 0) fields[FT_FPS_MINI] = @(fps.minValue);
-    if (fields.count) self.rumDependencies.viewMetric([fields copy], window.start.ft_nanosecondTimeStamp);
+    if (fields.count) self.rumDependencies.viewMetric([fields copy], window.start.ft_nanosecondTimeStamp, window.metricTags);
 }
 
 #pragma mark - FTRUMSessionProtocol -

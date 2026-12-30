@@ -418,6 +418,7 @@ static atomic_bool sdkInitialized;
     }
     NSDictionary *safeExtra = [extra ft_deepCopy];
     [[FTPresetProperty sharedInstance] updateUser:Id name:userName email:userEmail extra:safeExtra];
+    if (self.rumConfig.rumMetrics & FTRumMetricStability) [FTGlobalRumManager.sharedInstance refreshMetricIdentity];
     FTInnerLogInfo(@"Bind User ID : %@ , Name : %@ , Email : %@ , Extra : %@",Id,userName,userEmail,safeExtra);
 }
 + (void)appendGlobalContext:(NSDictionary <NSString*,id>*)context{
@@ -471,6 +472,7 @@ static atomic_bool sdkInitialized;
 }
 - (void)unbindUser{
     [[FTPresetProperty sharedInstance] clearUser];
+    if (self.rumConfig.rumMetrics & FTRumMetricStability) [FTGlobalRumManager.sharedInstance refreshMetricIdentity];
     FTInnerLogInfo(@"Unbind User");
 }
 - (void)trackEventFromExtensionWithGroupIdentifier:(NSString *)groupIdentifier completion:(void (^)(NSString *groupIdentifier, NSArray *events)) completion{

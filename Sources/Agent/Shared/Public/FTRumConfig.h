@@ -109,6 +109,8 @@ typedef BOOL (^FTSessionTaskErrorFilter)(NSError *_Nonnull error);
 
 /// Groups of automatic metrics reported to `rum_metrics` regardless of RUM session sampling.
 /// Selecting a group uses only the RUM collectors you have enabled.
+/// All groups include `device_uuid` and the bound `userid` when available and permitted.
+/// Missing identifiers do not prevent collection.
 typedef NS_OPTIONS(NSUInteger, FTRumMetric) {
     /// Counts fatal crashes (`crash`), unresponsive app events (`anr`),
     /// and main-thread freezes (`long_task`). Each matching counter increases by one.
@@ -116,8 +118,6 @@ typedef NS_OPTIONS(NSUInteger, FTRumMetric) {
     FTRumMetricStability = 1 << 0,
 
     /// Reports `launch = 1` for each launch tracked by `enableTraceUserAction`.
-    /// When available and permitted, `device_uuid` and `userid` identify distinct
-    /// active devices and signed-in users. Launches still count without these tags.
     FTRumMetricActive = 1 << 1,
 
     /// Reports launch and view performance. Missing measurements are omitted.

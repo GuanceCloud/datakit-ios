@@ -84,6 +84,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) FTRUMViewTrackingType trackingType;
 @property (nonatomic, strong) NSNumber *loading_time;
 @property (nonatomic, strong, nullable) NSNumber *loading_start_epoch_ns;
+/// Effective metric tags captured before ViewStart enters the RUM queue.
+@property (nonatomic, copy, nullable) NSDictionary *metricTags;
 /// Only the original automatic ViewStart shares the Metrics window's FPS samples.
 @property (nonatomic, strong, nullable) FTReadWriteHelper<FTMonitorValue *> *displayHelper;
 -(instancetype)initWithViewID:(NSString *)viewID viewName:(NSString *)viewName viewReferrer:(NSString *)viewReferrer;

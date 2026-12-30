@@ -38,11 +38,13 @@
 }
 
 - (void)updateErrorContext:(FTFatalErrorContextModel *)context {
+    // A later stack capture can refresh RUM details after the user has changed.
+    NSDictionary *metricTags = _errorContextModel ? _errorContextModel.metricTags : context.metricTags;
     _errorContextModel = [[FTFatalErrorContextModel alloc] initWithAppState:self.startAppState
         lastSessionState:context.lastSessionState lastViewContext:context.lastViewContext
         dynamicPropertySnapshot:context.dynamicPropertySnapshot globalPropertySnapshot:context.globalPropertySnapshot
         errorMonitorInfo:context.errorMonitorInfo];
-    _errorContextModel.metricTags = context.metricTags;
+    _errorContextModel.metricTags = metricTags;
     _errorContextModel.metricFreezeThresholdNs = context.metricFreezeThresholdNs;
 }
 

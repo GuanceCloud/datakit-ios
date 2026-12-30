@@ -213,6 +213,20 @@ static char FTMetricQueueKey;
     if (FTMetricString(field)) [self addMetric:name tags:tags fields:@{field:@1LL} rumLinkKeys:keys];
 }
 
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field timestamp:(int64_t)time {
+    [self addMetricCount:name fieldName:field tags:nil timestamp:time rumLinkKeys:nil];
+}
+
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field
+                  tags:(NSDictionary *)tags timestamp:(int64_t)time {
+    [self addMetricCount:name fieldName:field tags:tags timestamp:time rumLinkKeys:nil];
+}
+
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field
+                  tags:(NSDictionary *)tags timestamp:(int64_t)time rumLinkKeys:(NSArray *)keys {
+    if (FTMetricString(field)) [self addMetric:name tags:tags fields:@{field:@1LL} timestamp:time rumLinkKeys:keys];
+}
+
 - (void)addMetric:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields {
     [self addMetric:name tags:tags fields:fields rumLinkKeys:nil];
 }

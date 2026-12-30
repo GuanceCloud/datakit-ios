@@ -28,6 +28,7 @@
 #import "FTRequest.h"
 #import "FTRecordModel.h"
 #import "FTConstants.h"
+#import "FTInternalConstants.h"
 #import "FTTrackerEventDBTool.h"
 #import "FTTrackerEventDBTool+Test.h"
 
@@ -132,7 +133,7 @@ typedef void(^FTDataFilterMockHTTPCompletion)(NSHTTPURLResponse * _Nullable resp
         return NO;
     }
     NSDictionary *filtersDictionary = filters;
-    for (NSString *category in @[@"logging", @"rum"]) {
+    for (NSString *category in @[@"logging", @"rum", @"metric"]) {
         id rules = filtersDictionary[category];
         if (!rules) {
             continue;
@@ -216,10 +217,75 @@ typedef void(^FTDataFilterMockHTTPCompletion)(NSHTTPURLResponse * _Nullable resp
     [manager enable:YES localFilters:@{}];
     XCTAssertEqual(client.completions.count, 1u);
     [client completeRequestAtIndex:0 data:receivedData];
-    XCTAssertTrue(manager.shouldDisableServerFilter);
+    XCTAssertNotNil([manager valueForKey:@"remoteFilter"]);
 }
 
 #pragma mark - Rule Matching
+
+- (void)testMetricAliasesAndValuePriority {
+    FTDataFilter *filter = [[FTDataFilter alloc] initWithFilters:@{
+        @"MeTrIc": @[@"{ category = 'metric' and measurement = 'cpu' and source = 'cpu' and class = 'cpu' }"],
+        @"metric": @[@"{ source = 'tag' and measurement in [42] and class = 'cpu' }"]
+    }];
+    XCTAssertTrue([filter isMatchedWithCategory:@"METRIC" source:@"cpu" tags:@{} fields:@{}]);
+    NSDictionary *fields = @{@"measurement":@42, @"source":@1};
+    XCTAssertTrue([filter isMatchedWithCategory:@"metric" source:@"cpu" tags:@{@"source":@"tag"} fields:fields]);
+    XCTAssertFalse([filter isMatchedWithCategory:@"metric" source:@"cpu" tags:@{@"category":@"other"} fields:@{}]);
+    XCTAssertFalse([filter isMatchedWithCategory:@"metric" source:@"cpu" tags:@{} fields:fields]);
+    XCTAssertFalse([filter isMatchedWithCategory:@"logging" source:@"cpu" tags:@{} fields:@{}]);
+    XCTAssertFalse([filter isMatchedWithCategory:@"rum" source:@"cpu" tags:@{} fields:@{}]);
+}
+
+- (void)testMetricNumericFiltersKeepFieldTypes {
+    FTDataFilter *filter = [[FTDataFilter alloc] initWithFilters:@{
+        @"metric": @[@"{ usage in [80, 81.5] }", @"{ count = 2 }", @"{ usage match ['^9'] }"]
+    }];
+    XCTAssertTrue([filter isMatchedWithCategory:@"metric" source:@"cpu" tags:@{} fields:@{@"usage":@80}]);
+    XCTAssertTrue([filter isMatchedWithCategory:@"metric" source:@"cpu" tags:@{} fields:@{@"usage":@81.5}]);
+    XCTAssertFalse([filter isMatchedWithCategory:@"metric" source:@"cpu" tags:@{@"usage":@"80"} fields:@{}]);
+    XCTAssertFalse([filter isMatchedWithCategory:@"metric" source:@"cpu" tags:@{@"count":@"2"} fields:@{@"usage":@90}]);
+}
+
+- (void)testRemoteMetricRulesAndServerFiltering {
+    [self configureDatakitURL:@"https://example.invalid"];
+    FTDataFilterMockHTTPClient *client = [FTDataFilterMockHTTPClient new];
+    FTDataFilterManager *manager = [self dataFilterManagerWithMockClient:client];
+    [manager enable:YES localFilters:@{@"METRIC":@[@"{ measurement = 'cpu' }"]}];
+    NSDictionary *response = @{@"filters":@{@"Metric":@[@"{ usage in [80] }"]}};
+    for (NSUInteger i = 0; i < 2; i++) {
+        if (i) [manager updateRemoteFilterIfNeededWithForce:YES];
+        [client completeRequestAtIndex:i responseObject:response];
+        XCTAssertFalse(manager.shouldDisableServerFilter);
+        XCTAssertTrue([manager isFilteredWithCategory:@"metric" source:@"cpu" uuid:@"a" tags:@{} fields:@{}]);
+        XCTAssertTrue([manager isFilteredWithCategory:@"metric" source:@"memory" uuid:@"b" tags:@{} fields:@{@"usage":@80}]);
+        XCTAssertFalse([manager isFilteredWithCategory:@"rum" source:@"cpu" uuid:@"c" tags:@{} fields:@{@"usage":@80}]);
+        XCTAssertFalse([manager isFilteredWithCategory:@"logging" source:@"cpu" uuid:@"d" tags:@{} fields:@{@"usage":@80}]);
+    }
+    [manager updateRemoteFilterIfNeededWithForce:YES];
+    [client completeRequestAtIndex:2 responseObject:@{@"filters":@{@"logging":@[], @"rum":@[]}}];
+    XCTAssertFalse(manager.shouldDisableServerFilter);
+    [manager updateRemoteFilterIfNeededWithForce:YES];
+    [client completeRequestAtIndex:3 responseObject:@{@"filters":@{
+        @"LOGGING":@[@"{ status = 'error' }"], @"rum":@[@"invalid"]
+    }}];
+    XCTAssertFalse(manager.shouldDisableServerFilter);
+    [manager updateRemoteFilterIfNeededWithForce:YES];
+    [client completeRequestAtIndex:4 responseObject:@{@"filters":@{
+        @"RuM":@[@"{ source = 'view' }"], @"metric":@[@"invalid", @"{ measurement = 'memory' }"]
+    }}];
+    XCTAssertTrue(manager.shouldDisableServerFilter);
+    XCTAssertTrue([manager isFilteredWithCategory:@"rum" source:@"view" uuid:@"e" tags:@{} fields:@{}]);
+
+    // A cached point predating the rule must still reach the server, even with a stale marker.
+    FTRecordModel *row = [FTRecordModel new];
+    row.op = FT_DATA_TYPE_METRIC;
+    row.data = @"memory usage=80i 1234";
+    row.remoteFilterChecked = YES;
+    FTRequest *request = [FTRequest createRequestWithEvents:@[row] type:FT_DATA_TYPE_METRIC];
+    XCTAssertEqualObjects(request.absoluteURL.absoluteString, @"https://example.invalid/v1/write/metric?precision=n");
+    XCTAssertEqualObjects([request.requestBody getRequestBodyWithEventArray:request.events packageId:@"pkg"
+                                                   enableIntegerCompatible:NO], row.data);
+}
 
 #pragma mark Operators
 
@@ -750,7 +816,7 @@ typedef void(^FTDataFilterMockHTTPCompletion)(NSHTTPURLResponse * _Nullable resp
     FTDataFilterManager *manager = [self dataFilterManagerWithMockClient:client];
     [manager enable:YES localFilters:@{}];
     XCTAssertEqual(client.completions.count, 1u);
-    [client completeRequestAtIndex:0 responseObject:@{@"filters": @{@"logging": @[]}}];
+    [client completeRequestAtIndex:0 responseObject:@{@"filters": @{@"logging": @[@"{ status = 'error' }"]}}];
     XCTAssertTrue(manager.shouldDisableServerFilter);
 
     FTRecordModel *checkedModel = [[FTRecordModel alloc] initWithSource:@"ios_log" op:FT_DATA_TYPE_LOGGING tags:@{} fields:@{} tm:1];

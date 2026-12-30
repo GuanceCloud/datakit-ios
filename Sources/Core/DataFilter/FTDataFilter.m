@@ -37,24 +37,44 @@
 }
 
 - (NSDictionary<NSString *, NSArray<FTDataFilterRuleBlock> *> *)compileFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)filters {
+    if (![filters isKindOfClass:NSDictionary.class]) return @{};
     NSMutableDictionary *compiled = [NSMutableDictionary dictionary];
-    [filters enumerateKeysAndObjectsUsingBlock:^(NSString *category, NSArray<NSString *> *rules, BOOL *stop) {
-        if (![category isKindOfClass:NSString.class] || ![rules isKindOfClass:NSArray.class]) {
-            return;
+    BOOL validServerRules = YES;
+    for (NSString *key in filters) {
+        if (![key isKindOfClass:NSString.class]) continue;
+        NSString *category = [key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+        BOOL metric = [category isEqualToString:@"metric"];
+        if (!metric && ![category isEqualToString:@"logging"] && ![category isEqualToString:@"rum"]) continue;
+        NSArray *rules = filters[key];
+        if (![rules isKindOfClass:NSArray.class]) {
+            if (!metric) validServerRules = NO;
+            continue;
         }
-        NSMutableArray *predicates = [NSMutableArray array];
+        NSMutableArray *predicates = [compiled[category] mutableCopy] ?: [NSMutableArray array];
         for (NSString *rule in rules) {
-            FTDataFilterRuleBlock predicate = [FTFilterParser predicateWithRule:rule];
+            if (![rule isKindOfClass:NSString.class]) {
+                if (!metric) validServerRules = NO;
+                continue;
+            }
+            if (![rule stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) continue;
+            FTDataFilterRuleBlock predicate = nil;
+            @try {
+                predicate = [FTFilterParser predicateWithRule:rule typedValues:metric];
+            } @catch (__unused NSException *exception) {
+                // A malformed rule must not invalidate other rules or categories.
+            }
             if (predicate) {
                 [predicates addObject:[predicate copy]];
             } else {
-                FTInnerLogWarning(@"[data-filter] Invalid filter rule: %@", rule);
+                if (!metric) validServerRules = NO;
+                FTInnerLogWarning(@"[data-filter] Invalid rule for category %@", category);
             }
         }
         if (predicates.count > 0) {
             compiled[category] = [predicates copy];
         }
-    }];
+    }
+    _canDisableServerFilter = validServerRules && (compiled[@"logging"] || compiled[@"rum"]);
     return [compiled copy];
 }
 
@@ -65,19 +85,26 @@
     if (category.length == 0 || source.length == 0) {
         return NO;
     }
+    category = category.lowercaseString;
     NSArray<FTDataFilterRuleBlock> *rules = self.compiledFilters[category];
     if (rules.count == 0) {
         return NO;
     }
     NSMutableDictionary *values = [NSMutableDictionary dictionary];
-    if ([tags isKindOfClass:NSDictionary.class]) {
-        [values addEntriesFromDictionary:tags];
+    if ([category isEqualToString:@"metric"]) {
+        values[@"category"] = category;
+        values[@"source"] = source;
+        values[@"measurement"] = source;
+        values[@"class"] = source;
+        if ([fields isKindOfClass:NSDictionary.class]) [values addEntriesFromDictionary:fields];
+        if ([tags isKindOfClass:NSDictionary.class]) [values addEntriesFromDictionary:tags];
+    } else {
+        // Keep the established Logging/RUM collision order.
+        if ([tags isKindOfClass:NSDictionary.class]) [values addEntriesFromDictionary:tags];
+        if ([fields isKindOfClass:NSDictionary.class]) [values addEntriesFromDictionary:fields];
+        values[@"source"] = source;
+        values[@"measurement"] = source;
     }
-    if ([fields isKindOfClass:NSDictionary.class]) {
-        [values addEntriesFromDictionary:fields];
-    }
-    values[@"source"] = source;
-    values[@"measurement"] = source;
     for (FTDataFilterRuleBlock rule in rules) {
         if (rule(values)) {
             return YES;

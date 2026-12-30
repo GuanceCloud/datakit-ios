@@ -21,6 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Custom metric points. The measurement rum_metrics is reserved for the SDK.
 /// Names must be nonempty. Tags are strings and fields are integers or finite floats.
 /// nil link keys inherit the configured defaults. An empty array disables linking.
+/// Omit the timestamp to use the SDK clock at call time. Explicit timestamps are
+/// Unix nanoseconds and are preserved as supplied, including repeated values.
+/// Nonpositive timestamps are rejected. Explicit writes omit the live device ID.
 @interface FTMetrics : NSObject
 + (instancetype)sharedInstance;
 - (instancetype)init NS_UNAVAILABLE;
@@ -32,13 +35,22 @@ NS_ASSUME_NONNULL_BEGIN
                   tags:(nullable NSDictionary<NSString *, NSString *> *)tags
            rumLinkKeys:(nullable NSArray<NSString *> *)rumLinkKeys;
 
+- (void)addMetricCount:(NSString *)measurement fieldName:(NSString *)fieldName
+             timestamp:(int64_t)timestamp;
+- (void)addMetricCount:(NSString *)measurement fieldName:(NSString *)fieldName
+                  tags:(nullable NSDictionary<NSString *, NSString *> *)tags
+             timestamp:(int64_t)timestamp;
+- (void)addMetricCount:(NSString *)measurement fieldName:(NSString *)fieldName
+                  tags:(nullable NSDictionary<NSString *, NSString *> *)tags
+             timestamp:(int64_t)timestamp
+           rumLinkKeys:(nullable NSArray<NSString *> *)rumLinkKeys;
+
 - (void)addMetric:(NSString *)measurement tags:(nullable NSDictionary<NSString *, NSString *> *)tags
            fields:(NSDictionary<NSString *, NSNumber *> *)fields;
 - (void)addMetric:(NSString *)measurement tags:(nullable NSDictionary<NSString *, NSString *> *)tags
            fields:(NSDictionary<NSString *, NSNumber *> *)fields
       rumLinkKeys:(nullable NSArray<NSString *> *)rumLinkKeys;
 
-/// Positive Unix nanoseconds. Historical writes never inherit a live device identity.
 - (void)addMetric:(NSString *)measurement tags:(nullable NSDictionary<NSString *, NSString *> *)tags
            fields:(NSDictionary<NSString *, NSNumber *> *)fields timestamp:(int64_t)timestamp;
 - (void)addMetric:(NSString *)measurement tags:(nullable NSDictionary<NSString *, NSString *> *)tags

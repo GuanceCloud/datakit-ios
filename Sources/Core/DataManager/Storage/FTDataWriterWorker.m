@@ -34,6 +34,25 @@
 #import "FTBaseInfoHandler.h"
 #import "FTSDKCompat.h"
 
+static BOOL FTShouldFilterRecord(NSString *op, NSString *source, NSDictionary *tags,
+                                 NSDictionary *fields, BOOL *remoteFilterChecked) {
+    NSString *category = nil;
+    if ([op isEqualToString:FT_DATA_TYPE_LOGGING]) {
+        category = @"logging";
+    } else if ([op isEqualToString:FT_DATA_TYPE_RUM] || [op isEqualToString:FT_DATA_TYPE_RUM_CACHE]) {
+        category = @"rum";
+    } else if ([op isEqualToString:FT_DATA_TYPE_METRIC]) {
+        category = @"metric";
+    }
+    if (!category) return NO;
+    return [FTDataFilterManager.sharedInstance isFilteredWithCategory:category
+                                                              source:source
+                                                                uuid:[FTBaseInfoHandler random16UUID]
+                                                                tags:tags
+                                                              fields:fields
+                                                 remoteFilterChecked:remoteFilterChecked];
+}
+
 static NSString *FTMetricEscape(NSString *value, BOOL measurement) {
     NSString *escaped = [value stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
     escaped = [escaped stringByReplacingOccurrencesOfString:@" " withString:@"\\ "];
@@ -188,24 +207,8 @@ static NSString *FTMetricLine(NSString *name, NSDictionary *tags, NSDictionary *
         FTRUMEncodeCustomKeys(finalTags, recordFields, customTagKeys, customFieldKeys);
         recordTags = [finalTags copy];
     }
-    NSString *category = nil;
-    if ([op isEqualToString:FT_DATA_TYPE_LOGGING]) {
-        category = @"logging";
-    } else if ([op isEqualToString:FT_DATA_TYPE_RUM] || [op isEqualToString:FT_DATA_TYPE_RUM_CACHE]) {
-        category = @"rum";
-    }
     BOOL remoteFilterChecked = NO;
-    if (category) {
-        NSString *uuid = [FTBaseInfoHandler random16UUID];
-        if ([[FTDataFilterManager sharedInstance] isFilteredWithCategory:category
-                                                                  source:source
-                                                                    uuid:uuid
-                                                                    tags:recordTags
-                                                                  fields:recordFields
-                                                     remoteFilterChecked:&remoteFilterChecked]) {
-            return nil;
-        }
-    }
+    if (FTShouldFilterRecord(op, source, recordTags, recordFields, &remoteFilterChecked)) return nil;
     FTRecordModel *model = [[FTRecordModel alloc] initWithSource:source op:op tags:recordTags fields:recordFields tm:time];
     if (!model) {
         return nil;
@@ -302,11 +305,12 @@ static NSString *FTMetricLine(NSString *name, NSDictionary *tags, NSDictionary *
     }
     return [self admitRecords:records manager:manager ifCurrent:nil];
 }
-// Metrics arrive validated and redacted. Encode once so retries keep the original line.
+// Filter the final, typed point once. Retries reuse the stored line.
 - (void)writeMetric:(NSString *)measurement tags:(NSDictionary *)tags fields:(NSDictionary *)fields
                time:(int64_t)time {
     FTTrackDataManager *manager = [FTTrackDataManager sharedInstance];
     if (self.invalidated || manager.dataWriterWorker != self) return;
+    if (FTShouldFilterRecord(FT_DATA_TYPE_METRIC, measurement, tags, fields, NULL)) return;
     FTRecordModel *record = [FTRecordModel new];
     record.op = FT_DATA_TYPE_METRIC;
     record.tm = time;

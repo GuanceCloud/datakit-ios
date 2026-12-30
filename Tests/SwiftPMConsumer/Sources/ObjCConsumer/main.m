@@ -11,6 +11,7 @@ int main(void) {
         if ([FTSDKAgent isInitialized]) {
             [[FTSDKAgent sharedInstance] startMetricsWithConfigOptions:metrics];
             [[FTMetrics sharedInstance] addMetricCount:@"business" fieldName:@"share"];
+            [[FTMetrics sharedInstance] addMetricCount:@"business" fieldName:@"share" timestamp:1797811350000000123LL];
         }
         rum.nextViewActionPredicate = [[FTRUMTimeBasedNextViewActionPredicate alloc] initWithMaxTimeNs:5000000000LL];
         rum.networkSettledResourcePredicate = [[FTRUMTimeBasedNetworkSettledPredicate alloc] initWithThresholdNs:200000000];

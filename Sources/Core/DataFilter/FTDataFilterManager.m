@@ -43,7 +43,6 @@ static const long long FTDataFilterMillisecondsPerSecond = 1000LL;
 @property (nonatomic, copy) NSString *endpointKey;
 @property (nonatomic, assign) NSUInteger activeRequestCount;
 @property (nonatomic, assign) NSTimeInterval lastRequestTimeInterval;
-@property (nonatomic, assign, readwrite) BOOL shouldDisableServerFilter;
 @property (nonatomic, strong) FTHTTPClient *httpClient;
 @end
 
@@ -70,7 +69,7 @@ static dispatch_once_t onceToken;
 
 - (BOOL)shouldDisableServerFilter {
     @synchronized (self) {
-        return _shouldDisableServerFilter;
+        return self.remoteFilter.canDisableServerFilter;
     }
 }
 
@@ -86,7 +85,6 @@ localFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)localFilters {
         self.remoteFilter = nil;
         self.remoteMD5 = nil;
         self.endpointKey = endpointKey;
-        _shouldDisableServerFilter = NO;
         self.lastRequestTimeInterval = 0;
         self.activeRequestCount = 0;
     }
@@ -97,33 +95,11 @@ localFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)localFilters {
 
 - (FTDataFilter *)dataFilterWithFilters:(NSDictionary *)filters logPrefix:(NSString *)logPrefix {
     @try {
-        return [[FTDataFilter alloc] initWithFilters:[self sanitizedFilters:filters]];
+        return [[FTDataFilter alloc] initWithFilters:filters];
     } @catch (NSException *exception) {
         FTInnerLogError(@"[data-filter] Compile %@ filters exception: %@", logPrefix, exception);
         return [[FTDataFilter alloc] initWithFilters:@{}];
     }
-}
-
-- (NSDictionary<NSString *, NSArray<NSString *> *> *)sanitizedFilters:(NSDictionary *)filters {
-    if (![filters isKindOfClass:NSDictionary.class]) {
-        return @{};
-    }
-    NSMutableDictionary *result = [NSMutableDictionary dictionary];
-    for (NSString *category in @[@"logging", @"rum"]) {
-        id rules = filters[category];
-        if ([rules isKindOfClass:NSArray.class]) {
-            NSMutableArray *validRules = [NSMutableArray array];
-            for (id rule in rules) {
-                if ([rule isKindOfClass:NSString.class] && [rule length] > 0) {
-                    [validRules addObject:rule];
-                }
-            }
-            if (validRules.count > 0) {
-                result[category] = [validRules copy];
-            }
-        }
-    }
-    return [result copy];
 }
 
 - (void)updateRemoteFilterIfNeededWithForce:(BOOL)force {
@@ -146,7 +122,6 @@ localFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)localFilters {
             if (endpointChanged) {
                 self.remoteFilter = nil;
                 self.remoteMD5 = nil;
-                _shouldDisableServerFilter = NO;
             }
         } else if (self.activeRequestCount > 0) {
             return;
@@ -203,7 +178,6 @@ localFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)localFilters {
                 return;
             }
             if (self.remoteMD5 && [self.remoteMD5 isEqualToString:md5]) {
-                _shouldDisableServerFilter = YES;
                 return;
             }
         }
@@ -225,7 +199,6 @@ localFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)localFilters {
             }
             self.remoteFilter = remoteFilter;
             self.remoteMD5 = md5;
-            _shouldDisableServerFilter = YES;
             if (interval > 0) {
                 self.updateInterval = interval;
             }
@@ -358,14 +331,14 @@ localFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)localFilters {
         return NO;
     }
     if ([localFilter isMatchedWithCategory:category source:source tags:tags fields:fields]) {
-        FTInnerLogDebug(@"drop data by local filter, category:%@, measurement:%@, uuid:%@", category, source, uuid);
+        FTInnerLogDebug(@"drop data by local filter, category:%@, uuid:%@", category, uuid);
         return YES;
     }
     if (remoteFilterChecked && remoteFilter) {
         *remoteFilterChecked = YES;
     }
     if ([remoteFilter isMatchedWithCategory:category source:source tags:tags fields:fields]) {
-        FTInnerLogDebug(@"drop data by remote filter, category:%@, measurement:%@, uuid:%@", category, source, uuid);
+        FTInnerLogDebug(@"drop data by remote filter, category:%@, uuid:%@", category, uuid);
         return YES;
     }
     return NO;
@@ -379,7 +352,6 @@ localFilters:(NSDictionary<NSString *, NSArray<NSString *> *> *)localFilters {
         self.remoteMD5 = nil;
         self.generation++;
         self.endpointKey = nil;
-        _shouldDisableServerFilter = NO;
         self.activeRequestCount = 0;
         self.lastRequestTimeInterval = 0;
     }

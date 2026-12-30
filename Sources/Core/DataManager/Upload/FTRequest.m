@@ -178,6 +178,10 @@
 }
 @end
 @implementation FTMetricRequest
+- (BOOL)shouldAppendDisableServerFilter {
+    // Cached metric lines always require server-side filtering.
+    return NO;
+}
 - (NSString *)path {
     return @"/v1/write/metric";
 }
