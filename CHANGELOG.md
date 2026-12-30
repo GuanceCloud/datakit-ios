@@ -1,3 +1,12 @@
+# 1.6.11-beta.1
+
+1. Fixed an issue where RUM could incorrectly report that new Views and errors had Replay data after Session Replay was shut down independently of the SDK.
+2. On iOS, clearing local Session Replay data now also discards earlier touch events that the app was still processing when cleanup began.
+3. Fixed an issue where retrying a partially uploaded Session Replay file containing multiple Views could resend View groups the server had already accepted.
+4. On macOS, the SDK now waits up to 50 ms for pending log writes during normal app termination. It skips the wait when no logs are buffered or being written.
+
+---
+
 # 1.6.11-alpha.3
 
 1. Fixed Session Replay ignoring cached and live remote configuration when both local sampling rates were zero. Setting either the session or error sampling rate to 100% remotely can now enable recording in the current RUM session.
