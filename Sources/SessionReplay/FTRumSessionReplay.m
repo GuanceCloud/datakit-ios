@@ -168,9 +168,11 @@ static dispatch_once_t onceToken;
     return [storages copy];
 }
 
+#if 0 // Tracking consent is reserved for future use.
 - (void)setTrackingConsent:(FTSessionReplayTrackingConsent)trackingConsent {
-    [self applyReplayAuthorization:[FTSessionReplayConfig authorizationForLegacyConsent:trackingConsent]];
+    [self applyReplayAuthorization:[FTSessionReplayConfig authorizationForConsent:trackingConsent]];
 }
+#endif
 
 - (void)applyReplayAuthorization:(FTReplayAuthorization)authorization {
     @synchronized (self) {

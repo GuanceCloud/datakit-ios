@@ -21,9 +21,22 @@
 #import "FTSessionReplayConfig+FrameworkIntegration.h"
 NS_ASSUME_NONNULL_BEGIN
 @class FTRemoteConfigModel;
+
+#if 0 // Tracking consent is reserved for future use.
+typedef NS_ENUM(NSInteger, FTSessionReplayTrackingConsent) {
+    FTSessionReplayTrackingConsentGranted = 0,
+    FTSessionReplayTrackingConsentPending = 1,
+    FTSessionReplayTrackingConsentNotGranted = 2,
+};
+
+@interface FTSessionReplayConfig ()
+@property (nonatomic, assign) FTSessionReplayTrackingConsent trackingConsent;
++ (FTReplayAuthorization)authorizationForConsent:(FTSessionReplayTrackingConsent)consent;
+@end
+#endif
+
 @interface FTSessionReplayConfig ()
 @property (nonatomic, assign) FTReplayAuthorization initialAuthorization;
-+ (FTReplayAuthorization)authorizationForLegacyConsent:(NSInteger)consent;
 -(void)mergeWithRemoteConfigModel:(FTRemoteConfigModel *)model;
 @end
 

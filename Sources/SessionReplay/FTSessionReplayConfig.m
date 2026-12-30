@@ -64,14 +64,10 @@ static NSString *FTStringFromImagePrivacyLevel(FTImagePrivacyLevel level) {
 @property (nonatomic, assign) BOOL externalRecorderMode;
 @property (nonatomic, assign) BOOL fineGrainedMaskingSet;
 @property (nonatomic, assign) FTSRPrivacy privacy;
-// Preserve property metadata for alpha clients that inspect the configuration at runtime.
-@property (nonatomic, assign) FTSessionReplayTrackingConsent trackingConsent;
 @end
 @implementation FTSessionReplayConfig
-// Compatibility adapters for the legacy writer and sampling settings.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-implementations"
-+ (FTReplayAuthorization)authorizationForLegacyConsent:(NSInteger)consent {
+#if 0 // Tracking consent is reserved for future use.
++ (FTReplayAuthorization)authorizationForConsent:(FTSessionReplayTrackingConsent)consent {
     switch (consent) {
         case FTSessionReplayTrackingConsentGranted: return FTReplayAuthorizationGranted;
         case FTSessionReplayTrackingConsentPending: return FTReplayAuthorizationPending;
@@ -81,7 +77,7 @@ static NSString *FTStringFromImagePrivacyLevel(FTImagePrivacyLevel level) {
 }
 
 - (void)setTrackingConsent:(FTSessionReplayTrackingConsent)consent {
-    self.initialAuthorization = [FTSessionReplayConfig authorizationForLegacyConsent:consent];
+    self.initialAuthorization = [FTSessionReplayConfig authorizationForConsent:consent];
 }
 - (FTSessionReplayTrackingConsent)trackingConsent {
     switch (self.initialAuthorization) {
@@ -90,6 +86,11 @@ static NSString *FTStringFromImagePrivacyLevel(FTImagePrivacyLevel level) {
         case FTReplayAuthorizationNotGranted: return FTSessionReplayTrackingConsentNotGranted;
     }
 }
+#endif
+
+// Compatibility adapters for the legacy sampling settings.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-implementations"
 - (int)sampleRate {
     return (int)_sessionReplaySamplingRate;
 }

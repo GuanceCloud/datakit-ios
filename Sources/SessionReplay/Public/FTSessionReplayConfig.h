@@ -95,19 +95,8 @@ typedef NS_ENUM(NSUInteger,FTTextAndInputPrivacyLevel){
 
 @end
 
-/// Legacy writer states retained for clients built against 1.6.11-alpha.1.
-typedef NS_ENUM(NSInteger, FTSessionReplayTrackingConsent) {
-    FTSessionReplayTrackingConsentGranted = 0,
-    FTSessionReplayTrackingConsentPending = 1,
-    FTSessionReplayTrackingConsentNotGranted = 2,
-} DEPRECATED_MSG_ATTRIBUTE("Check app consent before starting Session Replay.");
-
 /// Deprecated Session Replay configuration APIs retained for backward compatibility.
 @interface FTSessionReplayConfig (Deprecated)
-
-/// Legacy initial writer state. The default allows writes and does not represent user consent.
-@property (nonatomic, assign) FTSessionReplayTrackingConsent trackingConsent
-    DEPRECATED_MSG_ATTRIBUTE("Start Session Replay only after the app has obtained consent.");
 
 /// Deprecated. Use `sessionReplaySamplingRate`. Setting this property validates and updates `sessionReplaySamplingRate`; reading it returns an integer-percent projection.
 @property (nonatomic, assign) int sampleRate DEPRECATED_MSG_ATTRIBUTE("Use sessionReplaySamplingRate.");

@@ -19,7 +19,6 @@
 //
 
 #import <XCTest/XCTest.h>
-#import <objc/runtime.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import "FTWKWebViewHandler.h"
 #import "FTSDKAgent.h"
@@ -711,9 +710,11 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     XCTAssertEqualObjects(self.recorder.captures.firstObject.viewID, context[FT_KEY_VIEW_ID]);
 }
 
-- (void)testReplayAuthorizationAndCleanupAvailability {
+- (void)testReplayExposesCleanupWithoutConsentControls {
     Class replayClass = FTRumSessionReplay.class;
-    XCTAssertTrue([replayClass instancesRespondToSelector:NSSelectorFromString(@"setTrackingConsent:")]);
+    XCTAssertFalse([FTSessionReplayConfig instancesRespondToSelector:NSSelectorFromString(@"trackingConsent")]);
+    XCTAssertFalse([FTSessionReplayConfig instancesRespondToSelector:NSSelectorFromString(@"setTrackingConsent:")]);
+    XCTAssertFalse([replayClass instancesRespondToSelector:NSSelectorFromString(@"setTrackingConsent:")]);
     XCTAssertTrue([replayClass instancesRespondToSelector:NSSelectorFromString(@"clearAllSessionReplayData")]);
 }
 
@@ -3608,23 +3609,16 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     }
 }
 
-// Keep the published alpha selectors and wire values usable during migration.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-- (void)testInitialConsentIsCopiedOnceAndReuseDoesNotClearPendingData {
-    XCTAssertNotEqual(class_getProperty(FTSessionReplayConfig.class, "trackingConsent"), NULL);
-    XCTAssertEqual(FTSessionReplayTrackingConsentGranted, 0);
-    XCTAssertEqual(FTSessionReplayTrackingConsentPending, 1);
-    XCTAssertEqual(FTSessionReplayTrackingConsentNotGranted, 2);
+- (void)testInitialAuthorizationIsCopiedOnceAndReuseDoesNotClearPendingData {
     FTSessionReplayConfig *config = [FTSessionReplayConfig new];
-    XCTAssertEqual(config.trackingConsent, FTSessionReplayTrackingConsentGranted);
-    config.trackingConsent = FTSessionReplayTrackingConsentPending;
+    XCTAssertEqual(config.initialAuthorization, FTReplayAuthorizationGranted);
+    config.initialAuthorization = FTReplayAuthorizationPending;
     FTSessionReplayConfig *copy = [config copy];
-    XCTAssertEqual(copy.trackingConsent, FTSessionReplayTrackingConsentPending);
+    XCTAssertEqual(copy.initialAuthorization, FTReplayAuthorizationPending);
     dispatch_suspend(self.files);
     @try {
         [self.replay startWithSessionReplayConfig:config];
-        config.trackingConsent = FTSessionReplayTrackingConsentNotGranted;
+        config.initialAuthorization = FTReplayAuthorizationNotGranted;
     } @finally {
         dispatch_resume(self.files);
     }
@@ -3637,16 +3631,14 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
         XCTAssertEqualObjects([self markers:dirs.pendingErrorSampled], (@[@"keep"]));
         XCTAssertEqual(dirs.errorSampled.files.count, 0u);
     }
-    [self.replay setTrackingConsent:FTSessionReplayTrackingConsentGranted];
+    [self.replay applyReplayAuthorization:FTReplayAuthorizationGranted];
     [self drainFiles];
-    XCTAssertEqual(config.trackingConsent, FTSessionReplayTrackingConsentNotGranted);
+    XCTAssertEqual(config.initialAuthorization, FTReplayAuthorizationNotGranted);
     for (FTFeatureDirectories *dirs in @[self.records, self.resources]) {
         XCTAssertEqualObjects([self markers:dirs.errorSampled], (@[@"keep"]));
         XCTAssertEqual(dirs.pendingErrorSampled.files.count, 0u);
     }
 }
-
-#pragma clang diagnostic pop
 
 // Rebind both writers on each restart so image reservations belong to the current feature.
 - (void)startWithRegisteredWritersAndConsent:(FTReplayAuthorization)consent {

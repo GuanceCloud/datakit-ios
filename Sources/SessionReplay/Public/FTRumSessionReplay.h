@@ -25,8 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Singleton
 + (instancetype)sharedInstance NS_SWIFT_NAME(shared());
 
-/// Start only after the app has obtained consent. A new instance allows sampled writes by default.
-/// Starting again while Replay is active preserves its configuration and writer state.
+/// Start Session Replay after initializing RUM and enabling View tracking.
+/// To defer native recording, set `startRecordingImmediately` to NO before this call.
+/// Calling this method again while Session Replay is active preserves the current configuration.
 - (void)startWithSessionReplayConfig:(FTSessionReplayConfig *)config;
 
 /// Deletes local Replay data asynchronously and preserves cached server confirmations for images.
@@ -39,7 +40,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Recording and uploads continue. Later writes can create new files.
 - (void)clearAllSessionReplayDataWithCompletion:(void (^ _Nullable)(BOOL success))completion;
 
-/// Resumes native view capture for an initialized Session Replay instance.
+/// Starts or resumes native view capture for an initialized Session Replay instance.
 /// Capture remains subject to sampling and framework recorder ownership.
 /// Call on the main thread to apply the recording state synchronously.
 /// Calls before initialization have no effect.
@@ -51,14 +52,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Shuts down Session Replay without shutting down the main SDK or deleting local files.
 /// Calling this more than once is safe. To restart, call `startWithSessionReplayConfig:`.
-/// Before revocation or an account change, block new starts and external submissions.
-/// After shutdown, clear local data with completion. Stay stopped and retry on failure.
-/// Check consent and recording preferences again before restarting. In-flight requests may finish.
+/// In-flight requests may finish. To also delete local data, prevent restarts and
+/// external submissions, then call `clearAllSessionReplayDataWithCompletion:` after
+/// shutdown. Wait for cleanup to succeed before restarting.
 - (void)shutDown;
-
-/// Legacy writer control. It does not stop capture or cancel authorized uploads.
-- (void)setTrackingConsent:(FTSessionReplayTrackingConsent)trackingConsent NS_SWIFT_NAME(set(trackingConsent:))
-    DEPRECATED_MSG_ATTRIBUTE("On withdrawal, stop submissions, call shutDown and clear local Replay data with completion.");
 
 @end
 

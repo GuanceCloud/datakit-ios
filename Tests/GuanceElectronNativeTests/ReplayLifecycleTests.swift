@@ -104,30 +104,24 @@ final class ReplayLifecycleTests: XCTestCase {
         XCTAssertEqual(try storedPayloads(instance), [])
     }
 
-    func testConsentIsCopiedAtStartAndPendingIsDiscardedOnRestart() throws {
-        let config = FTSessionReplayConfig()
-        XCTAssertEqual(config.trackingConsent, .granted)
-        config.trackingConsent = .pending
-        let instance = try runtime(config: config)
-        config.trackingConsent = .notGranted
-        instance.replay.start(with: config)
-        instance.replay.writeExternalSegment("waiting", viewID: "view")
+    func testRestartDiscardsPendingFilesAndKeepsStoredRecords() throws {
+        let instance = try runtime()
+        instance.replay.writeExternalSegment("saved", viewID: "view")
         drain(instance)
-        XCTAssertEqual(try storedPayloads(instance, state: "pending"), [Data("waiting".utf8)])
-        XCTAssertEqual(try storedPayloads(instance), [])
-        instance.replay.set(trackingConsent: .granted)
-        drain(instance)
-        XCTAssertEqual(config.trackingConsent, .notGranted)
-        XCTAssertEqual(try storedPayloads(instance), [Data("waiting".utf8)])
-        instance.replay.set(trackingConsent: .pending)
-        instance.replay.writeExternalSegment("discard", viewID: "view")
-        drain(instance)
-        XCTAssertEqual(try storedPayloads(instance, state: "pending"), [Data("discard".utf8)])
         instance.replay.shutDown()
+        drain(instance)
+
+        // Seed a pending file from a previous instance using a real encoded record.
+        let saved = try XCTUnwrap(instance.files("granted").first)
+        let pending = instance.directory.appendingPathComponent("session-replay.pending")
+            .appendingPathComponent(saved.lastPathComponent)
+        try FileManager.default.copyItem(at: saved, to: pending)
+        XCTAssertEqual(try storedPayloads(instance, state: "pending"), [Data("saved".utf8)])
+
         instance.replay.start(with: FTSessionReplayConfig())
         instance.writes.sync {}
-        XCTAssertEqual(try storedPayloads(instance, state: "pending"), [])
-        XCTAssertEqual(try storedPayloads(instance), [Data("waiting".utf8)])
+        XCTAssertEqual(try instance.files("pending"), [])
+        XCTAssertEqual(try storedPayloads(instance), [Data("saved".utf8)])
     }
 
     func testClearCompletionAndLegacySelector() throws {
