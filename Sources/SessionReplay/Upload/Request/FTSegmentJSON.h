@@ -38,7 +38,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL hasFullSnapshot;
 @property (nonatomic, strong, nullable) NSDictionary *bindInfo;
 
--(instancetype)initWithData:(NSData *)data;
+/// Returns nil if the stored segment cannot be merged safely.
+- (nullable instancetype)initWithData:(NSData *)data;
 - (void)mergeAnother:(FTSegmentJSON *)another;
 @end
 

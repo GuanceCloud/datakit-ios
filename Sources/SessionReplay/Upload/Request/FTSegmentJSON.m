@@ -32,33 +32,52 @@ static NSString *const FTSessionReplayDefaultSource = @"macos";
 static NSString *const FTSessionReplayDefaultSource = @"ios";
 #endif
 
-@implementation FTSegmentJSON
--(instancetype)initWithData:(NSData *)data{
-    self = [super init];
-    if(self){
-        NSError *error;
-        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
-        _appId = dict[@"applicationID"];
-        _sessionID = dict[@"sessionID"];
-        _viewID = dict[@"viewID"];
-        _start = LONG_MAX;
-        _end = LONG_MIN;
-        _source = dict[@"source"] ?: FTSessionReplayDefaultSource;
-        NSArray *array = dict[@"records"];
-        for (NSDictionary *record in array) {
-            NSInteger type = [record[@"type"] integerValue];
-            if (type == 2 || type == 10){
-                _hasFullSnapshot = YES;
-            }
-            long long startTimestamp = [record[@"timestamp"] longLongValue];
-            long long endTimestamp = [record[@"timestamp"] longLongValue];
-            _start = MIN(_start, startTimestamp);
-            _end = MAX(_end, endTimestamp);
-        }
-        _recordsCount = array.count;
-        _records = array;
-        _bindInfo = dict[FT_LINK_RUM_KEYS];
+static BOOL FTValidSegmentID(id value) {
+    return [value isKindOfClass:NSString.class] && [value length] > 0;
+}
+
+static BOOL FTReadRecordInteger(id value, long long *result) {
+    if ([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) {
+        *result = [value longLongValue];
+        return YES;
     }
+    // External recorders can encode record types and timestamps as strings.
+    if (![value isKindOfClass:NSString.class]) return NO;
+    NSScanner *scanner = [NSScanner scannerWithString:value];
+    return [scanner scanLongLong:result] && scanner.isAtEnd;
+}
+
+@implementation FTSegmentJSON
+- (nullable instancetype)initWithData:(NSData *)data {
+    self = [super init];
+    if (!self || ![data isKindOfClass:NSData.class]) return nil;
+
+    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![dict isKindOfClass:NSDictionary.class]) return nil;
+    _appId = dict[@"applicationID"];
+    _sessionID = dict[@"sessionID"];
+    _viewID = dict[@"viewID"];
+    if (!FTValidSegmentID(_appId) || !FTValidSegmentID(_sessionID) || !FTValidSegmentID(_viewID)) return nil;
+
+    _source = dict[@"source"] ?: FTSessionReplayDefaultSource;
+    _bindInfo = dict[FT_LINK_RUM_KEYS];
+    if (![_source isKindOfClass:NSString.class] || (_bindInfo && ![_bindInfo isKindOfClass:NSDictionary.class])) return nil;
+
+    _records = dict[@"records"];
+    if (![_records isKindOfClass:NSArray.class] || !_records.count) return nil;
+    _start = LLONG_MAX;
+    _end = LLONG_MIN;
+    for (NSDictionary *record in _records) {
+        if (![record isKindOfClass:NSDictionary.class]) return nil;
+        long long timestamp;
+        long long type = 0;
+        if (!FTReadRecordInteger(record[@"timestamp"], &timestamp)) return nil;
+        if (record[@"type"] && !FTReadRecordInteger(record[@"type"], &type)) return nil;
+        if (type == 2 || type == 10) _hasFullSnapshot = YES;
+        _start = MIN(_start, timestamp);
+        _end = MAX(_end, timestamp);
+    }
+    _recordsCount = _records.count;
     return self;
 }
 - (void)mergeAnother:(FTSegmentJSON *)another{

@@ -409,7 +409,68 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 @interface FTReplayUploadGroupTests : XCTestCase
 @end
 
+static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
+    NSMutableDictionary *segment = [@{
+        @"applicationID": @"app", @"sessionID": @"S", @"viewID": @"V",
+        @"records": @[@{@"type": @10, @"timestamp": @2000}]
+    } mutableCopy];
+    [segment addEntriesFromDictionary:overrides];
+    return [NSJSONSerialization dataWithJSONObject:segment options:0 error:nil];
+}
+
 @implementation FTReplayUploadGroupTests
+- (void)testMalformedSegmentsDoNotPreventValidUploads {
+    NSData *valid = FTReplayUploadPayload(@{@"records": @[@{@"type": @10, @"timestamp": @1000}]});
+    NSData *nullSession = FTReplayUploadPayload(@{@"sessionID": NSNull.null});
+    NSDictionary *cases = @{
+        @"valid only": @[valid],
+        @"bad last": @[valid, nullSession],
+        @"bad first": @[nullSession, valid],
+        @"other view": @[valid, FTReplayUploadPayload(@{@"sessionID": NSNull.null, @"viewID": @"W"})],
+        @"bad JSON": @[valid, [@"{" dataUsingEncoding:NSUTF8StringEncoding]],
+        @"array root": @[valid, [@"[]" dataUsingEncoding:NSUTF8StringEncoding]],
+        @"application": @[valid, FTReplayUploadPayload(@{@"applicationID": @42})],
+        @"view": @[valid, FTReplayUploadPayload(@{@"viewID": NSNull.null})],
+        @"records": @[valid, FTReplayUploadPayload(@{@"records": @"invalid"})],
+        @"record": @[valid, FTReplayUploadPayload(@{@"records": @[NSNull.null]})],
+        @"type": @[valid, FTReplayUploadPayload(@{@"records": @[@{@"type": NSNull.null, @"timestamp": @2000}]})],
+        @"timestamp": @[valid, FTReplayUploadPayload(@{@"records": @[@{@"type": @10, @"timestamp": @"invalid"}]})],
+        @"missing timestamp": @[valid, FTReplayUploadPayload(@{@"records": @[@{@"type": @10}]})],
+        @"binding": @[valid, FTReplayUploadPayload(@{FT_LINK_RUM_KEYS: NSNull.null})],
+        @"source": @[valid, FTReplayUploadPayload(@{@"source": @[]})]
+    };
+    for (NSString *name in cases) {
+        FTReplaySegmentUploaderTestDouble *uploader = [FTReplaySegmentUploaderTestDouble new];
+        uploader.sentGroups = [NSMutableArray array];
+        [uploader setValue:[FTSegmentRequest new] forKey:@"requestBuilder"];
+        [uploader setValue:@"test-batch" forKey:@"uploadingFileKey"];
+        FTUploadStatus *status = [uploader flushWithEvent:cases[name] parameters:@{}];
+        XCTAssertTrue(status.success, @"%@", name);
+        XCTAssertFalse(status.needsRetry, @"%@", name);
+        XCTAssertEqualObjects(uploader.sentGroups, (@[@[@"app", @"S", @"V", @1000, @1000, @1]]), @"%@", name);
+    }
+}
+
+- (void)testMalformedRecordCannotPartiallyUpdateMergedView {
+    NSDictionary *first = @{@"type": @"11", @"timestamp": @"1500"};
+    NSDictionary *last = @{@"type": @11, @"timestamp": @1000};
+    NSArray *events = @[
+        FTReplayUploadPayload(@{@"records": @[first], FT_LINK_RUM_KEYS: @{@"key": @"original"}}),
+        FTReplayUploadPayload(@{@"records": @[@{@"type": @10, @"timestamp": @500}, @{@"type": @11, @"timestamp": NSNull.null}],
+                                FT_LINK_RUM_KEYS: @{@"key": @"invalid"}}),
+        FTReplayUploadPayload(@{@"records": @[last]})
+    ];
+    NSArray<FTSegmentJSON *> *groups = [[FTSegmentRequest new] mergedSegmentsFromEvents:events];
+    XCTAssertEqual(groups.count, 1u);
+    FTSegmentJSON *group = groups.firstObject;
+    XCTAssertEqualObjects(group.records, (@[first, last]));
+    XCTAssertEqual(group.recordsCount, 2);
+    XCTAssertEqual(group.start, 1000);
+    XCTAssertEqual(group.end, 1500);
+    XCTAssertFalse(group.hasFullSnapshot);
+    XCTAssertEqualObjects(group.bindInfo, (@{@"key": @"original"}));
+}
+
 - (void)testReplayUploadSeparatesViewsAndRetriesRemainingGroups {
     FTReplaySegmentUploaderTestDouble *uploader = [FTReplaySegmentUploaderTestDouble new];
     uploader.sentGroups = [NSMutableArray array];
@@ -2099,15 +2160,23 @@ static FTRumSessionReplay *FTReplayControllerForFeature(FTSessionReplayFeature *
 }
 
 - (void)testEmptySegmentGroupDoesNotBlockNextFileInSameUploadCycle {
+    [self verifyNextFileUploadsAfterPayload:[self segment:@"S" timestamps:@[]]];
+}
+
+- (void)testMalformedSegmentFileDoesNotBlockNextFileInSameUploadCycle {
+    [self verifyNextFileUploadsAfterPayload:FTReplayUploadPayload(@{@"sessionID": NSNull.null})];
+}
+
+- (void)verifyNextFileUploadsAfterPayload:(NSData *)payload {
     long long now = [NSDate.date ft_nanosecondTimeStamp] / NSEC_PER_MSEC;
-    [self stagePayload:[self segment:@"S" timestamps:@[]] inDirectory:self.records.granted epochMillis:now - 120000];
-    NSString *emptyFile = self.records.granted.files.firstObject.name;
+    [self stagePayload:payload inDirectory:self.records.granted epochMillis:now - 120000];
+    NSString *firstFile = self.records.granted.files.firstObject.name;
     [self stagePayload:[self segment:@"S" timestamps:@[@1000]] inDirectory:self.records.granted epochMillis:now - 60000];
 
     id<FTReader> reader = self.storage.reader;
     NSArray<id<FTReadableFile>> *files = [reader readFiles:10];
     XCTAssertEqual(files.count, 2u);
-    XCTAssertEqualObjects(files.firstObject.name, emptyFile);
+    XCTAssertEqualObjects(files.firstObject.name, firstFile);
     FTReplaySegmentUploaderTestDouble *uploader = [[FTReplaySegmentUploaderTestDouble alloc]
         initWithFeatureName:@"session-replay" fileReader:reader cacheWriter:self.storage.cacheWriter
         requestBuilder:[FTSegmentRequest new] maxBatchesPerUpload:10 performance:self.performance context:@{}];

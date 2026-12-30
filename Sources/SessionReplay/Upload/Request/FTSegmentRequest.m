@@ -72,7 +72,7 @@
     NSMutableDictionary<NSString *, FTSegmentJSON *> *byViewID = [NSMutableDictionary dictionary];
     for (NSData *data in events) {
         FTSegmentJSON *segment = [[FTSegmentJSON alloc] initWithData:data];
-        if (!segment.appId.length || !segment.sessionID.length || !segment.viewID.length || !segment.records.count) continue;
+        if (!segment) continue;
 
         FTSegmentJSON *previous = byViewID[segment.viewID];
         if (previous) {
