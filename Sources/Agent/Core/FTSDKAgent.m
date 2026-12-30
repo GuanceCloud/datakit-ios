@@ -130,12 +130,14 @@ static atomic_bool sdkInitialized;
         if (self) {
             _sdkConfig = [config copy];
             FTAppLaunchTracker.sdkStartDate = FTDateUtil.date;
+            FTRemoteConfigModel *cachedModel = nil;
             if (_sdkConfig.remoteConfiguration) {
                 [[FTRemoteConfigManager sharedInstance] enable:YES updateInterval:_sdkConfig.remoteConfigMiniUpdateInterval remoteConfigFetchCompletionBlock:_sdkConfig.remoteConfigFetchCompletionBlock];
                 [FTRemoteConfigManager sharedInstance].delegate = self;
-                [_sdkConfig mergeWithRemoteConfigModel:[FTRemoteConfigManager sharedInstance].lastRemoteModel];
+                cachedModel = [FTRemoteConfigManager sharedInstance].lastRemoteModel;
+                [_sdkConfig mergeWithRemoteConfigModel:cachedModel];
             }
-            [self applyBaseConfig:_sdkConfig];
+            [self applyBaseConfig:_sdkConfig cachedModel:cachedModel];
             *configured = _sdkConfig != nil;
         }
     }@catch(NSException *exception) {
@@ -144,7 +146,7 @@ static atomic_bool sdkInitialized;
     return self;
 }
 - (void)startMetricsWithConfigOptions:(FTMetricsConfig *)config {
-    self.metricWriter.linkKeys = config.rumLinkKeys;
+    [self.metricWriter configureWithConfig:config];
 }
 
 - (void)startRumWithConfigOptions:(FTRumConfig *)rumConfigOptions{
@@ -208,6 +210,7 @@ static atomic_bool sdkInitialized;
     @synchronized (sharedInstanceLock) {
         if (sharedInstance != self) return;
         FTRemoteConfigModel *model = [FTRemoteConfigManager sharedInstance].lastRemoteModel;
+        [self.metricWriter updateRemoteSamplingRate:model.metricsSamplingRate];
         [self.sdkConfig mergeWithRemoteConfigModel:model];
         [self.rumConfig mergeWithRemoteConfigModel:model];
         [self.traceConfig mergeWithRemoteConfigModel:model];
@@ -255,7 +258,7 @@ static atomic_bool sdkInitialized;
     [[FTRemoteConfigManager sharedInstance] updateRemoteConfigWithMinimumUpdateInterval:miniUpdateInterval completion:completion];
 }
 #pragma mark ========== real sdk init ==========
-- (void)applyBaseConfig:(FTSDKConfig *)config{
+- (void)applyBaseConfig:(FTSDKConfig *)config cachedModel:(nullable FTRemoteConfigModel *)cachedModel {
     // Basic type recording
     [FTLog enableLog:config.enableSDKDebugLog];
     NSString *version = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"];
@@ -279,6 +282,7 @@ static atomic_bool sdkInitialized;
     [FTTrackerEventDBTool sharedManagerWithEnableLimitWithDbSize:config.enableLimitWithDbSize];
     [FTTrackDataManager startWithAutoSync:autoSync syncPageSize:config.syncPageSize syncSleepTime:config.syncSleepTime];
     self.metricWriter = [[FTSDKMetricPointWriter alloc] initWithWriter:[FTTrackDataManager sharedInstance].dataWriterWorker];
+    [self.metricWriter updateRemoteSamplingRate:cachedModel.metricsSamplingRate];
     [FTMetrics sharedInstance].writer = self.metricWriter;
     [[FTTrackDataManager sharedInstance] setEnableLimitWithDb:config.enableLimitWithDbSize size:config.dbCacheLimit discardNew:config.dbDiscardType == FTDBDiscard];
 

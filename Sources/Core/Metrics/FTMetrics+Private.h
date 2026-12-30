@@ -21,6 +21,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Each base SDK installation owns one writer. RUM captures that writer, never the next one.
 @interface FTSDKMetricPointWriter : NSObject
 @property (atomic, copy) NSArray<NSString *> *linkKeys;
+/// Publish both custom defaults together before subsequent calls enqueue work.
+- (void)configureWithConfig:(FTMetricsConfig *)config;
+/// Apply a normalized percentage. A missing value leaves this installation's rate unchanged.
+- (void)updateRemoteSamplingRate:(nullable NSNumber *)rate;
 /// The caller retains the destination for this installation. Stop detaches it without waiting.
 - (instancetype)initWithWriter:(id<FTMetricsDataWriteProtocol>)writer;
 - (instancetype)init NS_UNAVAILABLE;

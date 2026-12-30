@@ -70,7 +70,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// RUM user monitoring, collects user behavior data, supports collecting View, Action, Resource, LongTask, Error. Supports automatic collection and manual addition.
 /// - Parameter rumConfigOptions: rum configuration items.
 - (void)startRumWithConfigOptions:(FTRumConfig *)rumConfigOptions;
-/// Optional defaults for custom points. Base SDK initialization alone enables writes.
+/// Snapshots the sampling percentage and RUM link keys for subsequent custom points.
+/// Base SDK initialization alone enables writes at the remote rate or 100% by default.
 - (void)startMetricsWithConfigOptions:(FTMetricsConfig *)config;
 
 /// Configure Logger Config to enable Logger functionality

@@ -119,6 +119,8 @@ NSString * const FT_R_LOG_LEVEL_FILTERS = @"logLevelFilters";
 NSString * const FT_R_LOG_ENABLE_CUSTOM_LOG = @"logEnableCustomLog";
 NSString * const FT_R_LOG_ENABLE_WEBVIEW_LOG = @"logEnableWebViewLog";
 
+static NSString * const FT_R_METRICS_SAMPLING_RATE = @"metricsSamplingRate";
+
 NSString * const FT_R_SR_SAMPLERATE = @"sessionReplaySampleRate";
 NSString * const FT_R_SR_SAMPLING_RATE = @"sessionReplaySamplingRate";
 NSString * const FT_R_SR_ON_ERROR_SAMPLE_RATE = @"sessionReplayOnErrorSampleRate";
@@ -213,6 +215,10 @@ NSString * const FT_MD5 = @"MD5";
     }
     SetNumberFromDict(dict,FT_R_LOG_ENABLE_CUSTOM_LOG,self.logEnableCustomLog);
     SetNumberFromDict(dict,FT_R_LOG_ENABLE_WEBVIEW_LOG,self.logEnableWebViewLog);
+
+    if (FTIsRemoteSamplingNumberValid(dict[FT_R_METRICS_SAMPLING_RATE], 100.0)) {
+        self.metricsSamplingRate = dict[FT_R_METRICS_SAMPLING_RATE];
+    }
 
     // ---- SessionReplay ----
     SetNumberFromDict(dict,FT_R_SR_SAMPLING_RATE,self.sessionReplaySamplingRate);
@@ -338,7 +344,11 @@ NSString * const FT_MD5 = @"MD5";
     if (self.logEnableWebViewLog != nil) {
         dict[FT_R_LOG_ENABLE_WEBVIEW_LOG] = self.logEnableWebViewLog;
     }
-    // ===== 5. SessionReplay  =====
+    // ===== 5. Metrics  =====
+    if (FTIsRemoteSamplingNumberValid(self.metricsSamplingRate, 100.0)) {
+        dict[FT_R_METRICS_SAMPLING_RATE] = self.metricsSamplingRate;
+    }
+    // ===== 6. SessionReplay  =====
     if (FTIsRemoteSamplingNumberValid(self.sessionReplaySamplingRate, 100.0)) {
         dict[FT_R_SR_SAMPLING_RATE] = self.sessionReplaySamplingRate;
     }
@@ -371,6 +381,8 @@ NSString * const FT_MD5 = @"MD5";
                             FT_R_TRACE_SAMPLING_RATE, FT_R_TRACE_SAMPLERATE, FT_R_TRACE_ENABLE_AUTO_TRACE, FT_R_TRACE_ENABLE_AUTO_TRACE_URLCONNECTION, FT_R_TRACE_TRACE_TYPE,
                             // Log
                             FT_R_LOG_SAMPLING_RATE, FT_R_LOG_SAMPLERATE, FT_R_LOG_LEVEL_FILTERS, FT_R_LOG_ENABLE_CUSTOM_LOG, FT_R_LOG_ENABLE_WEBVIEW_LOG,
+                            // Metrics
+                            FT_R_METRICS_SAMPLING_RATE,
                             // SessionReplay
                             FT_R_SR_SAMPLING_RATE, FT_R_SR_SAMPLERATE, FT_R_SR_ON_ERROR_SAMPLING_RATE, FT_R_SR_ON_ERROR_SAMPLE_RATE,
                             // MD5
@@ -392,6 +404,13 @@ NSString * const FT_MD5 = @"MD5";
                                                    includeRawContext:(BOOL)includeRawContext {
     NSMutableDictionary *dict = [[self toDictionary] mutableCopy];
     NSDictionary *rawContext = self.context ?: @{};
+
+    // Invalid input keeps the previous cache entry. An omitted key removes it.
+    BOOL metricsPresent = self.metricsSamplingRate != nil || (includeRawContext && rawContext[FT_R_METRICS_SAMPLING_RATE] != nil);
+    if (metricsPresent && !dict[FT_R_METRICS_SAMPLING_RATE] &&
+        FTIsRemoteSamplingNumberValid(previousModel.metricsSamplingRate, 100.0)) {
+        dict[FT_R_METRICS_SAMPLING_RATE] = previousModel.metricsSamplingRate;
+    }
 
     FTNormalizeRemoteSamplingPair(dict, rawContext, includeRawContext,
                                   FT_R_RUM_SAMPLING_RATE, self.sessionSamplingRate, previousModel.sessionSamplingRate,
@@ -456,6 +475,7 @@ NSString * const FT_MD5 = @"MD5";
     copyModel.logLevelFilters = [self.logLevelFilters copy];
     copyModel.logEnableCustomLog = self.logEnableCustomLog;
     copyModel.logEnableWebViewLog = self.logEnableWebViewLog;
+    copyModel.metricsSamplingRate = self.metricsSamplingRate;
     
     // ---- SessionReplay ----
     copyModel.sessionReplaySamplingRate = self.sessionReplaySamplingRate;

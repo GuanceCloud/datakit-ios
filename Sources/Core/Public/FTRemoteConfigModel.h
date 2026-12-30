@@ -82,6 +82,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Whether Browser Logs SDK events from WebViews are collected.
 @property (nonatomic, strong, nullable) NSNumber *logEnableWebViewLog;
 
+/// Custom metric sampling percentage in `[0, 100]`. Overrides the local default
+/// unless a rate is supplied for the point. Does not affect automatic RUM metrics.
+@property (nonatomic, strong, nullable) NSNumber *metricsSamplingRate;
+
 /// Session Replay sample rate in percent, in the range `[0, 100]`.
 @property (nonatomic, strong, nullable) NSNumber *sessionReplaySamplingRate;
 /// On-error Session Replay compensation sample rate in percent, in the range `[0, 100]`.

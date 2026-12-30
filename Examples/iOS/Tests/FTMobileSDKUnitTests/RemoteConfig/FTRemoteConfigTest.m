@@ -22,6 +22,7 @@
 #import <TargetConditionals.h>
 #import "FTRemoteConfigurationRequest.h"
 #import "FTMobileAgent.h"
+#import "FTMobileAgent+Private.h"
 #import "FTRemoteConfigurationProtocol.h"
 #import "FTSDKConfig+Private.h"
 #import "FTLoggerConfig+Private.h"
@@ -165,6 +166,14 @@
     return session;
 }
 
+- (void)assertCustomMetricKept:(BOOL)kept {
+    FTTrackerEventDBTool *db = FTTrackerEventDBTool.sharedManager;
+    NSInteger before = [db getDatasCountWithType:FT_DATA_TYPE_METRIC];
+    [FTMetrics.sharedInstance addMetricCount:@"remote_sample" fieldName:@"n"];
+    [FTSDKAgent.sharedInstance syncProcess];
+    XCTAssertEqual([db getDatasCountWithType:FT_DATA_TYPE_METRIC], before + (kept ? 1 : 0));
+}
+
 - (void)testShutdownCancelsOnlyRemoteTaskAndIgnoresLateReplies {
     FTRemoteConfigManager *manager = FTRemoteConfigManager.sharedInstance;
     [NSUserDefaults.standardUserDefaults setObject:@{FT_R_SYNC_PAGE_SIZE:@12} forKey:@"FT_REMOTE_CONFIG"];
@@ -195,19 +204,23 @@
 
     FTRemoteTestSession *next = [self startWithControlledTransport];
     [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
-    [fetch deliverPageSize:91];
+    [fetch deliverContent:@{FT_R_SYNC_PAGE_SIZE:@91, @"metricsSamplingRate":@0}];
     fetch.reply(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]);
     XCTAssertEqual(calls, 0u);
     XCTAssertTrue(manager.isFetching);
     XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @12);
+    XCTAssertNil(manager.lastRemoteModel.metricsSamplingRate);
+    [self assertCustomMetricKept:YES];
     XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][FT_R_SYNC_PAGE_SIZE], @12);
     XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"FT_REMOTE_CONFIG_LAST_FETCHED_TIME"], @42);
-    [next.lastTask deliverPageSize:27];
+    [next.lastTask deliverContent:@{FT_R_SYNC_PAGE_SIZE:@27, @"metricsSamplingRate":@0}];
     XCTAssertFalse(manager.isFetching);
     XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @27);
     XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][FT_R_SYNC_PAGE_SIZE], @27);
-    [fetch deliverPageSize:90];
+    [fetch deliverContent:@{FT_R_SYNC_PAGE_SIZE:@90, @"metricsSamplingRate":@100}];
     XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @27);
+    XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][@"metricsSamplingRate"], @0);
+    [self assertCustomMetricKept:NO];
 }
 
 - (void)testRestartInsideRemoteCompletionDiscardsOldResult {
@@ -221,12 +234,15 @@
         next = [self startWithControlledTransport];
         [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
         model.syncPageSize = @88;
+        model.metricsSamplingRate = @0;
         return model;
     }];
     [old.lastTask deliverPageSize:17];
     XCTAssertTrue(next.lastTask.resumed);
     XCTAssertTrue(manager.isFetching);
     XCTAssertNil(manager.lastRemoteModel.syncPageSize);
+    XCTAssertNil(manager.lastRemoteModel.metricsSamplingRate);
+    [self assertCustomMetricKept:YES];
     XCTAssertNil([manager getLastFetchedRemoteConfig]);
     XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"FT_REMOTE_CONFIG_LAST_FETCHED_TIME"], @42);
     [next.lastTask deliverPageSize:32];
@@ -720,6 +736,101 @@
     }
 }
 #endif
+
+- (void)testMetricsSamplingPercentValidationAndRoundTrip {
+    NSString *key = @"metricsSamplingRate";
+    for (NSNumber *value in @[@0, @0.125, @1, @12.5, @100]) {
+        FTRemoteConfigModel *model = [[FTRemoteConfigModel alloc] initWithDict:@{key:value}];
+        FTRemoteConfigModel *copy = [model copy];
+        XCTAssertEqualObjects(copy.metricsSamplingRate, value);
+        XCTAssertEqualObjects(copy.toDictionary[key], value);
+    }
+    FTRemoteConfigModel *previous = [[FTRemoteConfigModel alloc] initWithDict:@{key:@12.5}];
+    for (id invalid in @[@NO, @YES, @"0", NSNull.null, @(-DBL_MIN), @100.0000001, @(NAN), @(INFINITY), @(-INFINITY)]) {
+        FTRemoteConfigModel *model = [[FTRemoteConfigModel alloc] initWithDict:@{key:invalid}];
+        XCTAssertNil(model.toDictionary[key]);
+        XCTAssertNil([model modelByNormalizingSamplingWithPreviousModel:nil includeRawContext:YES].metricsSamplingRate);
+        XCTAssertEqualObjects([model modelByNormalizingSamplingWithPreviousModel:previous includeRawContext:YES].metricsSamplingRate, @12.5);
+    }
+    FTRemoteConfigModel *alias = [[FTRemoteConfigModel alloc] initWithDict:@{@"metricsSampleRate":@1}];
+    XCTAssertNil(alias.metricsSamplingRate);
+    FTRemoteConfigModel *override = [previous copy];
+    override.metricsSamplingRate = @NO;
+    XCTAssertEqualObjects([override modelByNormalizingSamplingWithPreviousModel:previous includeRawContext:NO].metricsSamplingRate, @12.5);
+    override.metricsSamplingRate = nil;
+    XCTAssertNil([override modelByNormalizingSamplingWithPreviousModel:previous includeRawContext:NO].metricsSamplingRate);
+}
+
+- (void)testMetricsSamplingCacheRequiresRemoteConfigurationAndValidValue {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:@{@"metricsSamplingRate":@0} forKey:@"FT_REMOTE_CONFIG"];
+    FTSDKConfig *config = [[FTSDKConfig alloc] initWithDatakitUrl:@"https://example.invalid"];
+    config.autoSync = NO;
+    config.remoteConfiguration = NO;
+    [FTSDKAgent startWithConfigOptions:config];
+    [self assertCustomMetricKept:YES];
+    [FTSDKAgent shutDown];
+
+    config.remoteConfiguration = YES;
+    [FTSDKAgent startWithConfigOptions:config];
+    [self assertCustomMetricKept:NO];
+    NSInteger before = [FTTrackerEventDBTool.sharedManager getDatasCountWithType:FT_DATA_TYPE_METRIC];
+    [FTMetrics.sharedInstance addMetricCount:@"override" fieldName:@"n" samplingRate:100];
+    [FTSDKAgent.sharedInstance syncProcess];
+    XCTAssertEqual([FTTrackerEventDBTool.sharedManager getDatasCountWithType:FT_DATA_TYPE_METRIC], before + 1);
+    [FTSDKAgent shutDown];
+
+    [defaults setObject:@{@"metricsSamplingRate":@NO} forKey:@"FT_REMOTE_CONFIG"];
+    [FTSDKAgent startWithConfigOptions:config];
+    XCTAssertNil(FTRemoteConfigManager.sharedInstance.lastRemoteModel.metricsSamplingRate);
+    [self assertCustomMetricKept:YES];
+}
+
+- (void)testMetricsSamplingCallbackCacheFailureAndDeletion {
+    FTRemoteConfigManager *manager = FTRemoteConfigManager.sharedInstance;
+    FTRemoteTestSession *session = [self startWithControlledTransport];
+    [self assertCustomMetricKept:YES];
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:^FTRemoteConfigModel *(BOOL ok, NSError *error, FTRemoteConfigModel *model, NSDictionary *raw) {
+        XCTAssertTrue(ok);
+        XCTAssertEqualObjects(raw[@"metricsSamplingRate"], @12.5);
+        XCTAssertEqualObjects(model.metricsSamplingRate, @12.5);
+        model.metricsSamplingRate = @0;
+        return model;
+    }];
+    [session.lastTask deliverContent:@{@"metricsSamplingRate":@12.5}];
+    XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][@"metricsSamplingRate"], @0);
+    [self assertCustomMetricKept:NO];
+
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    session.lastTask.reply(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
+    [self assertCustomMetricKept:NO];
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [session.lastTask deliverContent:@{@"metricsSamplingRate":@"100"}];
+    XCTAssertEqualObjects([manager getLastFetchedRemoteConfig][@"metricsSamplingRate"], @0);
+    [FTSDKAgent shutDown];
+    session = [self startWithControlledTransport];
+    [self assertCustomMetricKept:NO];
+
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [session.lastTask deliverContent:@{@"other":@1}];
+    NSDictionary *cache = [manager getLastFetchedRemoteConfig];
+    XCTAssertEqualObjects(cache[@"other"], @1);
+    XCTAssertNil(cache[@"metricsSamplingRate"]);
+    XCTAssertNil(manager.lastRemoteModel.metricsSamplingRate);
+    [self assertCustomMetricKept:NO];
+    [FTSDKAgent shutDown];
+    session = [self startWithControlledTransport];
+    [self assertCustomMetricKept:YES];
+
+    FTMetricsConfig *local = [FTMetricsConfig new];
+    local.metricsSamplingRate = 0;
+    [FTSDKAgent.sharedInstance startMetricsWithConfigOptions:local];
+    [self assertCustomMetricKept:NO];
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [session.lastTask deliverContent:@{@"metricsSamplingRate":@100}];
+    [FTSDKAgent.sharedInstance startMetricsWithConfigOptions:local];
+    [self assertCustomMetricKept:YES];
+}
 
 - (void)testSamplingRateHotUpdateCacheInvalidUpdateAndDeletion{
     FTRemoteConfigManager *manager = [FTRemoteConfigManager sharedInstance];
