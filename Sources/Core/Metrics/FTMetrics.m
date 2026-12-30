@@ -14,6 +14,7 @@
 //
 
 #import "FTMetrics+Private.h"
+#import "FTBaseInfoHandler.h"
 #import "FTConstants.h"
 #import "FTPresetProperty.h"
 #import <time.h>
@@ -55,16 +56,35 @@ static char FTMetricQueueKey;
     __weak id<FTMetricsDataWriteProtocol> _writer;
     dispatch_queue_t _queue;
     int64_t _lastAutomaticTime;
+    float _localSamplingRate;
+    NSNumber *_remoteSamplingRate;
 }
 
 - (instancetype)initWithWriter:(id<FTMetricsDataWriteProtocol>)writer {
     if ((self = [super init])) {
         _writer = writer;
         _linkKeys = @[];
+        _localSamplingRate = 100.0f;
         _queue = dispatch_queue_create("com.ft.metrics", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(_queue, &FTMetricQueueKey, (__bridge void *)self, NULL);
     }
     return self;
+}
+
+- (void)configureWithConfig:(FTMetricsConfig *)config {
+    NSArray *keys = FTMetricLinkKeys(config.rumLinkKeys);
+    float rate = config ? config.metricsSamplingRate : 100.0f;
+    @synchronized (self) {
+        _linkKeys = keys;
+        _localSamplingRate = rate;
+    }
+}
+
+- (void)updateRemoteSamplingRate:(NSNumber *)rate {
+    if (!rate) return;
+    @synchronized (self) {
+        _remoteSamplingRate = rate;
+    }
 }
 
 - (void)setLinkKeys:(NSArray *)linkKeys {
@@ -106,13 +126,22 @@ static char FTMetricQueueKey;
 }
 
 - (void)writeCustom:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields
-               time:(int64_t)time keys:(NSArray *)keys historical:(BOOL)historical {
+               time:(int64_t)time keys:(NSArray *)keys historical:(BOOL)historical
+       samplingRate:(NSNumber *)samplingRate {
     @try {
         if (dispatch_get_specific(&FTMetricQueueKey)) return; // A modifier called back into Metrics.
+        NSArray *selected;
+        float rate;
+        @synchronized (self) {
+            selected = _linkKeys;
+            NSNumber *override = samplingRate ?: _remoteSamplingRate;
+            rate = override ? override.floatValue : _localSamplingRate;
+        }
+        if (rate != 100.0f && ![FTBaseInfoHandler randomSamplingWithRate:rate]) return;
         if (!FTMetricString(name) || [name hasPrefix:@"#"] || [name isEqualToString:@"rum_metrics"] ||
             (tags && ![tags isKindOfClass:NSDictionary.class]) ||
             !FTMetricFieldsAreValid(fields) || time <= 0) return;
-        NSArray *selected = keys ? FTMetricLinkKeys(keys) : self.linkKeys;
+        if (keys) selected = FTMetricLinkKeys(keys);
         NSMutableDictionary *business = [NSMutableDictionary dictionary];
         for (NSString *key in tags) {
             if (!FTMetricString(key) || !FTMetricString(tags[key])) return;
@@ -204,6 +233,10 @@ static char FTMetricQueueKey;
     [self addMetricCount:name fieldName:field tags:nil rumLinkKeys:nil];
 }
 
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field samplingRate:(float)rate {
+    [self addMetricCount:name fieldName:field tags:nil rumLinkKeys:nil samplingRate:rate];
+}
+
 - (void)addMetricCount:(NSString *)name fieldName:(NSString *)field tags:(NSDictionary *)tags {
     [self addMetricCount:name fieldName:field tags:tags rumLinkKeys:nil];
 }
@@ -211,6 +244,13 @@ static char FTMetricQueueKey;
 - (void)addMetricCount:(NSString *)name fieldName:(NSString *)field
                   tags:(NSDictionary *)tags rumLinkKeys:(NSArray *)keys {
     if (FTMetricString(field)) [self addMetric:name tags:tags fields:@{field:@1LL} rumLinkKeys:keys];
+}
+
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field
+                  tags:(NSDictionary *)tags rumLinkKeys:(NSArray *)keys samplingRate:(float)rate {
+    if (FTMetricString(field)) {
+        [self addMetric:name tags:tags fields:@{field:@1LL} rumLinkKeys:keys samplingRate:rate];
+    }
 }
 
 - (void)addMetricCount:(NSString *)name fieldName:(NSString *)field timestamp:(int64_t)time {
@@ -227,15 +267,34 @@ static char FTMetricQueueKey;
     if (FTMetricString(field)) [self addMetric:name tags:tags fields:@{field:@1LL} timestamp:time rumLinkKeys:keys];
 }
 
+- (void)addMetricCount:(NSString *)name fieldName:(NSString *)field tags:(NSDictionary *)tags
+             timestamp:(int64_t)time rumLinkKeys:(NSArray *)keys samplingRate:(float)rate {
+    if (FTMetricString(field)) {
+        [self addMetric:name tags:tags fields:@{field:@1LL} timestamp:time rumLinkKeys:keys samplingRate:rate];
+    }
+}
+
 - (void)addMetric:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields {
     [self addMetric:name tags:tags fields:fields rumLinkKeys:nil];
+}
+
+- (void)addMetric:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields
+     samplingRate:(float)rate {
+    [self addMetric:name tags:tags fields:fields rumLinkKeys:nil samplingRate:rate];
 }
 
 - (void)addMetric:(NSString *)name tags:(NSDictionary *)tags
            fields:(NSDictionary *)fields rumLinkKeys:(NSArray *)keys {
     FTSDKMetricPointWriter *writer = self.writer;
-    int64_t time = [writer automaticTime];
-    [writer writeCustom:name tags:tags fields:fields time:time keys:keys historical:NO];
+    [writer writeCustom:name tags:tags fields:fields time:[writer automaticTime]
+                   keys:keys historical:NO samplingRate:nil];
+}
+
+- (void)addMetric:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields
+      rumLinkKeys:(NSArray *)keys samplingRate:(float)rate {
+    FTSDKMetricPointWriter *writer = self.writer;
+    [writer writeCustom:name tags:tags fields:fields time:[writer automaticTime]
+                   keys:keys historical:NO samplingRate:@(rate)];
 }
 
 - (void)addMetric:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields timestamp:(int64_t)time {
@@ -244,7 +303,12 @@ static char FTMetricQueueKey;
 
 - (void)addMetric:(NSString *)name tags:(NSDictionary *)tags
            fields:(NSDictionary *)fields timestamp:(int64_t)time rumLinkKeys:(NSArray *)keys {
-    [self.writer writeCustom:name tags:tags fields:fields time:time keys:keys historical:YES];
+    [self.writer writeCustom:name tags:tags fields:fields time:time keys:keys historical:YES samplingRate:nil];
+}
+
+- (void)addMetric:(NSString *)name tags:(NSDictionary *)tags fields:(NSDictionary *)fields
+        timestamp:(int64_t)time rumLinkKeys:(NSArray *)keys samplingRate:(float)rate {
+    [self.writer writeCustom:name tags:tags fields:fields time:time keys:keys historical:YES samplingRate:@(rate)];
 }
 
 @end

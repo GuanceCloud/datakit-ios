@@ -1341,6 +1341,118 @@ static int FTCountChannelScans(unsigned event, void *context, void *statement, v
     XCTAssertEqual([FTTrackerEventDBTool.sharedManager getDatasCount], 0);
 }
 
+- (void)testCustomMetricSamplingOverridesApplyToOneWholePoint {
+    [self startMetricTestSDK];
+    FTMetricsConfig *config = [FTMetricsConfig new];
+    XCTAssertEqual(config.metricsSamplingRate, 100.0f);
+    config.metricsSamplingRate = 0;
+    config.rumLinkKeys = @[@"app_id"];
+    [[FTSDKAgent sharedInstance] startMetricsWithConfigOptions:config];
+    config.metricsSamplingRate = 100;
+    config.rumLinkKeys = @[];
+
+    FTRumConfig *rum = [[FTRumConfig alloc] initWithAppid:@"sample"];
+    rum.sessionSamplingRate = 0;
+    rum.sessionOnErrorSamplingRate = 0;
+    [[FTSDKAgent sharedInstance] startRumWithConfigOptions:rum];
+    FTMetrics *metrics = FTMetrics.sharedInstance;
+    NSDictionary *fields = @{@"count":@3, @"latency":@42.5};
+    [metrics addMetric:@"drop" tags:nil fields:fields];
+    [metrics addMetric:@"keep" tags:nil fields:fields timestamp:123 rumLinkKeys:nil samplingRate:100];
+    [metrics addMetricCount:@"keep" fieldName:@"n" tags:@{@"result":@"ok"}
+                  timestamp:124 rumLinkKeys:@[] samplingRate:100];
+    [metrics addMetricCount:@"drop" fieldName:@"n"];
+    [metrics addMetricCount:@"keep" fieldName:@"n" samplingRate:100];
+
+    [[FTSDKAgent sharedInstance] startMetricsWithConfigOptions:config];
+    [metrics addMetricCount:@"drop" fieldName:@"n" tags:nil rumLinkKeys:nil samplingRate:0];
+    [metrics addMetric:@"drop" tags:nil fields:fields samplingRate:0];
+    [metrics addMetric:@"keep" tags:nil fields:fields timestamp:125];
+    NSArray<FTRecordModel *> *rows = [self metricTestRecords];
+    XCTAssertEqual(rows.count, 4u);
+    if (rows.count != 4) return;
+    XCTAssertEqualObjects(rows[0].data, @"keep,app_id=sample count=3i,latency=42.5 123");
+    XCTAssertEqualObjects(rows[1].data, @"keep,result=ok n=1i 124");
+    XCTAssertEqualObjects(rows[2].data, ([NSString stringWithFormat:@"keep,app_id=sample n=1i %lld", rows[2].tm]));
+    XCTAssertEqualObjects(rows[3].data, @"keep count=3i,latency=42.5 125");
+}
+
+- (void)testRemoteSamplingSurvivesLocalChangesAndPreservesLinkKeys {
+    [self startMetricTestSDK];
+    FTMetrics *metrics = FTMetrics.sharedInstance;
+    FTMetricsConfig *config = [FTMetricsConfig new];
+    config.metricsSamplingRate = 0;
+    [[FTSDKAgent sharedInstance] startMetricsWithConfigOptions:config];
+    [metrics.writer updateRemoteSamplingRate:@100];
+    [metrics addMetric:@"sample" tags:nil fields:@{@"n":@3, @"fps":@60} timestamp:123];
+    [metrics addMetricCount:@"drop" fieldName:@"n" samplingRate:0];
+
+    [metrics.writer updateRemoteSamplingRate:@0];
+    FTRumConfig *rum = [[FTRumConfig alloc] initWithAppid:@"sample"];
+    rum.sessionSamplingRate = 0;
+    rum.sessionOnErrorSamplingRate = 0;
+    [[FTSDKAgent sharedInstance] startRumWithConfigOptions:rum];
+    config.metricsSamplingRate = 100;
+    config.rumLinkKeys = @[@"app_id", @"device_uuid"];
+    [[FTSDKAgent sharedInstance] startMetricsWithConfigOptions:config];
+    [metrics addMetric:@"drop" tags:nil fields:@{@"n":@3, @"fps":@60} timestamp:124];
+    [metrics addMetricCount:@"live" fieldName:@"n" samplingRate:100];
+    [metrics addMetricCount:@"historical" fieldName:@"n" tags:nil timestamp:125 rumLinkKeys:nil samplingRate:100];
+    NSArray<FTRecordModel *> *rows = [self metricTestRecords];
+    XCTAssertEqual(rows.count, 3u);
+    if (rows.count != 3) return;
+    NSString *device = [FTPresetProperty.sharedInstance metricTagsIncludingDevice:YES user:NO][@"device_uuid"];
+    XCTAssertGreaterThan(device.length, 0u);
+    XCTAssertEqualObjects(rows[0].data, @"sample fps=60i,n=3i 123");
+    XCTAssertEqualObjects(rows[1].data, ([NSString stringWithFormat:@"live,app_id=sample,device_uuid=%@ n=1i %lld", device, rows[1].tm]));
+    XCTAssertEqualObjects(rows[2].data, @"historical,app_id=sample n=1i 125");
+}
+
+- (void)testInvalidCustomSamplingRatesAndRestart {
+    [self startMetricTestSDK];
+    FTMetrics *metrics = FTMetrics.sharedInstance;
+    FTMetricsConfig *config = [FTMetricsConfig new];
+    config.metricsSamplingRate = 0.125f;
+    for (NSNumber *invalid in @[@(-1), @101, @(NAN), @(INFINITY), @(-INFINITY)]) {
+        config.metricsSamplingRate = invalid.floatValue;
+        XCTAssertEqual(config.metricsSamplingRate, 0.125f);
+        [metrics addMetricCount:@"invalid" fieldName:@"n" samplingRate:invalid.floatValue];
+    }
+    config.metricsSamplingRate = 0;
+    [[FTSDKAgent sharedInstance] startMetricsWithConfigOptions:config];
+    [metrics addMetric:@"drop" tags:nil fields:@{@"n":@1} timestamp:123];
+    XCTAssertEqual([self metricTestRecords].count, 0u);
+    [FTSDKAgent shutDown];
+    [self startMetricTestSDK];
+    [metrics addMetric:@"default" tags:nil fields:@{@"n":@2} timestamp:124];
+    NSArray<FTRecordModel *> *rows = [self metricTestRecords];
+    XCTAssertEqual(rows.count, 1u);
+    XCTAssertEqualObjects(rows.firstObject.data, @"default n=2i 124");
+}
+
+- (void)testZeroCustomSamplingKeepsAutomaticLaunchMetrics {
+    [self startMetricTestSDK];
+    FTMetricsConfig *config = [FTMetricsConfig new];
+    config.metricsSamplingRate = 0;
+    [[FTSDKAgent sharedInstance] startMetricsWithConfigOptions:config];
+    FTRumConfig *rum = [[FTRumConfig alloc] initWithAppid:@"sample"];
+    rum.sessionSamplingRate = 0;
+    rum.sessionOnErrorSamplingRate = 0;
+    rum.enableTraceUserAction = YES;
+    rum.rumMetrics = FTRumMetricActive;
+    [[FTSDKAgent sharedInstance] startRumWithConfigOptions:rum];
+    [[FTSDKAgent sharedInstance] syncProcess];
+    [[FTTrackerEventDBTool sharedManager] deleteAllDatas];
+    [FTMetrics.sharedInstance addMetricCount:@"custom" fieldName:@"launch"];
+    id<FTAppLaunchDataDelegate> tracker = (id)[FTAutoTrackHandler sharedInstance];
+    [tracker ftAppColdStart:[NSDate dateWithTimeIntervalSince1970:1797811200]
+                  duration:@320 isPreWarming:NO fields:@{}];
+    NSArray<FTRecordModel *> *rows = [self metricTestRecords];
+    XCTAssertEqual(rows.count, 1u);
+    XCTAssertTrue([rows.firstObject.data hasPrefix:@"rum_metrics,"]);
+    XCTAssertTrue([rows.firstObject.data hasSuffix:@" launch=1i 1797811200000000000"]);
+}
+
 - (void)testMetricsRejectInvalidPoints {
     [self startMetricTestSDK];
     FTMetrics *metrics = [FTMetrics sharedInstance];

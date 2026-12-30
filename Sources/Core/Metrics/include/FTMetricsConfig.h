@@ -18,6 +18,12 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface FTMetricsConfig : NSObject
+/// Percentage of custom metric points to keep, from 0 to 100. Defaults to 100.
+/// Fractional values are supported. Invalid values leave the previous setting unchanged.
+/// A remote metricsSamplingRate overrides this local value. A per-call rate takes priority.
+/// Automatic RUM metrics are independent of these settings.
+@property (nonatomic, assign) float metricsSamplingRate;
+
 /// Defaults to empty. Supported keys are app_id, version and device_uuid.
 @property (nonatomic, copy) NSArray<NSString *> *rumLinkKeys;
 @end

@@ -14,10 +14,20 @@
 //
 
 #import "FTMetricsConfig.h"
+#import "FTBaseInfoHandler.h"
 
 @implementation FTMetricsConfig
 - (instancetype)init {
-    if ((self = [super init])) _rumLinkKeys = @[];
+    if ((self = [super init])) {
+        _rumLinkKeys = @[];
+        _metricsSamplingRate = 100.0f;
+    }
     return self;
+}
+
+- (void)setMetricsSamplingRate:(float)metricsSamplingRate {
+    if ([FTBaseInfoHandler isValidSamplingRate:metricsSamplingRate]) {
+        _metricsSamplingRate = metricsSamplingRate;
+    }
 }
 @end

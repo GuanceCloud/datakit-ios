@@ -1,3 +1,9 @@
+# Unreleased
+
+1. Set `FTMetricsConfig.metricsSamplingRate` to sample custom metrics (default 100%). When remote configuration is enabled, cached and live `metricsSamplingRate` values override that default. Pass `samplingRate:` to `addMetric` or `addMetricCount` to override both for one point. All fields are sampled together, counts retain their original values, and automatic RUM metrics are unaffected.
+
+---
+
 # 1.6.11-beta.1
 
 1. Fixed an issue where RUM could incorrectly report that new Views and errors had Replay data after Session Replay was shut down independently of the SDK.

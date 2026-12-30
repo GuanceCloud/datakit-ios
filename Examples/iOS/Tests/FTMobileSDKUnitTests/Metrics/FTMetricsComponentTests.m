@@ -62,6 +62,44 @@
     }
 }
 
+- (void)testCustomSamplingIsDecidedBeforeQueueingAndNeverAppliedToRum {
+    FTMetricsTestSink *sink = [FTMetricsTestSink new];
+    sink.points = [NSMutableArray array];
+    FTSDKMetricPointWriter *producer = [[FTSDKMetricPointWriter alloc] initWithWriter:sink];
+    FTMetrics *metrics = FTMetrics.sharedInstance;
+    FTSDKMetricPointWriter *previous = metrics.writer;
+    metrics.writer = producer;
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    [producer afterPendingWrites:^{
+        dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    }];
+    @try {
+        FTMetricsConfig *config = [FTMetricsConfig new];
+        NSDictionary *fields = @{@"count":@3, @"latency":@42.5};
+        [metrics addMetric:@"keep" tags:nil fields:fields timestamp:123];
+        config.metricsSamplingRate = 0;
+        [producer configureWithConfig:config];
+        [metrics addMetric:@"drop" tags:nil fields:fields timestamp:124];
+        [producer updateRemoteSamplingRate:@100];
+        [metrics addMetric:@"remote" tags:nil fields:fields timestamp:125];
+        [metrics addMetricCount:@"drop" fieldName:@"n" samplingRate:0];
+        [producer updateRemoteSamplingRate:@0];
+        config.metricsSamplingRate = 100;
+        [producer configureWithConfig:config];
+        [producer updateRemoteSamplingRate:nil];
+        [metrics addMetricCount:@"drop" fieldName:@"n"];
+        [metrics addMetric:@"override" tags:nil fields:fields rumLinkKeys:@[] samplingRate:100];
+        [producer writeRumFields:@{@"crash":@1} tags:@{@"app_id":@"app", @"platform":@"ios"} time:125];
+    } @finally {
+        dispatch_semaphore_signal(gate);
+        [producer syncProcess];
+        metrics.writer = previous;
+    }
+    XCTAssertEqualObjects([sink.points valueForKey:@"name"], (@[@"keep", @"remote", @"override", @"rum_metrics"]));
+    NSDictionary *expected = @{@"count":@3, @"latency":@42.5};
+    XCTAssertEqualObjects([sink.points valueForKey:@"fields"], (@[expected, expected, expected, @{@"crash":@1}]));
+}
+
 - (void)testProducerDoesNotOwnItsDestination {
     __weak FTMetricsTestSink *weakSink;
     FTSDKMetricPointWriter *producer;
