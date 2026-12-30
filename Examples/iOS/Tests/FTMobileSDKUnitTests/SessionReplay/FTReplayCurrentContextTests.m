@@ -491,6 +491,9 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
 
     XCTAssertFalse([uploader flushWithEvent:events parameters:@{}].success);
     XCTAssertEqualObjects(uploader.sentGroups, (@[first, second]));
+    // Simulate eviction of transient caches between attempts.
+    id progress = [uploader valueForKey:@"acceptedSegmentGroups"];
+    if ([progress isKindOfClass:NSCache.class]) [progress removeAllObjects];
     XCTAssertTrue([uploader flushWithEvent:events parameters:@{}].success);
     XCTAssertEqualObjects(uploader.sentGroups, (@[first, second, second, third]));
 }

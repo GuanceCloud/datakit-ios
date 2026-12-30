@@ -45,7 +45,7 @@
 
 static NSString * const FTReplayAssetsTagsKey = @"tags";
 
-@interface FTFeatureUpload()<NSCacheDelegate>{
+@interface FTFeatureUpload(){
     pthread_rwlock_t _readWorkLock;
     pthread_rwlock_t _uploadWorkLock;
 }
@@ -63,9 +63,12 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
 @property (nonatomic, copy) NSString *featureName;
 @property (nonatomic, strong) FTUploadStatus *lastUploadStatus;
 @property (atomic, assign) BOOL cancelled;
-// A failed file stays in the queue. Remember accepted groups on this uploader.
+// The serial upload queue owns retry progress until each file succeeds.
 @property (nonatomic, copy) NSString *uploadingFileKey;
-@property (nonatomic, strong) NSCache<NSString *, NSNumber *> *acceptedSegmentGroups;
+// Files should contain one view ID each. If a file contains several, this safeguard
+// prevents retries from resending groups that the server has already accepted.
+// Remove this tracking once a single request can carry multiple view IDs.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *acceptedSegmentGroups;
 
 @end
 @implementation FTFeatureUpload
@@ -275,7 +278,7 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
         return [FTUploadStatus successStatus];
     }
     NSString *fileKey = self.uploadingFileKey;
-    NSUInteger start = fileKey ? [[self.acceptedSegmentGroups objectForKey:fileKey] unsignedIntegerValue] : 0;
+    NSUInteger start = fileKey ? self.acceptedSegmentGroups[fileKey].unsignedIntegerValue : 0;
     for (NSUInteger index = start; index < groups.count; index++) {
         if (self.cancelled) return [FTUploadStatus statusWithHTTPResponse:nil error:nil previousStatus:nil];
         [request prepareSegment:groups[index] parameters:parameters];
@@ -284,10 +287,9 @@ static NSString * const FTReplayAssetsTagsKey = @"tags";
         [request.classSerialGenerator increaseRequestSerialNumber];
         if (groups.count > 1 && fileKey) {
             if (!self.acceptedSegmentGroups) {
-                self.acceptedSegmentGroups = [NSCache new];
-                self.acceptedSegmentGroups.countLimit = 16;
+                self.acceptedSegmentGroups = [NSMutableDictionary new];
             }
-            [self.acceptedSegmentGroups setObject:@(index + 1) forKey:fileKey];
+            self.acceptedSegmentGroups[fileKey] = @(index + 1);
         }
     }
     return [FTUploadStatus successStatus];
