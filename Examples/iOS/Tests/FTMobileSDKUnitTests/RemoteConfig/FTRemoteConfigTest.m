@@ -820,6 +820,8 @@
     XCTAssertEqual([FTTrackerEventDBTool.sharedManager getDatasCountWithType:FT_DATA_TYPE_METRIC], before + 1);
     [FTSDKAgent shutDown];
 
+    // UserDefaults can retain the numeric @0 when it compares equal to @NO.
+    [defaults removeObjectForKey:@"FT_REMOTE_CONFIG"];
     [defaults setObject:@{@"metricsSamplingRate":@NO} forKey:@"FT_REMOTE_CONFIG"];
     [FTSDKAgent startWithConfigOptions:config];
     XCTAssertNil(FTRemoteConfigManager.sharedInstance.lastRemoteModel.metricsSamplingRate);
