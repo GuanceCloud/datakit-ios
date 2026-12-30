@@ -1,3 +1,17 @@
+# 1.6.11
+
+1. Added `FTMetrics` for custom counters and numeric metrics, with optional timestamps, RUM context linking, and configurable sampling. Use `FTRumConfig.rumMetrics` to enable automatic stability, activity, and performance metrics independently of RUM session sampling and custom metric sampling. Both metric types support filtering via the `metric` key in `FTSDKConfig.dataFilters`.
+2. Added `+[FTSDKAgent isInitialized]` to check whether the SDK is initialized in the current process.
+3. Added `startRecordingImmediately` (enabled by default), `startRecording`, and `stopRecording` to control native Session Replay capture. Pausing capture leaves external recorders and uploads running.
+4. Added `shutDown` to stop Session Replay independently of the main SDK. Use `clearAllSessionReplayData` or `clearAllSessionReplayDataWithCompletion:` to delete local Replay data.
+5. Fixed Session Replay ignoring remote sampling settings when both local rates were zero.
+6. Fixed Session Replay retries resending previously accepted View groups or blocking later uploads on invalid segments. Improved image deduplication and recovery of error-sampled recordings.
+7. Fixed SwiftUI capture in iOS apps using CocoaPods with `FTSessionReplayConfig.enableSwiftUI` enabled. Fixed compatibility issues when an iOS app and its extensions share a dynamic SDK framework.
+8. On macOS, the SDK now waits up to 50 ms for pending log writes during normal app termination. Fixed an issue where AppKit window events could interfere with manual View tracking after the SDK restarted with automatic View tracking disabled.
+9. Fixed a potential out-of-bounds write when capturing crash snapshots in processes with more than 100 threads. For ANRs in processes with more than 70 threads, the SDK now skips all-thread stack capture and uses the main thread stack when available.
+
+---
+
 # 1.6.11-beta.1
 
 1. Added custom metric sampling via `FTMetricsConfig.metricsSamplingRate` (default 100%). When remote configuration is enabled, cached and live rates override the local setting. Pass `samplingRate:` to `addMetric` or `addMetricCount` to override both for one point. The SDK samples all fields together, preserves count values, and leaves automatic RUM metrics unaffected.
