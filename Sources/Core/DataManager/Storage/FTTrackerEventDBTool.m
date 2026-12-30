@@ -43,7 +43,7 @@ static NSMutableArray<dispatch_block_t> *pendingLifecycle;
     }
 }
 
-// Never wait for SQLite on lifecycle callbacks. A synchronous caller can also
+// Submit without waiting for SQLite. A synchronous caller can also
 // run this work if all GCD workers are already waiting to access storage.
 + (void)enqueueStorageOperation:(dispatch_block_t)operation {
     @synchronized (self) {
@@ -56,18 +56,33 @@ static NSMutableArray<dispatch_block_t> *pendingLifecycle;
     });
 }
 
+// Called only on storageQueue. Each pending operation belongs to exactly one drain.
++ (void)drainPendingLifecycle {
+    NSArray *pending;
+    @synchronized (self) {
+        pending = pendingLifecycle;
+        pendingLifecycle = nil;
+    }
+    for (dispatch_block_t work in pending) work();
+}
+
+#if TARGET_OS_OSX
++ (void)waitForLifecycleWritesUntil:(dispatch_time_t)deadline {
+    if (dispatch_get_specific(&storageQueue)) return;
+    // Direct submission lets GCD boost earlier serial work while the caller waits.
+    dispatch_block_t drain = dispatch_block_create(0, ^{ [self drainPendingLifecycle]; });
+    dispatch_async(storageQueue, drain);
+    dispatch_block_wait(drain, deadline);
+}
+#endif
+
 + (void)performStorageOperation:(dispatch_block_t)operation {
     if (dispatch_get_specific(&storageQueue)) {
         operation();
         return;
     }
     dispatch_sync(storageQueue, ^{
-        NSArray *pending;
-        @synchronized (self) {
-            pending = pendingLifecycle;
-            pendingLifecycle = nil;
-        }
-        for (dispatch_block_t work in pending) work();
+        [self drainPendingLifecycle];
         operation();
     });
 }

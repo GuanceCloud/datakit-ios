@@ -41,6 +41,10 @@ enum {
 + (nullable FTTrackerEventDBTool *)sharedManager;
 /// Submit lifecycle work without opening SQLite or waiting for disk I/O on the caller.
 + (void)enqueueStorageOperation:(dispatch_block_t)operation;
+#if TARGET_OS_OSX
+/// AppKit termination only. Expiry leaves queued writes intact.
++ (void)waitForLifecycleWritesUntil:(dispatch_time_t)deadline;
+#endif
 /// Keep a cache policy decision and its SQL together, after earlier lifecycle work.
 + (void)performStorageOperation:(dispatch_block_t)operation;
 /// Singleton

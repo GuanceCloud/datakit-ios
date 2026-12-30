@@ -22,6 +22,8 @@
 #import "FTDateUtil.h"
 #import "FTRecordModel.h"
 #import "FTTrackDataManager.h"
+#import "FTAppLifeCycle.h"
+#import "FTDBDataCachePolicy.h"
 #import "FTTrackerEventDBTool.h"
 #import "FTConstants.h"
 #import "FTMobileAgent+Private.h"
@@ -61,6 +63,144 @@
 - (NSString *)getLastHasReplayViewID { return nil; }
 - (NSString *)getLastViewName { return nil; }
 - (void)bindSRInfo:(NSDictionary *)info containerViewID:(NSString *)viewID {}
+@end
+
+@interface FTDBDataCachePolicy (TerminationTests)
+- (NSArray *)drainLogCacheThrough:(uint64_t)sequence;
+- (BOOL)persistLogCacheThrough:(uint64_t)sequence;
+@end
+
+@interface FTMacTerminationPolicy : FTDBDataCachePolicy
+@property (nonatomic, copy) dispatch_block_t afterDrain;
+@property (atomic) uint64_t committedAt;
+@property (atomic) BOOL wroteOnMainThread;
+@end
+
+@implementation FTMacTerminationPolicy
+- (NSArray *)drainLogCacheThrough:(uint64_t)sequence {
+    NSArray *logs = [super drainLogCacheThrough:sequence];
+    if (logs.count && self.afterDrain) self.afterDrain();
+    return logs;
+}
+- (BOOL)persistLogCacheThrough:(uint64_t)sequence {
+    if (NSThread.isMainThread) self.wroteOnMainThread = YES;
+    BOOL inserted = [super persistLogCacheThrough:sequence];
+    if (inserted) self.committedAt = FTDateUtil.continuousTime;
+    return inserted;
+}
+@end
+
+@interface FTMacLogTerminationTests : XCTestCase
+@property (nonatomic, strong) FTMacTerminationPolicy *policy;
+@property (nonatomic, strong) id<FTStorageQuota> previousQuota;
+@property (nonatomic) long long timestamp;
+@property (nonatomic, strong) FTTrackDataManager *manager;
+@end
+
+@implementation FTMacLogTerminationTests
+- (void)setUp {
+    [super setUp];
+    [FTTrackerEventDBTool performStorageOperation:^{ self.previousQuota = FTTrackerEventDBTool.sharedManager.quota; }];
+    self.timestamp = FTDateUtil.systemTime;
+    self.manager = [FTTrackDataManager new];
+    self.policy = [FTMacTerminationPolicy new];
+    [self.policy setLogCacheLimitCount:INT_MAX discardNew:YES];
+    [self.manager setValue:self.policy forKey:@"dataCachePolicy"];
+    self.policy.callback = ^{ XCTFail(@"A lifecycle flush must not request an upload"); };
+    [FTTrackerEventDBTool performStorageOperation:^{}];
+}
+
+- (void)tearDown {
+    [FTTrackerEventDBTool performStorageOperation:^{
+        [self.policy close];
+        FTTrackerEventDBTool *db = FTTrackerEventDBTool.sharedManager;
+        [db deleteDatasWithType:FT_DATA_TYPE_LOGGING fromTime:self.timestamp toTime:self.timestamp];
+        db.quota = self.previousQuota;
+    }];
+    [super tearDown];
+}
+
+- (void)bufferLog {
+    FTRecordModel *log = [[FTRecordModel alloc] initWithSource:@"termination" op:FT_DATA_TYPE_LOGGING
+        tags:nil fields:@{@"message":@"test"} tm:self.timestamp];
+    [self.manager addTrackData:log type:FTAddDataLogging];
+}
+
+- (void)assertTerminationSkipsUnrelatedStorage {
+    XCTAssertTrue(NSThread.isMainThread);
+    XCTestExpectation *busy = [self expectationWithDescription:@"Unrelated operation owns storage"];
+    dispatch_semaphore_t resume = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [FTTrackerEventDBTool performStorageOperation:^{
+            [busy fulfill];
+            dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        }];
+    });
+    [self waitForExpectations:@[busy] timeout:1];
+    uint64_t start = FTDateUtil.continuousTime;
+    [(id<FTAppLifeCycleDelegate>)self.manager applicationWillTerminate];
+    uint64_t elapsed = FTDateUtil.continuousTime - start;
+    dispatch_semaphore_signal(resume);
+    XCTAssertLessThan(elapsed, 40 * NSEC_PER_MSEC);
+}
+
+- (void)testTerminationSkipsStorageWithoutLogs {
+    [self assertTerminationSkipsUnrelatedStorage];
+}
+
+- (void)testTerminationSkipsStorageAfterResignCommit {
+    [self bufferLog];
+    [(id<FTAppLifeCycleDelegate>)self.manager applicationWillResignActive];
+    [FTTrackerEventDBTool performStorageOperation:^{}];
+    XCTAssertGreaterThan(self.policy.committedAt, 0ULL);
+    [self assertTerminationSkipsUnrelatedStorage];
+}
+
+- (void)testTerminationSkipsStorageAfterQuotaDiscard {
+    [self.policy setLogCacheLimitCount:0 discardNew:YES];
+    [self bufferLog];
+    [(id<FTAppLifeCycleDelegate>)self.manager applicationWillResignActive];
+    [FTTrackerEventDBTool performStorageOperation:^{}];
+    XCTAssertEqual(self.policy.committedAt, 0ULL);
+    [self assertTerminationSkipsUnrelatedStorage];
+}
+
+- (void)testTerminationWaitsForCommitWithoutUploading {
+    XCTAssertTrue(NSThread.isMainThread);
+    FTTrackerEventDBTool *db = FTTrackerEventDBTool.sharedManager;
+    NSInteger before = [db getDatasCountWithType:FT_DATA_TYPE_LOGGING];
+    [self bufferLog];
+    uint64_t start = FTDateUtil.continuousTime;
+    [(id<FTAppLifeCycleDelegate>)self.manager applicationWillTerminate];
+    uint64_t elapsed = FTDateUtil.continuousTime - start;
+    // Reading SQLite first would drain pending lifecycle work and conceal an early return.
+    if (!self.policy.committedAt) XCTAssertGreaterThanOrEqual(elapsed, 49 * NSEC_PER_MSEC);
+    XCTAssertEqual([db getDatasCountWithType:FT_DATA_TYPE_LOGGING], before + 1);
+    XCTAssertFalse(self.policy.wroteOnMainThread);
+}
+
+- (void)testTerminationBoundsWaitForAnAlreadyDrainedResignFlush {
+    FTTrackerEventDBTool *db = FTTrackerEventDBTool.sharedManager;
+    NSInteger before = [db getDatasCountWithType:FT_DATA_TYPE_LOGGING];
+    XCTestExpectation *drained = [self expectationWithDescription:@"Log removed from memory before commit"];
+    dispatch_semaphore_t resume = dispatch_semaphore_create(0);
+    self.policy.afterDrain = ^{
+        [drained fulfill];
+        dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    };
+    [self bufferLog];
+    [(id<FTAppLifeCycleDelegate>)self.manager applicationWillResignActive];
+    [self waitForExpectations:@[drained] timeout:1];
+    uint64_t start = FTDateUtil.continuousTime;
+    [(id<FTAppLifeCycleDelegate>)self.manager applicationWillTerminate];
+    uint64_t elapsed = FTDateUtil.continuousTime - start;
+    XCTAssertEqual(self.policy.committedAt, 0ULL);
+    dispatch_semaphore_signal(resume);
+    XCTAssertGreaterThanOrEqual(elapsed, 49 * NSEC_PER_MSEC);
+    XCTAssertLessThan(elapsed, 500 * NSEC_PER_MSEC);
+    XCTAssertEqual([db getDatasCountWithType:FT_DATA_TYPE_LOGGING], before + 1);
+    XCTAssertGreaterThan(self.policy.committedAt, start);
+}
 @end
 
 @interface MacOSAppTests : XCTestCase

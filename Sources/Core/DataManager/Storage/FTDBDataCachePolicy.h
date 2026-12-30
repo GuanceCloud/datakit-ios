@@ -39,6 +39,10 @@ typedef void (^LogDataWriteDBCallback)(void);
 - (BOOL)reachHalfLimit;
 - (void)insertCacheToDB;
 - (void)insertCacheToDBWithoutCallback;
+#if TARGET_OS_OSX
+/// Includes the batch removed from memory while its storage operation is running.
+- (BOOL)hasPendingLogWrites;
+#endif
 /// Called within an ordered storage operation.
 @property (nonatomic, readonly) BOOL closed;
 - (void)resetPersistedCounts;

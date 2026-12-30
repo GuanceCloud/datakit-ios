@@ -55,6 +55,10 @@ static const NSInteger kDBLimitRemoveCount = 100;
     pthread_mutex_t _logCacheLock;
     // Protected by _logCacheLock. Each drain removes a prefix of the same FIFO.
     uint64_t _logSequence;
+#if TARGET_OS_OSX
+    // The serial storage queue persists one batch at a time. AppKit reads under _logCacheLock.
+    BOOL _logWriteInProgress;
+#endif
 }
 - (instancetype)init{
     self = [super init];
@@ -257,6 +261,14 @@ static const NSInteger kDBLimitRemoveCount = 100;
     self.logCount = MAX(0, self.logCount - count);
     pthread_mutex_unlock(&_logCacheLock);
 }
+#if TARGET_OS_OSX
+- (BOOL)hasPendingLogWrites {
+    pthread_mutex_lock(&_logCacheLock);
+    BOOL pending = self.messageCaches.count > 0 || _logWriteInProgress;
+    pthread_mutex_unlock(&_logCacheLock);
+    return pending;
+}
+#endif
 - (NSArray *)drainLogCacheThrough:(uint64_t)sequence {
     pthread_mutex_lock(&_logCacheLock);
     uint64_t later = _logSequence > sequence ? _logSequence - sequence : 0;
@@ -266,6 +278,9 @@ static const NSInteger kDBLimitRemoveCount = 100;
         NSRange prefix = NSMakeRange(0, count - later);
         array = [self.messageCaches subarrayWithRange:prefix];
         [self.messageCaches removeObjectsInRange:prefix];
+#if TARGET_OS_OSX
+        _logWriteInProgress = YES;
+#endif
     }
     pthread_mutex_unlock(&_logCacheLock);
     return array;
@@ -287,8 +302,21 @@ static const NSInteger kDBLimitRemoveCount = 100;
 }
 - (BOOL)persistLogCacheThrough:(uint64_t)sequence {
     NSArray *logs = [self drainLogCacheThrough:sequence];
+    if (!logs.count) return NO;
+#if TARGET_OS_OSX
+    @try {
+        return [self persistDrainedLogs:logs];
+    } @finally {
+        pthread_mutex_lock(&_logCacheLock);
+        _logWriteInProgress = NO;
+        pthread_mutex_unlock(&_logCacheLock);
+    }
+#else
+    return [self persistDrainedLogs:logs];
+#endif
+}
+- (BOOL)persistDrainedLogs:(NSArray *)logs {
     NSInteger count = logs.count;
-    if (!count) return NO;
     if (self.enableLimitWithDbSize) {
         if ([self persistWithSizeLimit:logs type:FT_DATA_TYPE_LOGGING]) return YES;
         [self decreaseLogCount:count];

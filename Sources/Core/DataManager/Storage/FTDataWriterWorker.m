@@ -271,6 +271,13 @@ static NSString *FTMetricLine(NSString *name, NSDictionary *tags, NSDictionary *
             BOOL log = [record.op isEqualToString:FT_DATA_TYPE_LOGGING];
             [manager addTrackData:record type:log ? FTAddDataLogging : FTAddDataRUM];
         }
+        // YES confirms batch admission only. addTrackData does not report SQLite write failures,
+        // so callers may delete crash reports or App Group events after a failed RUM insert.
+        // We accept this as a low-priority limitation when storage is exhausted or the database
+        // is corrupt. Reassess failures under normal storage conditions.
+        //
+        // Extension logs can be lost even with a healthy database. If the host exits after
+        // removing the App Group events but before flushing buffered logs, no copy remains.
         admitted = YES;
     }];
     return admitted;

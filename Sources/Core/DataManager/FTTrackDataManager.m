@@ -197,10 +197,13 @@ static FTTrackDataManager *sharedInstance = nil;
         FTInnerLogError(@"exception %@",exception);
     }
 }
-#else
+#elif TARGET_OS_OSX
 -(void)applicationWillTerminate{
     @try {
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC);
+        if (![self.dataCachePolicy hasPendingLogWrites]) return;
         [self.dataCachePolicy insertCacheToDBWithoutCallback];
+        [FTTrackerEventDBTool waitForLifecycleWritesUntil:deadline];
     } @catch (NSException *exception) {
         FTInnerLogError(@"exception %@",exception);
     }
@@ -229,6 +232,8 @@ static FTTrackDataManager *sharedInstance = nil;
             FTDBDataCachePolicy *policy = sharedInstance.dataCachePolicy;
             [sharedInstance.dataUploadWorker invalidateAndCancelPendingUploads];
             [[FTAppLifeCycle sharedInstance] removeAppLifecycleDelegate:sharedInstance];
+            // Shutdown returns without waiting for the final flush. Buffered logs can be
+            // lost if the process exits before SQLite commits, even after an SDK restart.
             [FTTrackerEventDBTool enqueueStorageOperation:^{
                 [policy close];
                 [FTTrackerEventDBTool.sharedManager close];
