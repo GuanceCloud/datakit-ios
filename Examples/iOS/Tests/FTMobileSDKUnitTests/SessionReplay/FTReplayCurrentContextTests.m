@@ -151,7 +151,7 @@
 #import "FTSessionReplayPrivacyOverrides.h"
 
 @interface FTSessionReplayTouches (ReplayTests)
-- (void)handleEvent:(UIEvent *)event;
+- (void)handleEvent:(UIEvent *)event dispatchToHost:(void (NS_NOESCAPE ^)(void))dispatchToHost;
 @end
 
 @interface FTReplayTestTouch : UITouch
@@ -169,6 +169,7 @@
 @interface FTReplayTestTouchEvent : NSObject
 @property (nonatomic, strong) UIWindow *keyWindow;
 @property (nonatomic, strong) FTReplayTestTouch *finger;
+@property (nonatomic, assign) NSTimeInterval timestamp;
 @end
 
 @implementation FTReplayTestTouchEvent
@@ -1070,19 +1071,19 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     [event.keyWindow addSubview:event.finger.target];
     event.finger.step = UITouchPhaseBegan;
     NSMutableArray *buffer = [input valueForKey:@"touches"];
-    [input handleEvent:(UIEvent *)event];
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
     XCTAssertEqual(buffer.count, 1u);
     [self.coordinator setExternalRecorderActive:YES forOwner:@"first"];
     XCTAssertFalse(input.collectionAllowed());
     [self.scheduler.queue drain];
     XCTAssertFalse(input.isMonitoringTouches);
     XCTAssertEqual(buffer.count, 0u);
-    [input handleEvent:(UIEvent *)event];
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
     XCTAssertEqual(buffer.count, 0u);
 
     [self.coordinator setExternalRecorderActive:NO forOwner:@"first"];
     [self.scheduler.queue drain];
-    [input handleEvent:(UIEvent *)event];
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
     XCTAssertEqual(buffer.count, 1u);
     // A short claim can begin and end before the main queue catches up.
     [self.coordinator setExternalRecorderActive:YES forOwner:@"brief"];
@@ -1095,14 +1096,14 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     XCTAssertEqual(self.recorder.fullSnapshotRequests, 3u);
     XCTAssertEqual(buffer.count, 0u);
 
-    [input handleEvent:(UIEvent *)event];
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
     [self.coordinator setSampleState:FTRecordingSampleStateNone];
     [self.coordinator evaluateRecordingConditions];
     [self.scheduler.queue drain];
     XCTAssertFalse(input.isMonitoringTouches);
     XCTAssertFalse(self.scheduler.running);
     XCTAssertEqual(buffer.count, 0u);
-    [input handleEvent:(UIEvent *)event];
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
     XCTAssertEqual(buffer.count, 0u);
     [self.coordinator setSampleState:FTRecordingSampleStateError];
     [self.coordinator evaluateRecordingConditions];
@@ -1173,17 +1174,17 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
             [self.scheduler.queue drain];
             XCTAssertFalse(input.isMonitoringTouches);
             event.finger.step = UITouchPhaseBegan;
-            [input handleEvent:(UIEvent *)event];
+            [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
             XCTAssertNil([input takeTouchSnapshotWithContext:context]);
             [self.coordinator startRecording];
             [self.scheduler.queue drain];
             XCTAssertTrue(input.isMonitoringTouches);
             if (move.boolValue) {
                 event.finger.step = UITouchPhaseMoved;
-                [input handleEvent:(UIEvent *)event];
+                [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
             }
             event.finger.step = UITouchPhaseEnded;
-            [input handleEvent:(UIEvent *)event];
+            [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
             FTTouchSnapshot *snapshot = [input takeTouchSnapshotWithContext:context];
             XCTAssertEqual(snapshot.touches.count, hidden.boolValue ? 0u : (move.boolValue ? 2u : 1u));
             if (!hidden.boolValue) XCTAssertEqual(snapshot.touches.lastObject.phase, TouchUp);
@@ -4720,6 +4721,46 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     XCTAssertEqual(images.count, 1u);
     XCTAssertEqualObjects([[FTEnrichedResource alloc] initWithData:images.firstObject].identifier, imageID);
 }
+
+#if TARGET_OS_IOS
+- (void)testDelayedTouchKeepsItsEventTimeAcrossClear {
+    FTReplayTestTouchEvent *event = [FTReplayTestTouchEvent new];
+    event.keyWindow = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 120, 120)];
+    event.finger = [FTReplayTestTouch new];
+    event.finger.target = [UIView new];
+    [event.keyWindow addSubview:event.finger.target];
+    FTSessionReplayTouches *input = [[FTSessionReplayTouches alloc] initWithWindowObserver:(id)event];
+    [input startMonitoringTouches];
+    @try {
+        NSTimeInterval originalTime = FTDateUtil.systemUptime - 1;
+        event.timestamp = originalTime;
+        [input handleEvent:(UIEvent *)event dispatchToHost:^{
+            [self.replay clearAllSessionReplayData];
+            event.timestamp = self.storage.latestClearTime;
+        }];
+        [self drainFiles];
+        NSTimeInterval cutoff = self.storage.latestClearTime;
+        FTSRContext *context = [FTSRContext new];
+        context.touchPrivacy = FTTouchPrivacyLevelShow;
+        FTTouchSnapshot *snapshot = [input takeTouchSnapshotWithContext:context];
+        XCTAssertEqual(snapshot.touches.count, 1u);
+        XCTAssertEqual(snapshot.touches.firstObject.captureTime, originalTime);
+        XCTAssertLessThan(snapshot.touches.firstObject.captureTime, cutoff);
+
+        // An outer dispatch must not collect a second copy after a reentrant restart.
+        [input handleEvent:(UIEvent *)event dispatchToHost:^{
+            [input stopMonitoringTouches];
+            [input startMonitoringTouches];
+            [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+        }];
+        snapshot = [input takeTouchSnapshotWithContext:context];
+        XCTAssertEqual(snapshot.touches.count, 1u);
+        XCTAssertEqual(snapshot.touches.firstObject.captureTime, cutoff);
+    } @finally {
+        [input shutDown];
+    }
+}
+#endif
 
 - (void)testClearRejectsAnOlderNativeFrameAndKeepsOnlyFreshTouches {
     [self startWithConsent:FTReplayAuthorizationGranted];

@@ -106,19 +106,24 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                                  FTSWArguments(UIEvent *event),
                                  FTSWReplacement({
             __strong FTSessionReplayTouches *touchesHandler = ft_touchesHandler;
-            // Host dispatch can pause and resume even the same receiver.
-            NSUInteger generation = touchesHandler.monitoringGeneration;
-            FTSWCallOriginal(event);
-            if (!touchesHandler || generation != touchesHandler.monitoringGeneration ||
-                !touchesHandler.isMonitoringTouches) return;
-            [touchesHandler handleEvent:event];
+            if (!touchesHandler) {
+                FTSWCallOriginal(event);
+                return;
+            }
+            [touchesHandler handleEvent:event dispatchToHost:^{ FTSWCallOriginal(event); }];
         }),FTSwizzlerModeOncePerClassAndSuperclasses,
                                  kFTSRSendEvent
                                  );
     });
 }
-- (void)handleEvent:(UIEvent *)event {
-    if (!self.isMonitoringTouches || (self.collectionAllowed && !self.collectionAllowed())) {
+- (void)handleEvent:(UIEvent *)event dispatchToHost:(void (NS_NOESCAPE ^)(void))dispatchToHost {
+    // UIKit timestamps use the same uptime clock as Replay cleanup. The host may
+    // clear data, reenter sendEvent: or restart monitoring during dispatch.
+    NSTimeInterval captureTime = event.timestamp;
+    NSUInteger generation = self.monitoringGeneration;
+    dispatchToHost();
+    if (generation != self.monitoringGeneration || !self.isMonitoringTouches) return;
+    if (self.collectionAllowed && !self.collectionAllowed()) {
         [self reset];
         return;
     }
@@ -170,7 +175,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                     circle.position = point;
                     circle.phase = phase;
                     circle.touchPrivacyOverride = touch.touchPrivacyOverride;
-                    circle.captureTime = FTDateUtil.systemUptime;
+                    circle.captureTime = captureTime;
                     circle.timestamp = [NSDate ft_currentMillisecondTimeStamp];
                     [self.touches addObject:circle];
                 }
