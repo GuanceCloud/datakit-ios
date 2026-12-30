@@ -132,7 +132,7 @@ typedef struct {
     [tags addEntriesFromDictionary:sessionTag];
     [tags addEntriesFromDictionary:model.tags];
     NSMutableDictionary *fields = [NSMutableDictionary dictionary];
-    [fields setValue:self.dependencies.sessionHasReplay forKey:FT_SESSION_HAS_REPLAY];
+    [fields setValue:[self.dependencies hasReplayForViewID:self.context.view_id] forKey:FT_SESSION_HAS_REPLAY];
     FTRUMMergeProperties(fields, customKeys, model.fields, model.customFieldKeys);
     [fields addEntriesFromDictionary:self.context.sessionState.sessionFields ?: @{}];
     if (self.visitorIDSnapshot.length > 0) {
@@ -164,7 +164,7 @@ typedef struct {
         FTRUMMergeProperties(fields, customKeys, self.resourceProperty, self.resourceCustomKeys);
     }
     FTRUMMergeProperties(fields, customKeys, data.fields, data.customFieldKeys);
-    [fields setValue:self.dependencies.sessionHasReplay forKey:FT_SESSION_HAS_REPLAY];
+    [fields setValue:[self.dependencies hasReplayForViewID:self.context.view_id] forKey:FT_SESSION_HAS_REPLAY];
 
     NSDate *fallbackEnd = self.resourceStopTime ?: data.time;
     // Legacy duration-only metrics remain event-only when no interval can be established.

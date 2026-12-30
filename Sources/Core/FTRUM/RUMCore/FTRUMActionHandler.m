@@ -155,7 +155,7 @@ static const NSTimeInterval discreteActionTimeoutDuration = 0.1;
     [fields setValue:@(self.actionResourcesCount) forKey:FT_KEY_ACTION_RESOURCE_COUNT];
     [fields setValue:@(self.actionErrorCount) forKey:FT_KEY_ACTION_ERROR_COUNT];
     [fields addEntriesFromDictionary:self.context.sessionState.sessionFields ?: @{}];
-    [fields setValue:self.dependencies.sessionHasReplay forKey:FT_SESSION_HAS_REPLAY];
+    [fields setValue:[self.dependencies hasReplayForViewID:self.context.view_id] forKey:FT_SESSION_HAS_REPLAY];
 
     if(self.actionProperty && self.actionProperty.allKeys.count>0){
         FTRUMMergeProperties(fields, customKeys, self.actionProperty, self.actionCustomKeys);

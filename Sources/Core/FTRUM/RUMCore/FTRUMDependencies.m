@@ -55,6 +55,11 @@
         : nil;
 }
 
+- (NSNumber *)hasReplayForViewID:(NSString *)viewID {
+    if (self.externalReplayViewID && ![self.externalReplayViewID isEqualToString:viewID]) return @NO;
+    return self.sessionHasReplay;
+}
+
 -(instancetype)copyWithZone:(NSZone *)zone {
     FTRUMDependencies *dependencies = [[[self class] allocWithZone:zone] init];
     dependencies.launchMetric = self.launchMetric;
@@ -74,6 +79,7 @@
     dependencies.fatalErrorContext = self.fatalErrorContext;
     dependencies.issueDataProvider = self.issueDataProvider;
     dependencies.sessionHasReplay = self.sessionHasReplay;
+    dependencies.externalReplayViewID = self.externalReplayViewID;
     dependencies.sampledForErrorReplay = self.sampledForErrorReplay;
     dependencies.sessionReplaySampledFields = self.sessionReplaySampledFields;
     dependencies.sessionReplayStats = self.sessionReplayStats;

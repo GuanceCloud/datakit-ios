@@ -925,11 +925,16 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
     [context.storage updateSampleState:FTRecordingSampleStateNormal];
 }
 
-- (void)testSessionReplaySampleRateUpdateTogglesRecordAndResourceCacheWriters{
+- (void)isolateReplayRemoteConfig {
     FTRemoteConfigModel *previous = FTRemoteConfigManager.sharedInstance.lastRemoteModel;
     [self addTeardownBlock:^{
         [FTRemoteConfigManager.sharedInstance setLastRemoteModel:previous];
     }];
+    [FTRemoteConfigManager.sharedInstance setLastRemoteModel:nil];
+}
+
+- (void)testSessionReplaySampleRateUpdateTogglesRecordAndResourceCacheWriters{
+    [self isolateReplayRemoteConfig];
     FTSessionReplayConfig *config = [[FTSessionReplayConfig alloc] init];
     config.sampleRate = 0;
     config.sessionReplayOnErrorSampleRate = 100;
@@ -993,7 +998,7 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
 }
 
 - (void)testSessionReplaySampleRateUpdate{
-
+    [self isolateReplayRemoteConfig];
     FTSessionReplayConfig *config = [[FTSessionReplayConfig alloc]init];
     config.sampleRate = 0;
     config.sessionReplayOnErrorSampleRate = 100;
@@ -1039,6 +1044,7 @@ static void FTWriteRUMFixture(FTDataWriterWorker *writer, NSString *source, NSDi
 }
 
 - (void)testSessionReplaySampleRateUpdate_rumSessionOnError{
+    [self isolateReplayRemoteConfig];
     FTSessionReplayConfig *config = [[FTSessionReplayConfig alloc]init];
     config.sampleRate = 0;
     config.sessionReplayOnErrorSampleRate = 100;

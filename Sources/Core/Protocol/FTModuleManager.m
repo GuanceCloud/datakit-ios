@@ -82,8 +82,8 @@ void *FTMessageBusQueueIdentityKey = &FTMessageBusQueueIdentityKey;
 @property (nonatomic, strong, readonly) NSPointerArray *receiverArray;
 @property (nonatomic, strong) NSMapTable *registerServices;
 @property (nonatomic, strong) NSDictionary *srProperty;
-// Both properties are owned by queue. The source is weak so the store cannot extend RUM lifetime.
-@property (nonatomic, weak) id rumContextSource;
+// Only the bus changes the source. Replay may read its weak identity on the publishing thread.
+@property (atomic, weak) id rumContextSource;
 @property (nonatomic, copy) NSDictionary *rumContext;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @end
@@ -195,6 +195,10 @@ void *FTMessageBusQueueIdentityKey = &FTMessageBusQueueIdentityKey;
         instance = [self.registerServices objectForKey:key];
     }];
     return instance;
+}
+- (id<FTRUMReplayStateReceiver>)replayStateReceiver {
+    id source = self.rumContextSource;
+    return [source conformsToProtocol:@protocol(FTRUMReplayStateReceiver)] ? source : nil;
 }
 - (void)registerRUMContextSource:(id)source {
     [self syncProcess:^{

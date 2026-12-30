@@ -420,9 +420,10 @@
         NSString *appState = [self.rumDependencies.appStateHistory stateFrom:eventStart duration:duration] ?: @"unknown";
         FTRUMSetSystemProperty(fields, customKeys, @"app_state", appState);
     }
-    if (self.rumDependencies.sessionHasReplay != nil) {
+    NSNumber *activity = [self.rumDependencies hasReplayForViewID:self.view_id];
+    if (activity != nil) {
         // Errors and long tasks use current activity. Keep the existing error-sampling promotion.
-        BOOL sessionHasReplay = self.rumDependencies.sessionHasReplay.boolValue ||
+        BOOL sessionHasReplay = activity.boolValue ||
             (self.rumDependencies.sampledForErrorReplay && self.sessionHasReplay);
         [fields setValue:@(sessionHasReplay) forKey:FT_SESSION_HAS_REPLAY];
     }
@@ -463,8 +464,9 @@
     [fields setValue:@(self.context.sessionState.sampled_for_error_session) forKey:FT_RUM_KEY_SAMPLED_FOR_ERROR_SESSION];
     [fields addEntriesFromDictionary:self.rumDependencies.sessionReplaySampledFields ?: @{}];
     // session-replay
-    if (self.rumDependencies.sessionHasReplay != nil) {
-        self.sessionHasReplay = self.sessionHasReplay || self.rumDependencies.sessionHasReplay.boolValue;
+    NSNumber *activity = [self.rumDependencies hasReplayForViewID:self.view_id];
+    if (activity != nil) {
+        self.sessionHasReplay = self.sessionHasReplay || activity.boolValue;
         [fields setValue:@(self.sessionHasReplay) forKey:FT_SESSION_HAS_REPLAY];
         if (self.sessionHasReplay) {
             NSDictionary *dict = self.rumDependencies.sessionReplayStats[self.view_id];

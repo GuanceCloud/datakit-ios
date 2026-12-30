@@ -41,7 +41,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Resumes native view capture for an initialized Session Replay instance.
 /// Capture remains subject to sampling and framework recorder ownership.
-/// The next eligible capture is a full snapshot.
 /// Call on the main thread to apply the recording state synchronously.
 /// Calls before initialization have no effect.
 - (void)startRecording;

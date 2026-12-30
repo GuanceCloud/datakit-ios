@@ -868,6 +868,37 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     XCTAssertNil(updated.fields[FT_SESSION_REPLAY_STATS]);
 }
 
+- (void)checkCurrentReplayEvents:(FTReplayTestRUMWriter *)writer
+                       sessionID:(NSString *)sessionID
+                          viewID:(NSString *)viewID
+                       recording:(BOOL)recording {
+    writer.events = [NSMutableArray new];
+    [self.rum addAction:@"tap" actionType:@"tap" property:nil];
+    [self.rum addErrorWithType:@"test" message:@"synthetic" stack:@"stack"];
+    [self.rum addLongTaskWithStack:@"stack" duration:@(NSEC_PER_MSEC * 100) startTime:[NSDate.date ft_nanosecondTimeStamp]];
+    NSURL *url = [NSURL URLWithString:@"https://example.invalid/replay"];
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:503 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+    FTResourceContentModel *content = [[FTResourceContentModel alloc] initWithRequest:[NSURLRequest requestWithURL:url]
+                                                                            response:response data:nil error:nil];
+    [self.rum startResourceWithKey:@"resource"];
+    [self.rum stopResourceWithKey:@"resource"];
+    [self.rum addResourceWithKey:@"resource" metrics:nil content:content];
+    [self drainRUM];
+
+    NSCountedSet *sources = [NSCountedSet set];
+    for (FTRUMWriteData *event in writer.events) {
+        if ([event.source isEqualToString:FT_RUM_SOURCE_VIEW]) continue;
+        [sources addObject:event.source];
+        XCTAssertEqualObjects(event.tags[FT_RUM_KEY_SESSION_ID], sessionID);
+        XCTAssertEqualObjects(event.tags[FT_KEY_VIEW_ID], viewID);
+        XCTAssertEqualObjects(event.fields[FT_SESSION_HAS_REPLAY], @(recording), @"%@ %@", viewID, event.source);
+    }
+    XCTAssertEqual([sources countForObject:FT_RUM_SOURCE_ACTION], 1u);
+    XCTAssertEqual([sources countForObject:FT_RUM_SOURCE_ERROR], 2u);
+    XCTAssertEqual([sources countForObject:FT_RUM_SOURCE_LONG_TASK], 1u);
+    XCTAssertEqual([sources countForObject:FT_RUM_SOURCE_RESOURCE], 1u);
+}
+
 - (void)testNormalReplayUsesCurrentActivityForEventsAndHistoryForEachView {
     FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
     FTRUMDependencies *deps = [self.rum valueForKey:@"rumDependencies"];
@@ -890,31 +921,7 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
         NSString *viewID = self.coordinator.currentRUMContext[FT_KEY_VIEW_ID];
         XCTAssertEqual(self.scheduler.running, recording);
         XCTAssertEqualObjects(deps.sessionHasReplay, @(recording));
-        writer.events = [NSMutableArray new];
-        [self.rum addAction:@"tap" actionType:@"tap" property:nil];
-        [self.rum addErrorWithType:@"test" message:@"synthetic" stack:@"stack"];
-        [self.rum addLongTaskWithStack:@"stack" duration:@(NSEC_PER_MSEC * 100) startTime:[NSDate.date ft_nanosecondTimeStamp]];
-        NSURL *url = [NSURL URLWithString:@"https://example.invalid/replay"];
-        NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:503 HTTPVersion:@"HTTP/1.1" headerFields:nil];
-        FTResourceContentModel *content = [[FTResourceContentModel alloc] initWithRequest:[NSURLRequest requestWithURL:url]
-                                                                                response:response data:nil error:nil];
-        [self.rum startResourceWithKey:@"resource"];
-        [self.rum stopResourceWithKey:@"resource"];
-        [self.rum addResourceWithKey:@"resource" metrics:nil content:content];
-        settle();
-
-        NSCountedSet *sources = [NSCountedSet set];
-        for (FTRUMWriteData *event in writer.events) {
-            if ([event.source isEqualToString:FT_RUM_SOURCE_VIEW]) continue;
-            [sources addObject:event.source];
-            XCTAssertEqualObjects(event.tags[FT_RUM_KEY_SESSION_ID], sessionID);
-            XCTAssertEqualObjects(event.tags[FT_KEY_VIEW_ID], viewID);
-            XCTAssertEqualObjects(event.fields[FT_SESSION_HAS_REPLAY], @(recording), @"%@ %@", name, event.source);
-        }
-        XCTAssertEqual([sources countForObject:FT_RUM_SOURCE_ACTION], 1u);
-        XCTAssertEqual([sources countForObject:FT_RUM_SOURCE_ERROR], 2u);
-        XCTAssertEqual([sources countForObject:FT_RUM_SOURCE_LONG_TASK], 1u);
-        XCTAssertEqual([sources countForObject:FT_RUM_SOURCE_RESOURCE], 1u);
+        [self checkCurrentReplayEvents:writer sessionID:sessionID viewID:viewID recording:recording];
         XCTAssertEqualObjects(writer.views[name].tags[FT_KEY_VIEW_ID], viewID);
         XCTAssertEqualObjects(writer.views[name].fields[FT_SESSION_HAS_REPLAY], @(viewHasReplay));
     };
@@ -929,6 +936,172 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     [replay startRecording];
     settle();
     check(@"B", YES, YES);
+}
+
+- (FTReplayTestRUMWriter *)startReplayOnViewAWithExternalRecorder:(BOOL)external {
+    FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
+    FTRUMDependencies *deps = [self.rum valueForKey:@"rumDependencies"];
+    deps.writer = writer;
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.sessionReplaySamplingRate = 100;
+    config.sessionReplayOnErrorSamplingRate = 0;
+    config.externalRecorderMode = external;
+    [self makeReplayWithConfig:config];
+    [self.rum startViewWithName:@"A"];
+    [self drainRUM];
+    [self.scheduler.queue drain];
+    [self drainRUM];
+    return writer;
+}
+
+- (void)whileMessageBusIsBusy:(dispatch_block_t)operation {
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    [FTModuleManager.sharedInstance postMessageWithKey:@"test-only" messageBlock:^NSDictionary *{
+        long result = dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        XCTAssertEqual(result, 0L, @"Recording controls must not wait for the message bus");
+        return nil;
+    }];
+    @try {
+        operation();
+    } @finally {
+        dispatch_semaphore_signal(gate);
+    }
+}
+
+- (void)testRecordingChangesPrecedeRUMCommandsWhileMessageBusIsBusy {
+    FTReplayTestRUMWriter *writer = [self startReplayOnViewAWithExternalRecorder:NO];
+    FTRumSessionReplay *replay = FTReplayControllerForFeature(self.feature);
+    [self.rum addErrorWithType:@"test" message:@"recording" stack:@"stack"];
+    [self drainRUM];
+    XCTAssertEqualObjects(writer.views[@"A"].fields[FT_SESSION_HAS_REPLAY], @YES);
+    [self whileMessageBusIsBusy:^{
+        [replay stopRecording];
+        [self.scheduler.queue drain];
+        [self.rum startViewWithName:@"B"];
+        [self.rum addErrorWithType:@"test" message:@"paused" stack:@"stack"];
+        [self.rum syncProcess];
+        XCTAssertEqualObjects(writer.views[@"A"].fields[FT_SESSION_HAS_REPLAY], @YES);
+        XCTAssertEqualObjects(writer.views[@"B"].fields[FT_SESSION_HAS_REPLAY], @NO);
+        XCTAssertEqualObjects(writer.lastError.fields[FT_SESSION_HAS_REPLAY], @NO);
+
+        // The recorder still knows A. Native recording resumes for the whole session.
+        [replay startRecording];
+        [self.scheduler.queue drain];
+        [self.rum startViewWithName:@"C"];
+        [self.rum syncProcess];
+        XCTAssertEqualObjects(writer.views[@"C"].fields[FT_SESSION_HAS_REPLAY], @YES);
+        [replay shutDown];
+        [self.rum startViewWithName:@"D"];
+        [self.rum syncProcess];
+        XCTAssertEqualObjects(writer.views[@"D"].fields[FT_SESSION_HAS_REPLAY], @NO);
+    }];
+    [self drainRUM];
+    [self.scheduler.queue drain];
+    [self.rum stopView];
+    [self drainRUM];
+    XCTAssertEqualObjects(writer.views[@"D"].fields[FT_SESSION_HAS_REPLAY], @NO);
+}
+
+- (void)testExternalActivityEndsAtViewBoundaryBeforeRecorderReceivesNextContext {
+    FTReplayTestRUMWriter *writer = [self startReplayOnViewAWithExternalRecorder:YES];
+    [self.feature setExternalHasReplay:YES];
+    [self drainRUM];
+    [self.rum startViewWithName:@"B"];
+    [self drainRUM];
+    [self checkCurrentReplayEvents:writer sessionID:self.coordinator.currentRUMContext[FT_RUM_KEY_SESSION_ID]
+                           viewID:writer.views[@"B"].tags[FT_KEY_VIEW_ID] recording:NO];
+    XCTAssertEqualObjects(self.coordinator.currentRUMContext[FT_KEY_VIEW_NAME], @"A");
+    XCTAssertEqualObjects(writer.views[@"A"].fields[FT_SESSION_HAS_REPLAY], @YES);
+    XCTAssertEqualObjects(writer.views[@"B"].fields[FT_SESSION_HAS_REPLAY], @NO);
+    XCTAssertEqualObjects(writer.lastError.fields[FT_SESSION_HAS_REPLAY], @NO);
+    [self.scheduler.queue drain];
+    [self drainRUM];
+    [self.rum stopView];
+    [self drainRUM];
+    XCTAssertEqualObjects(writer.views[@"B"].fields[FT_SESSION_HAS_REPLAY], @NO);
+}
+
+- (void)testNativeActivityDoesNotCarryIntoAnUnsampledReplaySession {
+    FTReplayTestRUMWriter *writer = [self startReplayOnViewAWithExternalRecorder:NO];
+    NSString *firstSession = self.coordinator.currentRUMContext[FT_RUM_KEY_SESSION_ID];
+    FTSessionReplayConfig *config = [self.coordinator valueForKey:@"config"];
+    config.sessionReplaySamplingRate = 0;
+    FTRUMSessionHandler *session = [self.rum valueForKey:@"sessionHandler"];
+    [session setValue:[NSDate dateWithTimeIntervalSinceNow:-3600] forKey:@"lastInteractionTime"];
+    [self.rum startViewWithName:@"B"];
+    [self drainRUM];
+    XCTAssertNotEqualObjects(writer.views[@"B"].tags[FT_RUM_KEY_SESSION_ID], firstSession);
+    // Replay has not sampled the new session yet.
+    XCTAssertNil(writer.views[@"B"].fields[FT_SESSION_HAS_REPLAY]);
+    [self.scheduler.queue drain];
+    [self drainRUM];
+    XCTAssertEqual(self.coordinator.sampleState, FTRecordingSampleStateNone);
+    [self.rum stopView];
+    [self drainRUM];
+    XCTAssertEqualObjects(writer.views[@"B"].fields[FT_SESSION_HAS_REPLAY], @NO);
+}
+
+- (void)testExternalHandoffStopsNativeActivityWhileRecorderStillKnowsPreviousView {
+    FTReplayTestRUMWriter *writer = [self startReplayOnViewAWithExternalRecorder:NO];
+    [self whileMessageBusIsBusy:^{
+        [self.rum startViewWithName:@"B"];
+        [self.rum syncProcess];
+        XCTAssertEqualObjects(writer.views[@"B"].fields[FT_SESSION_HAS_REPLAY], @YES);
+        [self.feature setExternalRecorderActive:YES];
+        [self.scheduler.queue drain];
+        [self.rum addErrorWithType:@"test" message:@"handoff" stack:@"stack"];
+        XCTAssertEqualObjects(writer.lastError.fields[FT_SESSION_HAS_REPLAY], @NO);
+        XCTAssertEqualObjects(writer.views[@"B"].fields[FT_SESSION_HAS_REPLAY], @YES);
+    }];
+}
+
+- (void)testShutdownClearsReplayActivityWhileNextViewIsWaitingForTheRecorder {
+    FTRUMDependencies *deps = [self.rum valueForKey:@"rumDependencies"];
+    FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
+    deps.writer = writer;
+    [self makeReplay];
+    [self.rum startViewWithName:@"A"];
+    [self drainRUM];
+    [self.scheduler.queue drain];
+    [self drainRUM];
+    XCTAssertEqualObjects(deps.sessionHasReplay, @YES);
+
+    [self.rum startViewWithName:@"B"];
+    [self drainRUM];
+    XCTAssertEqualObjects([self coreContext][FT_KEY_VIEW_NAME], @"B");
+    XCTAssertEqualObjects(self.coordinator.currentRUMContext[FT_KEY_VIEW_NAME], @"A");
+    [FTReplayControllerForFeature(self.feature) shutDown];
+    [self.scheduler.queue drain];
+    [self drainRUM];
+    XCTAssertEqualObjects(deps.sessionHasReplay, @NO);
+    [self.rum addErrorWithType:@"test" message:@"after shutdown" stack:@"stack"];
+    [self drainRUM];
+    XCTAssertEqualObjects(writer.lastError.fields[FT_SESSION_HAS_REPLAY], @NO);
+}
+
+- (void)testShutdownEndsErrorReplaySamplingBeforeAnErrorInANewView {
+    FTRUMDependencies *deps = [self.rum valueForKey:@"rumDependencies"];
+    FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
+    deps.writer = writer;
+    FTSessionReplayConfig *config = [FTSessionReplayConfig new];
+    config.sessionReplaySamplingRate = 0;
+    config.sessionReplayOnErrorSamplingRate = 100;
+    [self makeReplayWithConfig:config];
+    [self.rum startViewWithName:@"sampled"];
+    [self drainRUM];
+    [self.scheduler.queue drain];
+    [self drainRUM];
+    XCTAssertTrue(deps.sampledForErrorReplay);
+
+    [FTReplayControllerForFeature(self.feature) shutDown];
+    [self.scheduler.queue drain];
+    [self drainRUM];
+    XCTAssertFalse(deps.sampledForErrorReplay);
+    [self.rum startViewWithName:@"after"];
+    [self.rum addErrorWithType:@"test" message:@"after shutdown" stack:@"stack"];
+    [self drainRUM];
+    XCTAssertEqualObjects(writer.lastError.fields[FT_SESSION_HAS_REPLAY], @NO);
+    XCTAssertEqualObjects(writer.views[@"after"].fields[FT_SESSION_HAS_REPLAY], @NO);
 }
 
 - (void)testReplaySamplingMessageDistinguishesErrorSamplingFromNoSampling {
@@ -4255,6 +4428,42 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:segment options:0 error:nil];
     [feature writeExternalSegment:[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] viewID:view];
     dispatch_sync([feature valueForKey:@"processorsQueue"], ^{});
+}
+
+- (void)testExternalSegmentAloneSignalsOnlyItsOriginalView {
+    FTRUMDependencies *deps = [FTRUMDependencies new];
+    FTReplayTestRUMWriter *writer = [FTReplayTestRUMWriter new];
+    deps.appId = @"app";
+    deps.sampleRate = 100;
+    deps.writer = writer;
+    FTRUMManager *rum = [[FTRUMManager alloc] initWithRumDependencies:deps];
+    FTSessionReplayFeature *feature = [self featureForRecordFiles];
+    FTRecordingCoordinator *coordinator = [feature valueForKey:@"recordingCoordinator"];
+    FTReplayTestScheduler *scheduler = [FTReplayTestScheduler new];
+    coordinator.scheduler = scheduler;
+    @try {
+        [feature setExternalRecorderActive:YES];
+        [rum startViewWithName:@"A"];
+        [rum syncProcess];
+        [FTModuleManager.sharedInstance syncProcess];
+        [scheduler.queue drain];
+        NSString *session = coordinator.currentRUMContext[FT_RUM_KEY_SESSION_ID];
+        NSString *view = coordinator.currentRUMContext[FT_KEY_VIEW_ID];
+        XCTAssertNotNil(view);
+        [self submitExternal:feature session:session view:view slot:@"slot"];
+        [rum startViewWithName:@"B"];
+        [rum syncProcess];
+        XCTAssertEqualObjects(writer.views[@"A"].fields[FT_SESSION_HAS_REPLAY], @YES);
+        XCTAssertEqualObjects(writer.views[@"B"].fields[FT_SESSION_HAS_REPLAY], @NO);
+        // A late segment can still be stored for A while B is already active.
+        [self submitExternal:feature session:session view:view slot:@"late"];
+        [rum addErrorWithType:@"test" message:@"after late segment" stack:@"stack"];
+        XCTAssertEqualObjects(writer.lastError.fields[FT_SESSION_HAS_REPLAY], @NO);
+    } @finally {
+        [feature shutDown];
+        [scheduler.queue drain];
+        [rum shutDown];
+    }
 }
 
 // Group each physical batch independently, then total the records across files.

@@ -17,9 +17,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Called on the publisher's queue. Only enqueue the snapshot on rumQueue.
+@protocol FTRUMReplayStateReceiver <NSObject>
+- (void)enqueueReplayState:(NSDictionary *)state sessionID:(nullable NSString *)sessionID external:(BOOL)external;
+@end
+
 // Core closes admission before looking up the registered lifecycle service.
 // A start still preparing storage must not publish across that boundary.
 @interface FTModuleManager ()
+/// Bound to the current RUM context source without waiting for the message bus.
+@property (atomic, weak, readonly, nullable) id<FTRUMReplayStateReceiver> replayStateReceiver;
 @property (atomic, strong, nullable) NSObject *replayStartupToken;
 - (BOOL)registerReplayLifecycle:(id<FTSessionReplayLifecycle>)instance forStartupToken:(NSObject *)token;
 @end

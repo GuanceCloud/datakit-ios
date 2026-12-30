@@ -60,9 +60,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, nullable) id<FTRUMNextViewActionPredicate> nextViewActionPredicate;
 
 //The following properties need to be readwrite in rumQueue
-@property (nonatomic, strong) NSNumber *sessionHasReplay;
+@property (nonatomic, strong, nullable) NSNumber *sessionHasReplay;
+/// Only external recorders signal activity for an individual View.
+@property (nonatomic, copy, nullable) NSString *externalReplayViewID;
+- (nullable NSNumber *)hasReplayForViewID:(nullable NSString *)viewID;
 @property (nonatomic, assign) BOOL sampledForErrorReplay;
-@property (nonatomic, strong) NSDictionary *sessionReplaySampledFields;
+@property (nonatomic, strong, nullable) NSDictionary *sessionReplaySampledFields;
 @property (nonatomic, strong) NSDictionary *sessionReplayStats;
 
 /// Creates a live native event and captures the current Visitor at this write boundary.

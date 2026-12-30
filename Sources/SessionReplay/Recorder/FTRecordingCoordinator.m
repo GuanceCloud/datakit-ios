@@ -381,20 +381,25 @@ static NSString * const FTDefaultExternalRecorderOwner = @"external";
         @"sampled": @(sampled),
         FT_RUM_SESSION_REPLAY_SAMPLE_RATE:@(self.config.sessionReplaySamplingRate),
         FT_RUM_SESSION_REPLAY_ON_ERROR_SAMPLE_RATE:@(self.config.sessionReplayOnErrorSamplingRate),
-        FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY:@(sampleState == FTRecordingSampleStateError)
+        FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY:@(sampled && sampleState == FTRecordingSampleStateError)
     };
 }
 
 - (void)updateHasReplay {
     @synchronized (self) {
         NSMutableDictionary *message = [[self currentSamplingContext] mutableCopy];
-        NSString *viewID = self.currentRUMContext[FT_KEY_VIEW_ID];
+        NSDictionary *context = self.invalidated ? nil : self.currentRUMContext;
+        NSString *viewID = context[FT_KEY_VIEW_ID];
         BOOL external = self.config.externalRecorderMode || [self isExternalRecorderActive];
-        BOOL recording = [message[@"sampled"] boolValue] && viewID.length &&
+        BOOL recording = [message[@"sampled"] boolValue] &&
             (external ? [self.externalReplayViewID isEqualToString:viewID] : [self canCaptureNativeViews]);
         message[FT_SESSION_HAS_REPLAY] = @(recording);
         message[FT_KEY_VIEW_ID] = viewID;
-        [FTModuleManager.sharedInstance postMessageWithKey:FTMessageKeySessionHasReplay message:[message copy]];
+        // Queue the state before the next RUM command. Other observers keep the asynchronous notification.
+        NSDictionary *snapshot = [message copy];
+        FTModuleManager *modules = FTModuleManager.sharedInstance;
+        [modules.replayStateReceiver enqueueReplayState:snapshot sessionID:context[FT_RUM_KEY_SESSION_ID] external:external];
+        [modules postMessageWithKey:FTMessageKeySessionHasReplay message:snapshot];
     }
 }
 

@@ -30,7 +30,7 @@
 #import "FTSDKCompat.h"
 #import "FTConstants.h"
 #import "FTErrorMonitorInfo.h"
-#import "FTModuleManager.h"
+#import "FTModuleManager+Replay.h"
 #import "NSError+FTDescription.h"
 #import "FTPresetProperty.h"
 #import "FTNetworkConnectivity.h"
@@ -103,7 +103,7 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
 @implementation FTMetricViewWindow
 @end
 
-@interface FTRUMManager()<FTRUMSessionProtocol,FTMessageReceiver,FTRUMAppStateHistoryDelegate>
+@interface FTRUMManager()<FTRUMSessionProtocol,FTMessageReceiver,FTRUMReplayStateReceiver,FTRUMAppStateHistoryDelegate>
 @property (nonatomic, strong) FTRUMDependencies *rumDependencies;
 @property (nonatomic, assign) BOOL initialBackground;
 @property (nonatomic, strong) FTRUMSessionHandler *sessionHandler;
@@ -136,39 +136,40 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
     }
     return self;
 }
--(void)receive:(NSString *)key message:(NSDictionary *)message{
-    NSDictionary *messageCopy = [message copy];
+- (void)enqueueReplayState:(NSDictionary *)state sessionID:(NSString *)sessionID external:(BOOL)external {
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.rumQueue, ^{
-        @try {
-            __strong __typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            if([key isEqualToString:FTMessageKeySessionHasReplay]){
-                NSMutableDictionary *mutableMessage = [messageCopy mutableCopy];
-                // Sampling eligibility and View identity are message metadata, not RUM fields.
-                [mutableMessage removeObjectForKey:@"sampled"];
-                NSString *viewID = mutableMessage[FT_KEY_VIEW_ID];
-                [mutableMessage removeObjectForKey:FT_KEY_VIEW_ID];
-                if (viewID && ![viewID isEqualToString:strongSelf.rumDependencies.linkRUMSessionContext[FT_KEY_VIEW_ID]]) return;
-                BOOL hasReplay = [mutableMessage[FT_SESSION_HAS_REPLAY] boolValue];
-                BOOL sampledForErrorReplay = [mutableMessage[FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY] boolValue];
-                BOOL isErrorSampledSession = strongSelf.sessionHandler.context.sessionState.sampled_for_error_session;
-                // If it's a normal session but session replay is error replay, hasReplay is NO
-                if (!isErrorSampledSession && sampledForErrorReplay) {
-                    strongSelf.rumDependencies.sessionHasReplay = @(NO);
-                    [mutableMessage setValue:@(NO) forKey:FT_SESSION_HAS_REPLAY];
-                }else{
-                    strongSelf.rumDependencies.sessionHasReplay = @(hasReplay);
-                }
-                strongSelf.rumDependencies.sessionReplaySampledFields = [mutableMessage copy];
-                strongSelf.rumDependencies.sampledForErrorReplay = sampledForErrorReplay;
-                FTInnerLogDebug(@"[RUM] session(id:%@)  has replay:%@ sampledForErrorReplay:%@",strongSelf.sessionHandler.context.sessionState.session_id,(hasReplay?@"true":@"false"),(sampledForErrorReplay?@"true":@"false"));
-            }else if([key isEqualToString:FTMessageKeyRecordsCountByViewID]){
-                strongSelf.rumDependencies.sessionReplayStats = messageCopy;
-            }
-        } @catch (NSException *exception) {
-            FTInnerLogError(@"exception %@",exception);
-        }
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        FTRUMSessionState *session = self.sessionHandler.context.sessionState;
+        // Native controls apply across Views in this session. Shutdown clears the entire instance.
+        if (sessionID && ![sessionID isEqualToString:session.session_id]) return;
+        NSString *viewID = state[FT_KEY_VIEW_ID];
+        FTRUMDependencies *dependencies = self.rumDependencies;
+        BOOL hasReplay = [state[FT_SESSION_HAS_REPLAY] boolValue];
+        // A handoff stops native activity immediately, even before the recorder learns the next View.
+        if (external && hasReplay && ![viewID isEqualToString:dependencies.linkRUMSessionContext[FT_KEY_VIEW_ID]]) return;
+
+        NSMutableDictionary *fields = [state mutableCopy];
+        [fields removeObjectForKey:@"sampled"];
+        [fields removeObjectForKey:FT_KEY_VIEW_ID];
+        BOOL sampledForErrorReplay = [state[FT_RUM_KEY_SAMPLED_FOR_ERROR_REPLAY] boolValue];
+        if (!session.sampled_for_error_session && sampledForErrorReplay) hasReplay = NO;
+        fields[FT_SESSION_HAS_REPLAY] = @(hasReplay);
+        dependencies.sessionHasReplay = @(hasReplay);
+        dependencies.externalReplayViewID = external && hasReplay ? viewID : nil;
+        dependencies.sessionReplaySampledFields = [fields copy];
+        dependencies.sampledForErrorReplay = sampledForErrorReplay;
+    });
+}
+
+- (void)receive:(NSString *)key message:(NSDictionary *)message {
+    // Replay activity was already queued by the publisher. Never reapply a delayed notification.
+    if (![key isEqualToString:FTMessageKeyRecordsCountByViewID]) return;
+    NSDictionary *snapshot = [message copy];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.rumQueue, ^{
+        weakSelf.rumDependencies.sessionReplayStats = snapshot;
     });
 }
 -(void)setAppState:(FTAppState)appState{
@@ -893,6 +894,11 @@ void *FTRUMQueueIdentityKey = &FTRUMQueueIdentityKey;
         if ([self manage:self.sessionHandler byPropagatingData:model context:context] == nil) {
             //Refresh
             FTRUMSessionHandler *sessionHandler = [[FTRUMSessionHandler alloc]initWithExpiredSession:self.sessionHandler time:model.time];
+            // The first event in the new session precedes its Replay sampling decision.
+            self.rumDependencies.sessionHasReplay = nil;
+            self.rumDependencies.externalReplayViewID = nil;
+            self.rumDependencies.sessionReplaySampledFields = nil;
+            self.rumDependencies.sampledForErrorReplay = NO;
             sessionHandler.appState = self.appState;
             self.sessionHandler = sessionHandler;
             [self.sessionHandler.assistant process:model context:context];

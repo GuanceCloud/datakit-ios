@@ -138,6 +138,7 @@ let package = Package(
             ],
             path: "Sources/Core/FTRUM",
             cSettings: [
+                .headerSearchPath("../include"),
                 .headerSearchPath("Monitor"),
                 .headerSearchPath("../BaseUtils/Base"),
                 .headerSearchPath("FTCrash"),
