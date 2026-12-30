@@ -321,6 +321,10 @@ static dispatch_once_t onceToken;
     NSMutableDictionary *pending = [NSMutableDictionary dictionaryWithObject:@(fetchTime) forKey:kFTRemoteConfigCacheTimeKey];
     pending[kFTRemoteConfigCacheModelKey] = config;
     NSDictionary *snapshot = [pending copy];
+    if (![NSPropertyListSerialization propertyList:snapshot isValidForFormat:NSPropertyListBinaryFormat_v1_0]) {
+        FTInnerLogError(@"[remote-config] Invalid cache snapshot");
+        return;
+    }
     _pendingCache = snapshot;
     dispatch_async(_cacheQueue, ^{
         [NSUserDefaults.standardUserDefaults setObject:snapshot forKey:kFTRemoteConfigCacheKey];

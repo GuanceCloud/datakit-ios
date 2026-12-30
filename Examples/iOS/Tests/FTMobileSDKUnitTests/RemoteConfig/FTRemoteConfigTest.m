@@ -301,6 +301,46 @@
     XCTAssertGreaterThan([saved[@"fetchedAt"] doubleValue], 42.0);
 }
 
+- (void)testNullInCustomContentSkipsCacheWriteAndPreservesLastValidSnapshot {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary *saved = @{@"model":@{FT_R_SYNC_PAGE_SIZE:@12}, @"fetchedAt":@42};
+    [defaults setObject:saved forKey:@"FT_REMOTE_CONFIG_CACHE"];
+    FTRemoteConfigManager *manager = FTRemoteConfigManager.sharedInstance;
+    FTRemoteTestSession *session = [self startWithControlledTransport];
+
+    // Check what a restart would read before the writer can drain pending snapshots.
+    dispatch_suspend(manager.cacheQueue);
+    @try {
+        for (id custom in @[NSNull.null, @{@"items":@[@"valid", NSNull.null]}]) {
+            __block id received;
+            [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:^FTRemoteConfigModel *(BOOL ok, NSError *error, FTRemoteConfigModel *model, NSDictionary *raw) {
+                XCTAssertTrue(ok);
+                received = raw[@"custom"];
+                return nil;
+            }];
+            [session.lastTask deliverContent:@{FT_R_SYNC_PAGE_SIZE:@27, @"custom":custom}];
+            XCTAssertEqualObjects(received, custom);
+            XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @27);
+            XCTAssertEqualObjects([manager getLastFetchedRemoteConfig], saved[@"model"]);
+        }
+    } @finally {
+        dispatch_resume(manager.cacheQueue);
+    }
+    dispatch_sync(manager.cacheQueue, ^{});
+    XCTAssertEqualObjects([defaults dictionaryForKey:@"FT_REMOTE_CONFIG_CACHE"], saved);
+
+    [FTMobileAgent shutDown];
+    session = [self startWithControlledTransport];
+    XCTAssertEqualObjects(manager.lastRemoteModel.syncPageSize, @12);
+    [manager updateRemoteConfigWithMinimumUpdateInterval:0 completion:nil];
+    [session.lastTask deliverContent:@{FT_R_SYNC_PAGE_SIZE:@33, @"custom":@[@"valid"]}];
+    dispatch_sync(manager.cacheQueue, ^{});
+    NSDictionary *updated = [defaults dictionaryForKey:@"FT_REMOTE_CONFIG_CACHE"];
+    XCTAssertEqualObjects(updated[@"model"][FT_R_SYNC_PAGE_SIZE], @33);
+    XCTAssertEqualObjects(updated[@"model"][@"custom"], (@[@"valid"]));
+    XCTAssertGreaterThan([updated[@"fetchedAt"] doubleValue], 42.0);
+}
+
 - (void)testInvalidCombinedCacheFallsBackToLegacyCache {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setObject:@{@"model":@[], @"fetchedAt":@{}} forKey:@"FT_REMOTE_CONFIG_CACHE"];
