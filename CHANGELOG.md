@@ -1,15 +1,10 @@
-# Unreleased
-
-1. Set `FTMetricsConfig.metricsSamplingRate` to sample custom metrics (default 100%). When remote configuration is enabled, cached and live `metricsSamplingRate` values override that default. Pass `samplingRate:` to `addMetric` or `addMetricCount` to override both for one point. All fields are sampled together, counts retain their original values, and automatic RUM metrics are unaffected.
-
----
-
 # 1.6.11-beta.1
 
-1. Fixed an issue where RUM could incorrectly report that new Views and errors had Replay data after Session Replay was shut down independently of the SDK.
-2. On iOS, clearing local Session Replay data now also discards earlier touch events that the app was still processing when cleanup began.
-3. Fixed an issue where retrying a partially uploaded Session Replay file containing multiple Views could resend View groups the server had already accepted.
-4. On macOS, the SDK now waits up to 50 ms for pending log writes during normal app termination. It skips the wait when no logs are buffered or being written.
+1. Added custom metric sampling via `FTMetricsConfig.metricsSamplingRate` (default 100%). When remote configuration is enabled, cached and live rates override the local setting. Pass `samplingRate:` to `addMetric` or `addMetricCount` to override both for one point. The SDK samples all fields together, preserves count values, and leaves automatic RUM metrics unaffected.
+2. Fixed an issue where RUM could incorrectly report that new Views and errors had Replay data after Session Replay was shut down independently of the SDK.
+3. On iOS, clearing local Session Replay data now also discards earlier touch events that the app was still processing when cleanup began.
+4. Fixed an issue where retrying a partially uploaded Session Replay file containing multiple Views could resend View groups the server had already accepted.
+5. On macOS, the SDK now waits up to 50 ms for pending log writes during normal app termination. It skips the wait when no logs are buffered or being written.
 
 ---
 
