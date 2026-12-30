@@ -23,16 +23,19 @@
 #import "FTTouchSnapshot.h"
 #import "UIView+FTSRPrivacy.h"
 #import "FTSessionReplayPrivacyOverrides+Extension.h"
+#import <objc/runtime.h>
 
 static __weak FTSessionReplayTouches *ft_touchesHandler = nil;
 static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
+static char kFTTouchPrivacyToken;
 
 @interface FTSessionReplayTouches()
 /// Touch event collection, all operations on main thread, so no lock management needed
 @property (nonatomic, strong) NSMutableArray *touches;
 @property (nonatomic, assign) int currentID;
 @property (nonatomic, assign) BOOL invalidated;
-@property (nonatomic, assign) NSUInteger monitoringGeneration;
+// Each start has a unique identity, even across recorders. Touches retain only the token.
+@property (nonatomic, strong) NSObject *monitoringToken;
 @property (nonatomic, strong) FTWindowObserver *windowObserver;
 @end
 @implementation FTSessionReplayTouches
@@ -43,7 +46,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
 - (void)startMonitoringTouches {
     if (self.invalidated || self.isMonitoringTouches) return;
     [self swizzleApplicationTouches];
-    self.monitoringGeneration++;
+    self.monitoringToken = [NSObject new];
     ft_touchesHandler = self;
 }
 
@@ -120,9 +123,9 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
     // UIKit timestamps use the same uptime clock as Replay cleanup. The host may
     // clear data, reenter sendEvent: or restart monitoring during dispatch.
     NSTimeInterval captureTime = event.timestamp;
-    NSUInteger generation = self.monitoringGeneration;
+    NSObject *token = self.monitoringToken;
     dispatchToHost();
-    if (generation != self.monitoringGeneration || !self.isMonitoringTouches) return;
+    if (token != self.monitoringToken || !self.isMonitoringTouches) return;
     if (self.collectionAllowed && !self.collectionAllowed()) {
         [self reset];
         return;
@@ -137,8 +140,8 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                 if([touch.window isEqual:window]){
                     FTTouchPhase phase;
                     FTTouchCircle *circle = [[FTTouchCircle alloc]init];
-                    // The first event after a manual pause can be a move or an up.
-                    BOOL firstObserved = touch.identifier == nil;
+                    // A gesture can outlive monitoring. Keep its ID, but refresh privacy on resume.
+                    BOOL firstObserved = touch.identifier == nil || objc_getAssociatedObject(touch, &kFTTouchPrivacyToken) != token;
                     switch (touch.phase) {
                         case UITouchPhaseBegan:
                         case UITouchPhaseRegionEntered:
@@ -169,6 +172,7 @@ static void *const kFTSRSendEvent = (void *)&kFTSRSendEvent;
                     }
                     if (phase == TouchDown || firstObserved) {
                         touch.touchPrivacyOverride = [self resolveTouchOverride:touch];
+                        objc_setAssociatedObject(touch, &kFTTouchPrivacyToken, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     }
                     
                     CGPoint point = [touch locationInView:window];

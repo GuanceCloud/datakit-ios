@@ -1148,17 +1148,117 @@ static NSData *FTReplayUploadPayload(NSDictionary *overrides) {
     XCTAssertTrue(self.scheduler.running);
 }
 
-- (void)testManualPauseKeepsLocalTouchPrivacyWhenOnlyMoveOrUpIsObserved {
-    [self.rum startViewWithName:@"touch-view"];
-    [self drainRUM];
+- (FTSessionReplayTouches *)startTouchMonitoringWithEvent:(FTReplayTestTouchEvent *)event {
     [self makeReplay];
     [self.feature loadInitialRUMContext];
     [self drainRUM];
     [self.scheduler.queue drain];
     FTSessionReplayTouches *input = [self.coordinator valueForKey:@"touches"];
+    [input setValue:event forKey:@"windowObserver"];
+    XCTAssertTrue(input.isMonitoringTouches);
+    return input;
+}
+
+- (FTReplayTestTouchEvent *)beginVisibleTouchWithContext:(FTSRContext *)context {
+    [self.rum startViewWithName:@"touch-view"];
+    [self drainRUM];
     FTReplayTestTouchEvent *event = [FTReplayTestTouchEvent new];
     event.keyWindow = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 120, 120)];
-    [input setValue:event forKey:@"windowObserver"];
+    event.finger = [FTReplayTestTouch new];
+    event.finger.target = [[UIView alloc] initWithFrame:event.keyWindow.bounds];
+    [event.keyWindow addSubview:event.finger.target];
+    event.finger.target.sessionReplayPrivacyOverrides.touchPrivacy = FTTouchPrivacyLevelOverrideShow;
+    FTSessionReplayTouches *input = [self startTouchMonitoringWithEvent:event];
+    event.finger.step = UITouchPhaseBegan;
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    XCTAssertEqual([input takeTouchSnapshotWithContext:context].touches.count, 1u);
+    return event;
+}
+
+- (void)pauseAndResumeTouch:(FTReplayTestTouch *)finger withPrivacy:(FTTouchPrivacyLevelOverride)privacy {
+    FTSessionReplayTouches *input = [self.coordinator valueForKey:@"touches"];
+    [self.feature stopRecording];
+    [self.scheduler.queue drain];
+    XCTAssertFalse(input.isMonitoringTouches);
+    finger.target.sessionReplayPrivacyOverrides.touchPrivacy = privacy;
+    [self.feature startRecording];
+    [self.scheduler.queue drain];
+    XCTAssertTrue(input.isMonitoringTouches);
+}
+
+- (void)testResumedTouchUsesCurrentPrivacyForMoveAndUp {
+    FTSRContext *context = [FTSRContext new];
+    context.touchPrivacy = FTTouchPrivacyLevelHide;
+    FTReplayTestTouchEvent *event = [self beginVisibleTouchWithContext:context];
+    FTSessionReplayTouches *input = [self.coordinator valueForKey:@"touches"];
+    [self pauseAndResumeTouch:event.finger withPrivacy:FTTouchPrivacyLevelOverrideHide];
+    event.finger.step = UITouchPhaseMoved;
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    event.finger.step = UITouchPhaseEnded;
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    XCTAssertEqual([input takeTouchSnapshotWithContext:context].touches.count, 0u);
+}
+
+- (void)testVisibleTouchKeepsItsIdentifierAcrossPrivacyChangesOnResume {
+    FTSRContext *context = [FTSRContext new];
+    context.touchPrivacy = FTTouchPrivacyLevelHide;
+    FTReplayTestTouchEvent *event = [self beginVisibleTouchWithContext:context];
+    FTSessionReplayTouches *input = [self.coordinator valueForKey:@"touches"];
+    event.finger.step = UITouchPhaseMoved;
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    FTTouchCircle *before = [input takeTouchSnapshotWithContext:context].touches.firstObject;
+    XCTAssertNotNil(before);
+
+    [self pauseAndResumeTouch:event.finger withPrivacy:FTTouchPrivacyLevelOverrideHide];
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    XCTAssertNil([input takeTouchSnapshotWithContext:context]);
+
+    [self pauseAndResumeTouch:event.finger withPrivacy:FTTouchPrivacyLevelOverrideShow];
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    event.finger.step = UITouchPhaseEnded;
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    FTTouchSnapshot *after = [input takeTouchSnapshotWithContext:context];
+    XCTAssertEqual(after.touches.count, 2u);
+    XCTAssertEqual(after.touches.firstObject.phase, TouchMoved);
+    XCTAssertEqual(after.touches.lastObject.phase, TouchUp);
+    XCTAssertEqual(after.touches.firstObject.identifier, before.identifier);
+    XCTAssertEqual(after.touches.lastObject.identifier, before.identifier);
+}
+
+- (void)testTouchEndingAfterExternalHandoffFallsBackToGlobalPrivacy {
+    FTSRContext *context = [FTSRContext new];
+    context.touchPrivacy = FTTouchPrivacyLevelHide;
+    FTReplayTestTouchEvent *event = [self beginVisibleTouchWithContext:context];
+    FTSessionReplayTouches *input = [self.coordinator valueForKey:@"touches"];
+    [self.coordinator setExternalRecorderActive:YES forOwner:@"engine"];
+    event.finger.target.sessionReplayPrivacyOverrides.touchPrivacy = FTTouchPrivacyLevelOverrideNone;
+    [self.coordinator setExternalRecorderActive:NO forOwner:@"engine"];
+    [self.scheduler.queue drain];
+    XCTAssertTrue(input.isMonitoringTouches);
+    event.finger.step = UITouchPhaseEnded;
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    XCTAssertEqual([input takeTouchSnapshotWithContext:context].touches.count, 0u);
+}
+
+- (void)testNewRecorderResolvesPrivacyForAnExistingTouch {
+    FTSRContext *context = [FTSRContext new];
+    context.touchPrivacy = FTTouchPrivacyLevelShow;
+    FTReplayTestTouchEvent *event = [self beginVisibleTouchWithContext:context];
+    [self.feature shutDown];
+    [self.scheduler.queue drain];
+    event.finger.target.sessionReplayPrivacyOverrides.touchPrivacy = FTTouchPrivacyLevelOverrideHide;
+    FTSessionReplayTouches *input = [self startTouchMonitoringWithEvent:event];
+    event.finger.step = UITouchPhaseCancelled;
+    [input handleEvent:(UIEvent *)event dispatchToHost:^{}];
+    XCTAssertEqual([input takeTouchSnapshotWithContext:context].touches.count, 0u);
+}
+
+- (void)testManualPauseKeepsLocalTouchPrivacyWhenOnlyMoveOrUpIsObserved {
+    [self.rum startViewWithName:@"touch-view"];
+    [self drainRUM];
+    FTReplayTestTouchEvent *event = [FTReplayTestTouchEvent new];
+    event.keyWindow = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 120, 120)];
+    FTSessionReplayTouches *input = [self startTouchMonitoringWithEvent:event];
     FTSRContext *context = [FTSRContext new];
     context.touchPrivacy = FTTouchPrivacyLevelShow;
     for (NSNumber *hidden in @[@YES, @NO]) {
