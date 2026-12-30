@@ -39,7 +39,26 @@
 #import "FTDateUtil.h"
 
 @interface FTLongTaskDetector (FTANRStartTimeTesting)
+@property (nonatomic, weak) id<FTLongTaskTimingDelegate> longTaskDelegate;
 - (BOOL)readRunLoopSnapshot:(FTLongTaskRunLoopSnapshot *)snapshot;
+@end
+
+// Configured on the main thread before installation, then read by the detector worker.
+@interface FTANRTimingProbe : NSObject <FTLongTaskTimingDelegate>
+@property (nonatomic, strong) id<FTLongTaskTimingDelegate> delegate;
+@property (nonatomic) uint64_t generation;
+@property (nonatomic, copy) void (^onQualified)(FTLongTaskTiming);
+@end
+
+@implementation FTANRTimingProbe
+- (uint64_t)longTaskDetector:(FTLongTaskDetector *)detector didObserveTiming:(FTLongTaskTiming)timing {
+    uint64_t next = [self.delegate longTaskDetector:detector didObserveTiming:timing];
+    if (timing.generation == self.generation && timing.phase == FTLongTaskPhaseCheckpoint &&
+        timing.durationNs > 5ULL * NSEC_PER_SEC) {
+        self.onQualified(timing);
+    }
+    return next;
+}
 @end
 
 @interface FTANRFormatBacktrace : NSObject <FTBacktraceReporting>
@@ -211,6 +230,33 @@
     [FTMobileAgent shutDown];
 
 }
+
+// Keep the main thread blocked until the detector credits more than five seconds.
+// Scheduling delays and slow stack captures can make elapsed time longer.
+// Run beforeRecovery on the detector worker after the manager submits its writes.
+- (FTLongTaskRunLoopSnapshot)blockUntilANRWithDetector:(FTLongTaskDetector *)detector
+                                       beforeRecovery:(void (^)(FTLongTaskTiming))beforeRecovery {
+    FTLongTaskRunLoopSnapshot snapshot = {0};
+    XCTAssertTrue([detector readRunLoopSnapshot:&snapshot]);
+    XCTAssertTrue(snapshot.running);
+
+    dispatch_semaphore_t qualified = dispatch_semaphore_create(0);
+    FTANRTimingProbe *probe = [FTANRTimingProbe new];
+    probe.delegate = detector.longTaskDelegate;
+    probe.generation = snapshot.sequence / 2;
+    probe.onQualified = ^(FTLongTaskTiming timing) {
+        if (beforeRecovery) beforeRecovery(timing);
+        dispatch_semaphore_signal(qualified);
+    };
+
+    detector.longTaskDelegate = probe;
+    long result = dispatch_semaphore_wait(qualified,
+                                          dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+    detector.longTaskDelegate = probe.delegate;
+    XCTAssertEqual(result, 0L, @"No ANR checkpoint for the blocked RunLoop interval");
+    return snapshot;
+}
+
 - (void)testTrackAnrAndAnrStartTime {
     XCTestExpectation *delivered = [self expectationWithDescription:@"Live ANR issue delivered"];
     __block NSInteger providerCallCount = 0;
@@ -231,12 +277,9 @@
     FTLongTaskDetector *detector = [manager valueForKey:@"longTaskDetector"];
     __block FTLongTaskRunLoopSnapshot blockedInterval = {0};
     dispatch_async(dispatch_get_main_queue(), ^{
-        XCTAssertTrue([detector readRunLoopSnapshot:&blockedInterval]);
-        XCTAssertTrue(blockedInterval.running);
-        // Exercise the live detector by blocking this RunLoop interval past the ANR threshold.
-        [NSThread sleepForTimeInterval:6];
+        blockedInterval = [self blockUntilANRWithDetector:detector beforeRecovery:nil];
     });
-    [self waitForExpectationsWithTimeout:45 handler:nil];
+    [self waitForExpectationsWithTimeout:20 handler:nil];
     // The provider runs inside RUM processing, before the Error is written.
     [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
     XCTAssertEqual(providerCallCount, 1);
@@ -399,47 +442,42 @@
         XCTAssertEqual(recovered.endTimeNs, startTime + 5500000000LL);
     }
 }
-// When the longtask has not been completed, the user manually call `+shutDown` method closes the SDK.
-// Verification: No data addition, no cache, no files, no crashes
-- (void)testShutdownWhenLongTaskNotEnd{
+
+- (void)testShutdownWhenLongTaskNotEnd {
     [self initSDKWithEnableTrackAppANR:YES longTask:NO];
-    FTLongTaskManager *longTaskManager = [[FTGlobalRumManager sharedInstance] valueForKey:@"longTaskManager"];
-    FTLongTaskANRDataStore *store = FTTestANRStore(longTaskManager);
-    __block NSString *dataStorePath;
-    dispatch_sync(store.queue, ^{ dataStorePath = store.dataStorePath; });
-    long long startTime = [NSDate ft_currentNanosecondTimeStamp];
-    [tester waitForTimeInterval:0.2];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
-        NSData *data = [NSData dataWithContentsOfFile:dataStorePath];
-        XCTAssertGreaterThan(data.length, 0u, @"ANR snapshot at scheduled shutdown: path=%@ closed=%d", dataStorePath, FTTestANRStore(longTaskManager).isClosed);
-        CFTimeInterval duration = [FTTestUtils functionElapsedTime:^{
-            [FTMobileAgent shutDown];
+    FTRUMManager *rum = [FTGlobalRumManager sharedInstance].rumManager;
+    FTLongTaskManager *manager = [[FTGlobalRumManager sharedInstance] valueForKey:@"longTaskManager"];
+    FTLongTaskDetector *detector = [manager valueForKey:@"longTaskDetector"];
+    FTLongTaskANRDataStore *store = FTTestANRStore(manager);
+    XCTestExpectation *finished = [self expectationWithDescription:@"Shutdown during a live ANR"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self blockUntilANRWithDetector:detector beforeRecovery:^(FTLongTaskTiming timing) {
+            // Read on the store queue behind the writes for this exact interval.
+            FTLongTaskANRData *saved = [store readANRData];
+            XCTAssertEqual(saved.startTimeNs, timing.startTimeNs);
+            XCTAssertEqual(saved.durationNs, timing.durationNs);
+            CFTimeInterval duration = [FTTestUtils functionElapsedTime:^{
+                [FTMobileAgent shutDown];
+            }];
+            XCTAssertLessThan(duration, 0.1, @"SDK shutdown duration in seconds");
         }];
-        XCTAssertLessThan(duration, 0.1, @"SDK shutdown duration in seconds");
+        [finished fulfill];
     });
-    [self mockAnr];
-    XCTestExpectation *expect = [self expectationWithDescription:@"Request Time!"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[FTGlobalRumManager sharedInstance].rumManager syncProcess];
-        NSArray *datas = [[FTTrackerEventDBTool sharedManager] getFirstRecords:10 withType:FT_DATA_TYPE_RUM];
-        __block BOOL noAnr = YES;
-        [FTModelHelper resolveModelArray:datas timeCallBack:^(NSString * _Nonnull source, NSDictionary * _Nonnull tags, NSDictionary * _Nonnull fields, long long time,BOOL * _Nonnull stop) {
-            if ([source isEqualToString:FT_RUM_SOURCE_ERROR]) {
-                noAnr = NO;
-                XCTAssertTrue(startTime-time<1000000000 || time-startTime<1000000000);
-                *stop = YES;
-            }
-        }];
-        XCTAssertTrue(noAnr == YES);
-        [expect fulfill];
-    });
-    [self waitForExpectationsWithTimeout:8 handler:^(NSError *error) {
-        XCTAssertNil(error);
+    [self waitForExpectations:@[finished] timeout:20];
+    XCTAssertTrue(store.isClosed);
+    if (!store.isClosed) return;
+
+    FTTestDrainDetector(detector);
+    [rum syncProcess];
+    [FTModelHelper resolveModelArray:[[FTTrackerEventDBTool sharedManager] getAllDatas]
+                            callBack:^(NSString *source, NSDictionary *tags, NSDictionary *fields, BOOL *stop) {
+        XCTAssertNotEqualObjects(source, FT_RUM_SOURCE_ERROR);
     }];
-    dispatch_sync(FTTestANRStore(longTaskManager).queue, ^{});
-    NSData *data = [NSData dataWithContentsOfFile:dataStorePath];
-    XCTAssertTrue(data.length == 0);
+    dispatch_sync(store.queue, ^{
+        XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:store.dataStorePath]);
+    });
 }
+
 - (void)test_reportFatalANRDataIfFound_fatalAnr{
     __block NSInteger providerCallCount = 0;
     __block FTIssueInfo *receivedIssue = nil;
